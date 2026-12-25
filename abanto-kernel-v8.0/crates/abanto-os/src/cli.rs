@@ -1779,8 +1779,13 @@ fn handle_amk_command(
     };
 
     let stem = strip_ver(derive_module_name_from_path(path));
+    let Some(kernel_img) = crate::adm_loader::build_kernel_adm_image(&info) else {
+        crate::adm_loader::wipe_adm_domain_pages(info.payload_len);
+        write_str(console_cap, "[SECURITY] Failed to stage flat ADM8 payload for Ring-3 mapping\n");
+        return false;
+    };
     let res = {
-        let req = AdmLifecycleRequest::from_path(stem, path, Some(&scratch[..n]));
+        let req = AdmLifecycleRequest::from_path(stem, path, Some(kernel_img));
         sys_module_install(mc, &req)
     };
     crate::adm_loader::wipe_adm_domain_pages(info.payload_len);

@@ -390,7 +390,10 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             &adm_flags,
             None,
         );
-        pack_adm_file(&v1_elf, &build_dir.join("audio.adm"), 101, 0x8086, 0x2668, true);
+        // Built-in boot/catalog drivers are mapped directly by the unmodified Ring-0 kernel
+        // at ADM_MODULE_BASE_VA (0x2000000) without stripping an ADMS envelope, so pack them
+        // as symbol-stripped flat ADM8 images. External drivers still use `pack-adm` (ADM8 v2).
+        pack_adm_legacy_file(&v1_elf, &build_dir.join("audio.adm"), 101, 0x8086, 0x2668);
 
         let v2_elf = cargo_build_crate_features(
             root,
@@ -400,7 +403,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             &adm_flags,
             Some("v2"),
         );
-        pack_adm_file(&v2_elf, &build_dir.join("audio_v2.adm"), 101, 0x8086, 0x2668, true);
+        pack_adm_legacy_file(&v2_elf, &build_dir.join("audio_v2.adm"), 101, 0x8086, 0x2668);
     }
 
     if !incremental || !build_dir.join("videoplayer.aep").exists() || !build_dir.join("firefox.aep").exists() {
@@ -435,13 +438,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             &afs_flags,
             None,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &afs_v1_elf,
             &build_dir.join("abantofs.adm"),
             ADM_ID_ABANTOFS,
             AFS24_PCI_VENDOR,
             AFS24_PCI_DEVICE,
-            true,
         );
 
         let afs_v2_elf = cargo_build_crate_features(
@@ -452,13 +454,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             &afs_flags,
             Some("v2"),
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &afs_v2_elf,
             &build_dir.join("abantofs_v25.adm"),
             ADM_ID_ABANTOFS,
             AFS24_PCI_VENDOR,
             AFS24_PCI_DEVICE,
-            true,
         );
     }
 
@@ -475,13 +476,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &ata_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &ata_elf,
             &build_dir.join("ata_ahci.adm"),
             ADM_ID_ATA_AHCI,
             0x8086,
             0x7010,
-            true,
         );
     }
 
@@ -498,13 +498,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &pwr_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &pwr_elf,
             &build_dir.join("acpi_power.adm"),
             ADM_ID_ACPI_POWER,
             0x8086,
             0x7113,
-            true,
         );
     }
 
@@ -521,13 +520,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &net_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &net_elf,
             &build_dir.join("netstack.adm"),
             ADM_ID_NETSTACK,
             0x8086,
             0x10D3,
-            true,
         );
     }
 
@@ -544,13 +542,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &ps2_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &ps2_elf,
             &build_dir.join("ps2_mouse.adm"),
             ADM_ID_PS2_MOUSE,
             0xFFFF,
             0x0001,
-            true,
         );
     }
 
@@ -567,13 +564,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &hid_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &hid_elf,
             &build_dir.join("usb_xhci_hid.adm"),
             ADM_ID_USB_XHCI_HID,
             0x1B36,
             0x000D,
-            true,
         );
     }
 
@@ -590,13 +586,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &hi_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &hi_elf,
             &build_dir.join("hybrid_input.adm"),
             ADM_ID_HYBRID_INPUT,
             0xFFFF,
             0x0002,
-            true,
         );
     }
 
@@ -613,13 +608,12 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &gpu_flags,
         );
-        pack_adm_file(
+        pack_adm_legacy_file(
             &gpu_elf,
             &build_dir.join("asutra_gpu.adm"),
             ADM_ID_ASUTRA_GPU,
             0x1AF4,
             0x1050,
-            true,
         );
     }
 

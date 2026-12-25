@@ -11,6 +11,8 @@
 //!   and volatile-zeroized after handoff via `wipe_adm_domain_pages()`.
 
 use crate::afs_v30::MAX_VFS_IO_BYTES;
+use abanto_abi::module_format::fnv1a_64;
+use abanto_abi::module_lifecycle::{ADM_MAGIC, ADM_VERSION};
 use abanto_sdk::pqc_adm::{
     is_adm_pqc_signed, unseal_adm_pqc_in_place, verify_adm_pqc_signature, AdmPqcError,
     ADM_SEC_FLAG_SEALED,
@@ -19,6 +21,10 @@ use abanto_sdk::pqc_aep::zeroize_bytes;
 
 /// Isolated zero-heap static `.bss` staging pages for verifying and unsealing `.adm` drivers.
 static mut ADM_DOMAIN_PAGES: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
+
+/// Isolated zero-heap static `.bss` buffer holding a kernel-compatible flat `ADM8` v1 image
+/// (32-byte `AdmModuleHeader` + unlocked code payload with `ADMS` stripped) for `sys_module_install`.
+static mut ADM_KERNEL_IMAGE: [u8; 32 + MAX_VFS_IO_BYTES] = [0; 32 + MAX_VFS_IO_BYTES];
 
 /// Verified metadata extracted from an authentic `ADM8` v2 driver package.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -132,9 +138,38 @@ pub fn verify_and_stage_adm(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
     verify_and_unlock_adm_in_place(raw)
 }
 
-/// Volatile-zeroizes the isolated Ring-3 staging pages after module install/load handoff.
+/// Packs the already-verified, unlocked flat payload from `ADM_DOMAIN_PAGES` with a
+/// clean 32-byte `AdmModuleHeader` (no `ADMS` envelope) so the unmodified Ring-0 kernel
+/// maps executable `module_init` code directly at `ADM_MODULE_BASE_VA = 0x2000000`.
+pub fn build_kernel_adm_image(info: &LoadedAdmInfo) -> Option<&'static [u8]> {
+    let payload_len = info.payload_len;
+    if payload_len == 0 || payload_len > MAX_VFS_IO_BYTES {
+        return None;
+    }
+    let domain_pages = unsafe { &*core::ptr::addr_of!(ADM_DOMAIN_PAGES) };
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(ADM_KERNEL_IMAGE) };
+    let payload = &domain_pages[..payload_len];
+    let checksum = fnv1a_64(payload);
+
+    out[0..4].copy_from_slice(&ADM_MAGIC);
+    out[4..6].copy_from_slice(&ADM_VERSION.to_le_bytes());
+    out[6..8].copy_from_slice(&info.module_id.to_le_bytes());
+    out[8..10].copy_from_slice(&info.pci_vendor_id.to_le_bytes());
+    out[10..12].copy_from_slice(&info.pci_device_id.to_le_bytes());
+    out[12..16].copy_from_slice(&info.entry_offset.to_le_bytes());
+    out[16..20].copy_from_slice(&info.unload_offset.to_le_bytes());
+    out[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    out[24..32].copy_from_slice(&checksum.to_le_bytes());
+    out[32..32 + payload_len].copy_from_slice(payload);
+    Some(&out[..32 + payload_len])
+}
+
+/// Volatile-zeroizes the isolated Ring-3 staging pages and flat kernel image after handoff.
 pub fn wipe_adm_domain_pages(byte_count: usize) {
     let domain_pages = unsafe { &mut *core::ptr::addr_of_mut!(ADM_DOMAIN_PAGES) };
     let n = byte_count.min(domain_pages.len());
     zeroize_bytes(&mut domain_pages[..n]);
+    let kernel_img = unsafe { &mut *core::ptr::addr_of_mut!(ADM_KERNEL_IMAGE) };
+    let m = byte_count.saturating_add(32).min(kernel_img.len());
+    zeroize_bytes(&mut kernel_img[..m]);
 }
