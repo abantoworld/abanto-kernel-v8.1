@@ -106,7 +106,7 @@ impl AdmRegistrySlot {
         magic: [0; 4],
         name: [0; 32],
         path: [0; 96],
-        space: AddressSpace { pml4_phys: 0 },
+        space: AddressSpace::EMPTY,
         context_phys: 0,
         caps: [CapabilityToken::EMPTY; 6],
         cap_count: 0,
@@ -665,6 +665,7 @@ unsafe fn call_driver_input_poll(slot_idx: usize, poll_rip: u64) -> usize {
             return 0;
         }
         let target_cr3 = slot.space.pml4_phys;
+        let target_pcid = slot.space.pcid;
         if target_cr3 == 0 {
             return 0;
         }
@@ -672,7 +673,7 @@ unsafe fn call_driver_input_poll(slot_idx: usize, poll_rip: u64) -> usize {
         let flags = save_flags_cli();
         let saved_cr3 = read_cr3();
         if target_cr3 != saved_cr3 {
-            write_cr3(target_cr3);
+            crate::mm::paging::switch_cr3(target_cr3, target_pcid, true);
         }
         let count = poll_fn();
         if target_cr3 != saved_cr3 {
@@ -2104,29 +2105,38 @@ pub fn prepare_net_dispatch(
             .space
             .translate(ADM_NET_REQ_VA)
             .ok_or("Missing ADM_NET_REQ_VA page")?;
+        let use_zero_copy = (req.flags & abanto_abi::net_socket::NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
         let mut staged_req = *req;
-        staged_req.data_ptr = ADM_NET_DATA_VA;
-        staged_req.data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
-        staged_req.bytes_transferred = 0;
-        core::ptr::write_volatile((hhdm + req_phys) as *mut NetSocketRequest, staged_req);
+        if use_zero_copy {
+            // Preserve the caller's `grant_id` inside `data_ptr`; `netstack.adm` maps it directly.
+            staged_req.data_ptr = req.data_ptr;
+            staged_req.data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
+            staged_req.bytes_transferred = 0;
+            core::ptr::write_volatile((hhdm + req_phys) as *mut NetSocketRequest, staged_req);
+        } else {
+            staged_req.data_ptr = ADM_NET_DATA_VA;
+            staged_req.data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
+            staged_req.bytes_transferred = 0;
+            core::ptr::write_volatile((hhdm + req_phys) as *mut NetSocketRequest, staged_req);
 
-        let copy_len = caller_data.len().min(ADM_NET_DATA_MAX);
-        if copy_len > 0 {
-            let mut written = 0usize;
-            while written < copy_len {
-                let page_idx = written / PAGE_SIZE_4K;
-                let page_off = written % PAGE_SIZE_4K;
-                let chunk = (PAGE_SIZE_4K - page_off).min(copy_len - written);
-                let data_phys = slot
-                    .space
-                    .translate(ADM_NET_DATA_VA + (page_idx * PAGE_SIZE_4K) as u64)
-                    .ok_or("Missing ADM_NET_DATA_VA page")?;
-                core::ptr::copy_nonoverlapping(
-                    caller_data.as_ptr().add(written),
-                    (hhdm + data_phys + page_off as u64) as *mut u8,
-                    chunk,
-                );
-                written += chunk;
+            let copy_len = caller_data.len().min(ADM_NET_DATA_MAX);
+            if copy_len > 0 {
+                let mut written = 0usize;
+                while written < copy_len {
+                    let page_idx = written / PAGE_SIZE_4K;
+                    let page_off = written % PAGE_SIZE_4K;
+                    let chunk = (PAGE_SIZE_4K - page_off).min(copy_len - written);
+                    let data_phys = slot
+                        .space
+                        .translate(ADM_NET_DATA_VA + (page_idx * PAGE_SIZE_4K) as u64)
+                        .ok_or("Missing ADM_NET_DATA_VA page")?;
+                    core::ptr::copy_nonoverlapping(
+                        caller_data.as_ptr().add(written),
+                        (hhdm + data_phys + page_off as u64) as *mut u8,
+                        chunk,
+                    );
+                    written += chunk;
+                }
             }
         }
 
@@ -2166,6 +2176,17 @@ pub fn finish_net_dispatch(
             .translate(ADM_NET_REQ_VA)
             .ok_or("Missing ADM_NET_REQ_VA page")?;
         let mut res_req = core::ptr::read_volatile((hhdm + req_phys) as *const NetSocketRequest);
+        let use_zero_copy = (res_req.flags & abanto_abi::net_socket::NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
+        if use_zero_copy {
+            let gid = res_req.data_ptr;
+            if gid != 0 {
+                crate::proc::grant_unmap_peer(gid);
+            }
+            let avail = (res_req.bytes_transferred as usize).min(ADM_NET_DATA_MAX);
+            res_req.bytes_transferred = avail as u32;
+            *out_req = res_req;
+            return Ok(avail);
+        }
         let avail = (res_req.bytes_transferred as usize)
             .min(out_data.len())
             .min(ADM_NET_DATA_MAX);

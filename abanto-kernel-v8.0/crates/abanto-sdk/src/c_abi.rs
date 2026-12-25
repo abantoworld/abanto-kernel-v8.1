@@ -844,3 +844,49 @@ pub extern "C" fn abanto_fs_close(fd: i32) -> i32 {
     }
     0
 }
+
+/// Creates a zero-copy capability grant sharing `[owner_va, owner_va + byte_len)` with
+/// `peer_domain` (`0` = any authorized `.adm` driver sandbox).
+/// Returns `0` on success (writing `*out_grant_id`), or negative `SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_grant_create(
+    owner_va: u64,
+    byte_len: u64,
+    peer_domain: u64,
+    perms: u32,
+    flags: u32,
+    out_grant_id: *mut u64,
+) -> i32 {
+    if out_grant_id.is_null() {
+        return SyscallError::InvalidPointer as i32;
+    }
+    let mut req = abanto_abi::grant::GrantCreateRequest::new(
+        owner_va,
+        byte_len,
+        peer_domain,
+        perms,
+        flags,
+    );
+    let rc = abanto_abi::syscall::sys_grant_create(&mut req);
+    if rc < 0 {
+        return rc as i32;
+    }
+    unsafe {
+        core::ptr::write_unaligned(out_grant_id, req.out_grant_id);
+    }
+    0
+}
+
+/// Maps an authorized zero-copy grant directly into the caller's Ring-3 page table at `peer_va`.
+/// Returns mapped byte count on success (`> 0`), or negative `SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> isize {
+    abanto_abi::syscall::sys_grant_map(grant_id, peer_va, req_perms) as isize
+}
+
+/// Revokes a zero-copy grant owned by the calling domain, unmapping peer PTEs and flushing TLB.
+/// Returns `0` on success, or negative `SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_grant_revoke(grant_id: u64) -> i32 {
+    abanto_abi::syscall::sys_grant_revoke(grant_id) as i32
+}

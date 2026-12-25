@@ -272,6 +272,30 @@ int32_t abanto_drv_log(
     size_t msg_len
 );
 
+/* =========================================================================
+ * Zero-Copy Capability Grant Table API (`.aep` <-> `.adm`, Zero-Heap)
+ * ========================================================================= */
+
+#define ABANTO_ADM_NET_GRANT_VA     UINT64_C(0x0000006A00000000)
+#define ABANTO_GRANT_PERM_READ      ((uint32_t)(1u << 0))
+#define ABANTO_GRANT_PERM_WRITE     ((uint32_t)(1u << 1))
+#define ABANTO_GRANT_PERM_RW        (ABANTO_GRANT_PERM_READ | ABANTO_GRANT_PERM_WRITE)
+#define ABANTO_GRANT_FLAG_NO_CACHE  ((uint32_t)(1u << 0))
+#define ABANTO_GRANT_FLAG_2M_HUGE   ((uint32_t)(1u << 1))
+
+int32_t abanto_grant_create(
+    uint64_t owner_va,
+    uint64_t byte_len,
+    uint64_t peer_domain,
+    uint32_t perms,
+    uint32_t flags,
+    uint64_t *out_grant_id
+);
+
+ptrdiff_t abanto_grant_map(uint64_t grant_id, uint64_t peer_va, uint32_t req_perms);
+
+int32_t abanto_grant_revoke(uint64_t grant_id);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

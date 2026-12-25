@@ -6,6 +6,7 @@
 pub mod asutra_ring;
 pub mod capability;
 pub mod gdi;
+pub mod grant;
 pub mod handoff;
 pub mod input_ring;
 pub mod module_format;

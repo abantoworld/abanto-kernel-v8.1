@@ -30,6 +30,12 @@ pub use pqc_aep::{
 };
 pub use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
 pub use abanto_abi::gdi::{GdiOp, GdiRect, GdiRequest, GdiStatus};
+pub use abanto_abi::grant::{
+    GrantCreateRequest, ZeroCopyGrantDesc, GRANT_FLAG_2M_HUGE, GRANT_FLAG_BORROWED,
+    GRANT_FLAG_NO_CACHE, GRANT_FLAG_NONE, GRANT_MAGIC, GRANT_MAX_BYTES_4K, GRANT_MAX_ENTRIES,
+    GRANT_MAX_PAGES_4K, GRANT_PEER_ANY_ADM, GRANT_PERM_READ, GRANT_PERM_RW, GRANT_PERM_WRITE,
+    SYS_GRANT_CREATE, SYS_GRANT_MAP, SYS_GRANT_REVOKE,
+};
 pub use abanto_abi::module_format::fnv1a_64;
 pub use abanto_abi::module_lifecycle::{
     AbantoUri, AdmModuleHeader, AepAppHeader, AppContext, DriverContext, VfsOpKind, VfsOpRequest,
@@ -37,8 +43,9 @@ pub use abanto_abi::module_lifecycle::{
     POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
 };
 pub use abanto_abi::syscall::{
-    sys_console_write, sys_exit, sys_gdi_dispatch, sys_gpu_submit, sys_ipc_recv, sys_ipc_send,
-    sys_power_control, sys_vfs_dispatch, SyscallError,
+    sys_console_write, sys_exit, sys_gdi_dispatch, sys_gpu_submit, sys_grant_create, sys_grant_map,
+    sys_grant_revoke, sys_ipc_recv, sys_ipc_send, sys_power_control, sys_vfs_dispatch,
+    SyscallError,
 };
 pub use abanto_abi::ABANTO_ABI_MAGIC;
 

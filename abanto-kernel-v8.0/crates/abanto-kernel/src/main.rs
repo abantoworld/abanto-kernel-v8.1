@@ -66,6 +66,14 @@ pub extern "C" fn _start() -> ! {
     arch::cpu::init_gdt_tss_idt_and_syscall();
     kprintln!("[CPU] BSP GDT, TSS, IDT, and SYSCALL/SYSRET MSRs active.");
 
+    let mm_caps = mm::paging::init_pcid_and_huge_pages();
+    kprintln!(
+        "[MM] PCID={} INVPCID={} HugePages2M={}",
+        mm_caps.pcid_active,
+        mm_caps.invpcid_active,
+        mm_caps.huge_pages_2m
+    );
+
     let tee_caps = proc::enclave_init_hardware();
     kprintln!(
         "[TEE] Hardware Enclave: SEV={} SEV-ES={} SEV-SNP={} c-bit={} | Intel TME/TDX={} | CHERI spatial bounds active",

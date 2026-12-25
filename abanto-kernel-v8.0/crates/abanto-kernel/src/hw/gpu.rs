@@ -114,6 +114,8 @@ pub fn init_gpu_backend(fb: &Framebuffer) -> Option<(u64, usize)> {
     let w = (fb.width as u32).min(4096);
     let h = (fb.height as u32).min(2304);
     let backbuf_bytes = (w as usize) * (h as usize) * 4;
+    let fb_total_bytes = ((fb.pitch as u64).saturating_mul(h as u64)).max(backbuf_bytes as u64);
+    let _gop_huge = crate::mm::paging::map_gop_framebuffer_2m(fb_vaddr, gop_phys, fb_total_bytes);
     let backbuf_pages = (backbuf_bytes + 4095) / 4096;
     let backbuf_virt = if let Some(bb_phys) = alloc_contiguous_frames(backbuf_pages) {
         (hhdm + bb_phys) as *mut u32

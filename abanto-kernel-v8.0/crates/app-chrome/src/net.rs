@@ -7,12 +7,16 @@
 //! - HTTP 301/302/303/307/308 redirect following (bounded, relative + absolute URLs)
 //! - In-place `Transfer-Encoding: chunked` decoder inside static `[u8; 262144]` buffer
 
+use abanto_abi::grant::{
+    GrantCreateRequest, GRANT_FLAG_NONE, GRANT_PEER_ANY_ADM, GRANT_PERM_RW,
+};
 use abanto_abi::net_socket::{
     NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX,
+    NET_REQ_FLAG_ZERO_COPY_GRANT,
 };
 use abanto_abi::syscall::{
-    sys_net_close, sys_net_connect, sys_net_poll, sys_net_recv, sys_net_send,
-    sys_net_socket_open, sys_net_tls_handshake,
+    sys_grant_create, sys_grant_revoke, sys_net_close, sys_net_connect, sys_net_poll,
+    sys_net_recv, sys_net_send, sys_net_socket_open, sys_net_tls_handshake,
 };
 
 pub const HTTP_RESP_BUF_SIZE: usize = 262_144;
@@ -27,8 +31,15 @@ pub const HTTP2_CONNECTION_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Fixed zero-heap HTTP response body buffer (256 KiB in `.bss`).
 pub static mut HTTP_RESP_BUF: [u8; HTTP_RESP_BUF_SIZE] = [0u8; HTTP_RESP_BUF_SIZE];
 
-/// Fixed 16 KiB staging window matching `ADM_NET_DATA_MAX`.
-static mut NET_IO_BUF: [u8; ADM_NET_DATA_MAX] = [0u8; ADM_NET_DATA_MAX];
+#[repr(C, align(4096))]
+struct PageAlignedNetIoBuf {
+    bytes: [u8; ADM_NET_DATA_MAX],
+}
+
+/// Fixed 16 KiB page-aligned zero-copy grant window matching `ADM_NET_DATA_MAX`.
+static mut NET_IO_BUF: PageAlignedNetIoBuf = PageAlignedNetIoBuf {
+    bytes: [0u8; ADM_NET_DATA_MAX],
+};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum UrlScheme {
@@ -606,21 +617,42 @@ pub fn fetch_live_url(
             rtt_us = tls_req.rtt_us.max(rtt_us);
         }
 
-        // 5. Build and transmit HTTP/1.1 GET (HTTP/2 frame helper stays ready via build_http2_startup_frames).
-        let io_buf = unsafe { &mut *core::ptr::addr_of_mut!(NET_IO_BUF) };
+        // 5. Build and transmit HTTP/1.1 GET using a zero-copy capability grant when supported.
+        let io_buf = unsafe { &mut (*core::ptr::addr_of_mut!(NET_IO_BUF)).bytes };
         let req_len = if alpn == 2 && current.tls && (current.path_bytes() == b"/.well-known/h2-probe") {
             build_http2_startup_frames(io_buf)
         } else {
             build_http1_get_request(io_buf, &current)
         };
+        let mut grant_req = GrantCreateRequest::new(
+            io_buf.as_ptr() as u64,
+            ADM_NET_DATA_MAX as u64,
+            GRANT_PEER_ANY_ADM,
+            GRANT_PERM_RW,
+            GRANT_FLAG_NONE,
+        );
+        let grant_id: u64 = if sys_grant_create(&mut grant_req) > 0 && grant_req.out_grant_id != 0 {
+            grant_req.out_grant_id
+        } else {
+            0
+        };
+
         let mut send_req = NetSocketRequest::new(NetSocketOp::Send);
         send_req.sock_fd = sock_fd;
         send_req.port = current.port;
         send_req.tls_version = if current.tls { 13 } else { 0 };
         send_req.alpn_proto = alpn;
-        send_req.data_ptr = io_buf.as_ptr() as u64;
+        if grant_id != 0 {
+            send_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
+            send_req.data_ptr = grant_id;
+        } else {
+            send_req.data_ptr = io_buf.as_ptr() as u64;
+        }
         send_req.data_len = req_len as u32;
         if sys_net_send(net_sock_cap, &mut send_req) < 0 {
+            if grant_id != 0 {
+                let _ = sys_grant_revoke(grant_id);
+            }
             let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
             close_req.sock_fd = sock_fd;
             let _ = sys_net_close(net_sock_cap, &mut close_req);
@@ -641,7 +673,12 @@ pub fn fetch_live_url(
             let want = (HTTP_RESP_BUF_SIZE - total_rx).min(ADM_NET_DATA_MAX);
             let mut recv_req = NetSocketRequest::new(NetSocketOp::Recv);
             recv_req.sock_fd = sock_fd;
-            recv_req.data_ptr = io_buf.as_mut_ptr() as u64;
+            if grant_id != 0 {
+                recv_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
+                recv_req.data_ptr = grant_id;
+            } else {
+                recv_req.data_ptr = io_buf.as_mut_ptr() as u64;
+            }
             recv_req.data_cap = want as u32;
             let got_rc = sys_net_recv(net_sock_cap, &mut recv_req);
             let got = (recv_req.bytes_transferred as usize).min(want);
@@ -683,7 +720,10 @@ pub fn fetch_live_url(
             }
         }
 
-        // 7. Always close socket cleanly.
+        // 7. Revoke zero-copy grant and close socket cleanly.
+        if grant_id != 0 {
+            let _ = sys_grant_revoke(grant_id);
+        }
         let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
         close_req.sock_fd = sock_fd;
         let _ = sys_net_close(net_sock_cap, &mut close_req);

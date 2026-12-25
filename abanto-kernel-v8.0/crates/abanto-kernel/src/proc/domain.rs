@@ -13,13 +13,16 @@ use crate::mm::paging::{AddressSpace, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, 
 use crate::proc::adm_mgr;
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
 use abanto_abi::gdi::{GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA};
+use abanto_abi::grant::{GrantCreateRequest, GRANT_MAGIC};
 use abanto_abi::handoff::{BootHandoffBlock, HardwareInventoryHeader, ProcessRole, MAX_HANDOFF_CAPS};
 use abanto_abi::module_lifecycle::{
     AbantoUri, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleListResponse, VfsOpKind,
     VfsOpRequest, ADM_LIST_CATALOG, ADM_VFS_DATA_MAX, ADM_VFS_REQ_VA, PKG_KIND_ADM, PKG_KIND_AEP,
     URI_SCHEME_ABANTO, URI_SCHEME_USB0,
 };
-use abanto_abi::net_socket::{NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_REQ_VA};
+use abanto_abi::net_socket::{
+    NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_REQ_VA, NET_REQ_FLAG_ZERO_COPY_GRANT,
+};
 use abanto_abi::syscall::{SyscallError, SyscallNumber};
 use abanto_abi::PAGE_SIZE_4K;
 use core::mem::size_of;
@@ -112,7 +115,7 @@ impl DomainControlBlock {
         id: 0,
         role: ProcessRole::Unknown,
         state: DomainState::Empty,
-        space: AddressSpace { pml4_phys: 0 },
+        space: AddressSpace::EMPTY,
         frame: SyscallFrame::ZERO,
         handoff_vaddr: 0,
         caps: [CapabilityToken::EMPTY; MAX_HANDOFF_CAPS],
@@ -549,7 +552,7 @@ pub fn start_first_domain() -> ! {
             dom.handoff_vaddr
         );
         enter_ring3(
-            dom.space.pml4_phys,
+            dom.space.cr3_value(false),
             dom.frame.rcx,
             dom.frame.user_rsp,
             dom.handoff_vaddr,
@@ -869,7 +872,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             };
                             ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                             *frame = ADM_EXEC_DCB.frame;
-                            sb.space.pml4_phys
+                            sb.space.cr3_value(true)
                         }
                     }
                     Err(msg) => {
@@ -962,7 +965,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         };
                         ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                         *frame = ADM_EXEC_DCB.frame;
-                        unload_sb.space.pml4_phys
+                        unload_sb.space.cr3_value(true)
                     }
                     Err(msg) => {
                         adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
@@ -1010,7 +1013,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         };
                         ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                         *frame = ADM_EXEC_DCB.frame;
-                        unload_sb.space.pml4_phys
+                        unload_sb.space.cr3_value(true)
                     }
                     Err(_) => {
                         frame.rax = SyscallError::DeviceBusy as i64 as u64;
@@ -1108,7 +1111,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         };
                         ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                         *frame = ADM_EXEC_DCB.frame;
-                        run_sb.space.pml4_phys
+                        run_sb.space.cr3_value(true)
                     }
                     Err(msg) => {
                         crate::kprintln!("[AEP] Launch rejected: {}", msg);
@@ -1184,7 +1187,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         };
                         ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                         *frame = ADM_EXEC_DCB.frame;
-                        sb.space.pml4_phys
+                        sb.space.cr3_value(true)
                     }
                     Err(msg) => {
                         crate::kprintln!("[VFS] Dispatch unavailable: {}", msg);
@@ -1222,7 +1225,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         };
                         ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                         *frame = ADM_EXEC_DCB.frame;
-                        sb.space.pml4_phys
+                        sb.space.cr3_value(true)
                     }
                     Err(msg) => {
                         crate::kprintln!(
@@ -1268,20 +1271,30 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const NetSocketRequest);
+                let use_zero_copy = (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
                 let data_user_va = req.data_ptr;
                 let data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
-                let in_len = if data_user_va != 0 && req.data_len > 0 {
-                    (req.data_len as usize).min(ADM_NET_DATA_MAX)
-                } else {
-                    0
-                };
                 let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_NET_DATA_SCRATCH);
-                if in_len > 0 {
-                    if let Err(e) = read_user_slice(dom, data_user_va, in_len, &mut scratch[..in_len]) {
-                        frame.rax = e as i64 as u64;
+                let in_len = if use_zero_copy {
+                    if data_user_va != 0 && !crate::proc::grant_validate_owner(data_user_va, dom.id) {
+                        frame.rax = SyscallError::PermissionDenied as i64 as u64;
                         return 0;
                     }
-                }
+                    0
+                } else {
+                    let l = if data_user_va != 0 && req.data_len > 0 {
+                        (req.data_len as usize).min(ADM_NET_DATA_MAX)
+                    } else {
+                        0
+                    };
+                    if l > 0 {
+                        if let Err(e) = read_user_slice(dom, data_user_va, l, &mut scratch[..l]) {
+                            frame.rax = e as i64 as u64;
+                            return 0;
+                        }
+                    }
+                    l
+                };
                 let _ = nic::kick_and_poll_nic();
                 match adm_mgr::prepare_net_dispatch(&req, &scratch[..in_len]) {
                     Ok(sb) => {
@@ -1297,7 +1310,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         };
                         ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                         *frame = ADM_EXEC_DCB.frame;
-                        sb.space.pml4_phys
+                        sb.space.cr3_value(true)
                     }
                     Err(msg) => {
                         crate::kprintln!(
@@ -1368,7 +1381,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                                     };
                                     ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
                                     *frame = ADM_EXEC_DCB.frame;
-                                    return sb.space.pml4_phys;
+                                    return sb.space.cr3_value(true);
                                 }
                                 Err(_) => {}
                             }
@@ -1403,6 +1416,68 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         0
                     }
                 }
+            }
+            SyscallNumber::GrantCreate => {
+                let mut req_buf = [0u8; size_of::<GrantCreateRequest>()];
+                if (arg1 as usize) < req_buf.len() {
+                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    return 0;
+                }
+                if let Err(e) = read_user_slice(dom, arg0, req_buf.len(), &mut req_buf) {
+                    frame.rax = e as i64 as u64;
+                    return 0;
+                }
+                let mut req =
+                    core::ptr::read_unaligned(req_buf.as_ptr() as *const GrantCreateRequest);
+                if req.magic != GRANT_MAGIC {
+                    frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                    return 0;
+                }
+                match crate::proc::grant_create(
+                    dom.id,
+                    dom.space,
+                    req.owner_va,
+                    req.byte_len,
+                    req.peer_domain,
+                    req.perms,
+                    req.flags,
+                ) {
+                    Ok(gid) => {
+                        req.out_grant_id = gid;
+                        let raw_req = core::slice::from_raw_parts(
+                            &req as *const GrantCreateRequest as *const u8,
+                            size_of::<GrantCreateRequest>(),
+                        );
+                        let _ = write_user_bytes(dom, arg0, raw_req);
+                        frame.rax = gid;
+                    }
+                    Err(e) => {
+                        frame.rax = e as i64 as u64;
+                    }
+                }
+                0
+            }
+            SyscallNumber::GrantMap => {
+                let is_adm = cur_idx == ADM_SANDBOX_SENTINEL;
+                match crate::proc::grant_map(
+                    dom.id,
+                    is_adm,
+                    dom.space,
+                    arg0,
+                    arg1,
+                    arg2 as u32,
+                ) {
+                    Ok(mapped_bytes) => frame.rax = mapped_bytes as u64,
+                    Err(e) => frame.rax = e as i64 as u64,
+                }
+                0
+            }
+            SyscallNumber::GrantRevoke => {
+                match crate::proc::grant_revoke(dom.id, arg0) {
+                    Ok(()) => frame.rax = 0,
+                    Err(e) => frame.rax = e as i64 as u64,
+                }
+                0
             }
             SyscallNumber::QueryClock => {
                 frame.rax = KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks());
@@ -1483,14 +1558,14 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 ACTIVE_DOMAIN_IDX = caller_idx;
                 DOMAINS[caller_idx].frame.rax = res;
                 *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.pml4_phys
+                DOMAINS[caller_idx].space.cr3_value(true)
             }
             AdmExecPhase::RunningUnloadForRemove { caller_idx, slot_idx } => {
                 adm_mgr::finish_unload(slot_idx, true);
                 ACTIVE_DOMAIN_IDX = caller_idx;
                 DOMAINS[caller_idx].frame.rax = 0;
                 *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.pml4_phys
+                DOMAINS[caller_idx].space.cr3_value(true)
             }
             AdmExecPhase::RunningUnloadForUpdate {
                 caller_idx,
@@ -1521,7 +1596,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                             ACTIVE_DOMAIN_IDX = caller_idx;
                             DOMAINS[caller_idx].frame.rax = (new_sb.slot_idx + 1) as u64;
                             *frame = DOMAINS[caller_idx].frame;
-                            DOMAINS[caller_idx].space.pml4_phys
+                            DOMAINS[caller_idx].space.cr3_value(true)
                         } else if new_sb.pkg_kind == PKG_KIND_AEP && was_running {
                             match adm_mgr::prepare_run_aep(new_sb.slot_idx) {
                                 Ok(run_sb) => {
@@ -1531,13 +1606,13 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                                         slot_idx: run_sb.slot_idx,
                                     };
                                     *frame = ADM_EXEC_DCB.frame;
-                                    run_sb.space.pml4_phys
+                                    run_sb.space.cr3_value(true)
                                 }
                                 Err(_) => {
                                     ACTIVE_DOMAIN_IDX = caller_idx;
                                     DOMAINS[caller_idx].frame.rax = (new_sb.slot_idx + 1) as u64;
                                     *frame = DOMAINS[caller_idx].frame;
-                                    DOMAINS[caller_idx].space.pml4_phys
+                                    DOMAINS[caller_idx].space.cr3_value(true)
                                 }
                             }
                         } else {
@@ -1547,7 +1622,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                                 slot_idx: new_sb.slot_idx,
                             };
                             *frame = ADM_EXEC_DCB.frame;
-                            new_sb.space.pml4_phys
+                            new_sb.space.cr3_value(true)
                         }
                     }
                     Err(msg) => {
@@ -1555,7 +1630,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                         ACTIVE_DOMAIN_IDX = caller_idx;
                         DOMAINS[caller_idx].frame.rax = SyscallError::InvalidBinary as i64 as u64;
                         *frame = DOMAINS[caller_idx].frame;
-                        DOMAINS[caller_idx].space.pml4_phys
+                        DOMAINS[caller_idx].space.cr3_value(true)
                     }
                 }
             }
@@ -1598,13 +1673,13 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 ACTIVE_DOMAIN_IDX = caller_idx;
                 DOMAINS[caller_idx].frame.rax = ret_val;
                 *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.pml4_phys
+                DOMAINS[caller_idx].space.cr3_value(true)
             }
             AdmExecPhase::RunningPowerControl { caller_idx, mode: _ } => {
                 ACTIVE_DOMAIN_IDX = caller_idx;
                 DOMAINS[caller_idx].frame.rax = exit_code as u64;
                 *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.pml4_phys
+                DOMAINS[caller_idx].space.cr3_value(true)
             }
             AdmExecPhase::RunningNetDispatch {
                 caller_idx,
@@ -1623,10 +1698,12 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 ) {
                     Ok(avail) => {
                         let _ = nic::kick_and_poll_nic();
+                        let use_zero_copy =
+                            (out_req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
                         out_req.data_ptr = data_user_va;
                         out_req.data_cap = data_cap;
                         let caller = &DOMAINS[caller_idx];
-                        if avail > 0 && data_user_va != 0 {
+                        if !use_zero_copy && avail > 0 && data_user_va != 0 {
                             let _ = write_user_bytes(caller, data_user_va, &scratch[..avail]);
                         }
                         let raw_req = core::slice::from_raw_parts(
@@ -1641,7 +1718,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 ACTIVE_DOMAIN_IDX = caller_idx;
                 DOMAINS[caller_idx].frame.rax = ret_val;
                 *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.pml4_phys
+                DOMAINS[caller_idx].space.cr3_value(true)
             }
             AdmExecPhase::RunningGdiDispatch {
                 caller_idx,
@@ -1693,13 +1770,13 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 ACTIVE_DOMAIN_IDX = caller_idx;
                 DOMAINS[caller_idx].frame.rax = ret_val;
                 *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.pml4_phys
+                DOMAINS[caller_idx].space.cr3_value(true)
             }
             AdmExecPhase::Idle => {
                 ACTIVE_DOMAIN_IDX = 0;
                 DOMAINS[0].frame.rax = SyscallError::HardwareFault as i64 as u64;
                 *frame = DOMAINS[0].frame;
-                DOMAINS[0].space.pml4_phys
+                DOMAINS[0].space.cr3_value(true)
             }
         }
     }
@@ -1722,6 +1799,7 @@ unsafe fn switch_to_next_domain(frame: &mut SyscallFrame, mark_exited: bool) -> 
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(DOMAINS[cur_idx].id);
+            let _ = crate::proc::grant_revoke_all_for_domain(DOMAINS[cur_idx].id);
         }
 
         if (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) != 0 {
@@ -1745,6 +1823,7 @@ unsafe fn switch_to_next_domain(frame: &mut SyscallFrame, mark_exited: bool) -> 
                         DOMAINS[candidate].quantum_ticks = 0;
                         DOMAINS[candidate].state = DomainState::Quarantined;
                         crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+                        let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
                         crate::kprintln!(
                             "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
                             dom_id
@@ -1757,7 +1836,7 @@ unsafe fn switch_to_next_domain(frame: &mut SyscallFrame, mark_exited: bool) -> 
                     }
                     ACTIVE_DOMAIN_IDX = candidate;
                     *frame = DOMAINS[candidate].frame;
-                    return DOMAINS[candidate].space.pml4_phys;
+                    return DOMAINS[candidate].space.cr3_value(true);
                 }
             }
 

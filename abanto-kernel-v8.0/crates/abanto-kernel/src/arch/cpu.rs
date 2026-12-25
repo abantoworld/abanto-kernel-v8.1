@@ -621,11 +621,14 @@ pub unsafe extern "C" fn syscall_trampoline() {
             "push r14",
             "push r15",
             "mov rdi, rsp",           // arg0 = &mut SyscallFrame
-            "call {dispatch}",        // returns target CR3 physical address in rax (0 = keep current)
+            "call {dispatch}",        // returns target CR3 (with PCID + optional bit-63 NO_FLUSH) in rax
             "test rax, rax",
             "jz 2f",
             "mov rcx, cr3",
-            "cmp rax, rcx",
+            "mov r8, rax",
+            "shl r8, 1",
+            "shl rcx, 1",
+            "cmp r8, rcx",
             "je 2f",
             "mov cr3, rax",
             "2:",

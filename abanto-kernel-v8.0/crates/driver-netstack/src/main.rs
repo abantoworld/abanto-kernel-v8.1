@@ -22,11 +22,12 @@ mod tcp_bbr;
 use abanto_abi::capability::CapabilityKind;
 use abanto_abi::module_lifecycle::DriverContext;
 use abanto_abi::net_ring::MAX_ETH_FRAME_BYTES;
+use abanto_abi::grant::{GRANT_PERM_READ, GRANT_PERM_RW};
 use abanto_abi::net_socket::{
-    NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_NET_DATA_MAX, CHROMIUM_BRIDGE_MAGIC,
-    NET_MAX_SOCKETS,
+    NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_GRANT_VA,
+    CHROMIUM_BRIDGE_MAGIC, NET_MAX_SOCKETS, NET_REQ_FLAG_ZERO_COPY_GRANT,
 };
-use abanto_abi::syscall::{sys_console_write, sys_exit};
+use abanto_abi::syscall::{sys_console_write, sys_exit, sys_grant_map};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
@@ -1219,6 +1220,47 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         return -1;
     }
 
+    // Optional zero-copy capability grant mapping (`.aep` <-> `netstack.adm`).
+    // When `NET_REQ_FLAG_ZERO_COPY_GRANT` is set, `req.data_ptr` carries the `grant_id`,
+    // which we map directly into `ADM_NET_GRANT_VA` without a 16 KiB bounce copy.
+    let active_grant_id: u64 = if (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0 && req.data_ptr != 0 {
+        req.data_ptr
+    } else {
+        0
+    };
+    let grant_mapped_bytes: usize = if active_grant_id != 0 {
+        let req_perms = if req.op == NetSocketOp::Send as u32 {
+            GRANT_PERM_READ
+        } else {
+            GRANT_PERM_RW
+        };
+        let mapped = sys_grant_map(active_grant_id, ADM_NET_GRANT_VA, req_perms);
+        if mapped <= 0 {
+            req.status_code = -14;
+            req.set_summary(b"Denied: Zero-copy grant map failed");
+            populate_telemetry(st, req);
+            return -14;
+        }
+        req.data_ptr = ADM_NET_GRANT_VA;
+        (mapped as usize).min(ADM_NET_DATA_MAX)
+    } else {
+        0
+    };
+    let grant_bounds: Option<CheriBounds> = if grant_mapped_bytes > 0 {
+        Some(CheriBounds::new(
+            ADM_NET_GRANT_VA,
+            grant_mapped_bytes as u64,
+            if req.op == NetSocketOp::Send as u32 {
+                CHERI_PERM_READ
+            } else {
+                CHERI_PERM_RW
+            },
+            1,
+        ))
+    } else {
+        None
+    };
+
     let rc: i64 = match req.op {
         x if x == NetSocketOp::Open as u32 => {
             let mut found = None;
@@ -1371,7 +1413,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
-            } else if !st.firewall.check_data_window(req.data_ptr, len, CHERI_PERM_READ) {
+            } else if !match grant_bounds {
+                Some(gb) => st.firewall.check_region(gb, req.data_ptr, len as u64, CHERI_PERM_READ),
+                None => st.firewall.check_data_window(req.data_ptr, len, CHERI_PERM_READ),
+            } {
                 req.status_code = -14;
                 req.set_summary(b"CHERI spatial bounds violation on Send");
                 -14
@@ -1483,7 +1528,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
-            } else if !st.firewall.check_data_window(req.data_ptr, cap, CHERI_PERM_WRITE) {
+            } else if !match grant_bounds {
+                Some(gb) => st.firewall.check_region(gb, req.data_ptr, cap as u64, CHERI_PERM_WRITE),
+                None => st.firewall.check_data_window(req.data_ptr, cap, CHERI_PERM_WRITE),
+            } {
                 req.status_code = -14;
                 req.set_summary(b"CHERI spatial bounds violation on Recv");
                 -14
@@ -1820,6 +1868,9 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
     };
 
+    if active_grant_id != 0 {
+        req.data_ptr = active_grant_id;
+    }
     populate_telemetry(st, req);
     rc
 }

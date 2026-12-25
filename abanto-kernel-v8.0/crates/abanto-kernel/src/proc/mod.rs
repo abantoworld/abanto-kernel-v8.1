@@ -5,6 +5,7 @@ pub mod abanto_bin;
 pub mod adm_mgr;
 pub mod domain;
 pub mod gdi_mgr;
+pub mod grant;
 
 use ai_shield::{AiBehavioralShield, BehavioralVerdict, DomainBehaviorProfile};
 use hw_enclave::{HardwareEnclaveContext, HardwareSecurityEnclaveManager, TeeHardwareCaps};
@@ -148,4 +149,86 @@ pub fn enclave_sev_mask() -> u64 {
 #[inline]
 pub fn enclave_get_domain(domain_id: u64) -> Option<HardwareEnclaveContext> {
     HW_ENCLAVE.with_lock(|m| m.get_enclave(domain_id))
+}
+
+pub struct GrantTableCell {
+    lock: AtomicBool,
+    inner: UnsafeCell<grant::GrantTable>,
+}
+
+// SAFETY: Access to `GrantTable` is serialized via `AtomicBool` spinlock.
+unsafe impl Sync for GrantTableCell {}
+
+impl GrantTableCell {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            inner: UnsafeCell::new(grant::GrantTable::new()),
+        }
+    }
+
+    #[inline]
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut grant::GrantTable) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let res = unsafe { f(&mut *self.inner.get()) };
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+}
+
+pub static GRANT_TABLE: GrantTableCell = GrantTableCell::new();
+
+#[inline]
+pub fn grant_create(
+    owner_domain: u64,
+    owner_space: crate::mm::paging::AddressSpace,
+    owner_va: u64,
+    byte_len: u64,
+    peer_domain: u64,
+    perms: u32,
+    flags: u32,
+) -> Result<u64, abanto_abi::syscall::SyscallError> {
+    GRANT_TABLE.with_lock(|t| {
+        t.create(owner_domain, owner_space, owner_va, byte_len, peer_domain, perms, flags)
+    })
+}
+
+#[inline]
+pub fn grant_map(
+    caller_domain: u64,
+    is_adm_sandbox: bool,
+    peer_space: crate::mm::paging::AddressSpace,
+    grant_id: u64,
+    peer_va: u64,
+    req_perms: u32,
+) -> Result<usize, abanto_abi::syscall::SyscallError> {
+    GRANT_TABLE.with_lock(|t| {
+        t.map_into_peer(caller_domain, is_adm_sandbox, peer_space, grant_id, peer_va, req_perms)
+    })
+}
+
+#[inline]
+pub fn grant_revoke(caller_domain: u64, grant_id: u64) -> Result<(), abanto_abi::syscall::SyscallError> {
+    GRANT_TABLE.with_lock(|t| t.revoke(caller_domain, grant_id))
+}
+
+#[inline]
+pub fn grant_unmap_peer(grant_id: u64) {
+    GRANT_TABLE.with_lock(|t| t.unmap_peer_mapping(grant_id));
+}
+
+#[inline]
+pub fn grant_validate_owner(grant_id: u64, owner_domain: u64) -> bool {
+    GRANT_TABLE.with_lock(|t| t.validate_owner(grant_id, owner_domain))
+}
+
+#[inline]
+pub fn grant_revoke_all_for_domain(domain_id: u64) -> usize {
+    GRANT_TABLE.with_lock(|t| t.revoke_all_for_domain(domain_id))
 }

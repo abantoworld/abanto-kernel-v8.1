@@ -18,7 +18,12 @@ pub const AEP_ID_CHROME: u16 = 203;
 pub const ADM_NET_RING_VA: u64 = 0x0000_0040_0000_0000;
 pub const ADM_NET_REQ_VA: u64 = 0x0000_0066_0000_0000;
 pub const ADM_NET_DATA_VA: u64 = 0x0000_0068_0000_0000;
+pub const ADM_NET_GRANT_VA: u64 = 0x0000_006A_0000_0000;
 pub const ADM_NET_DATA_MAX: usize = 16 * 1024; // 16 KiB zero-copy packet/HTTP payload window
+
+/// Bit set in `NetSocketRequest.flags` when `data_ptr` carries a zero-copy `grant_id`
+/// instead of a bounce-copied user pointer.
+pub const NET_REQ_FLAG_ZERO_COPY_GRANT: u32 = 1 << 16;
 
 pub const NET_MAX_SOCKETS: usize = 32;
 

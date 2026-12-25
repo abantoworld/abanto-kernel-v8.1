@@ -40,8 +40,18 @@ pub enum SyscallNumber {
     InjectKeyEvent = 25,
     /// Dispatches a versioned GDI v1.0 graphics request (`GdiRequest`) to `asutra_gpu.adm` or GOP fallback.
     GdiDispatch = 26,
+    /// Creates a zero-copy capability grant sharing owner physical frames with a peer domain.
+    GrantCreate = 27,
+    /// Maps an authorized zero-copy grant into the caller's Ring-3 address space with `FLAG_BORROWED`.
+    GrantMap = 28,
+    /// Revokes a zero-copy grant owned by the caller, unmapping peer PTEs and flushing TLB/INVPCID.
+    GrantRevoke = 29,
     ExitDomain = 60,
 }
+
+pub const SYS_GRANT_CREATE: u64 = SyscallNumber::GrantCreate as u64;
+pub const SYS_GRANT_MAP: u64 = SyscallNumber::GrantMap as u64;
+pub const SYS_GRANT_REVOKE: u64 = SyscallNumber::GrantRevoke as u64;
 
 #[repr(i64)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -89,6 +99,9 @@ impl SyscallNumber {
             24 => Some(Self::NetClose),
             25 => Some(Self::InjectKeyEvent),
             26 => Some(Self::GdiDispatch),
+            27 => Some(Self::GrantCreate),
+            28 => Some(Self::GrantMap),
+            29 => Some(Self::GrantRevoke),
             60 => Some(Self::ExitDomain),
             _ => None,
         }
@@ -544,6 +557,61 @@ pub fn sys_gdi_dispatch(
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     {
         let _ = (gdi_cap, req, data);
+        0
+    }
+}
+
+/// Creates a zero-copy capability grant over `[owner_va, owner_va + byte_len)` for `peer_domain`.
+/// Returns positive `grant_id` on success (and writes `req.out_grant_id`), or negative `SyscallError`.
+#[inline(always)]
+pub fn sys_grant_create(req: &mut crate::grant::GrantCreateRequest) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(
+            SyscallNumber::GrantCreate,
+            req as *mut _ as u64,
+            core::mem::size_of::<crate::grant::GrantCreateRequest>() as u64,
+            0,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = req;
+        0
+    }
+}
+
+/// Maps an authorized zero-copy grant directly into the caller's Ring-3 page table at `peer_va`.
+/// Returns mapped byte count on success, or negative `SyscallError`.
+#[inline(always)]
+pub fn sys_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(
+            SyscallNumber::GrantMap,
+            grant_id,
+            peer_va,
+            req_perms as u64,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (grant_id, peer_va, req_perms);
+        0
+    }
+}
+
+/// Revokes a zero-copy grant owned by the calling domain, unmapping peer PTEs and invalidating TLB.
+/// Returns `0` on success, or negative `SyscallError`.
+#[inline(always)]
+pub fn sys_grant_revoke(grant_id: u64) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(SyscallNumber::GrantRevoke, grant_id, 0, 0)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = grant_id;
         0
     }
 }
