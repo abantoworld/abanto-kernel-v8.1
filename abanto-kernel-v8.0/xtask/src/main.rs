@@ -390,7 +390,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             &adm_flags,
             None,
         );
-        pack_adm_file(&v1_elf, &build_dir.join("audio.adm"), 101, 0x8086, 0x2668);
+        pack_adm_file(&v1_elf, &build_dir.join("audio.adm"), 101, 0x8086, 0x2668, true);
 
         let v2_elf = cargo_build_crate_features(
             root,
@@ -400,7 +400,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             &adm_flags,
             Some("v2"),
         );
-        pack_adm_file(&v2_elf, &build_dir.join("audio_v2.adm"), 101, 0x8086, 0x2668);
+        pack_adm_file(&v2_elf, &build_dir.join("audio_v2.adm"), 101, 0x8086, 0x2668, true);
     }
 
     if !incremental || !build_dir.join("videoplayer.aep").exists() || !build_dir.join("firefox.aep").exists() {
@@ -441,6 +441,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_ABANTOFS,
             AFS24_PCI_VENDOR,
             AFS24_PCI_DEVICE,
+            true,
         );
 
         let afs_v2_elf = cargo_build_crate_features(
@@ -457,6 +458,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_ABANTOFS,
             AFS24_PCI_VENDOR,
             AFS24_PCI_DEVICE,
+            true,
         );
     }
 
@@ -479,6 +481,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_ATA_AHCI,
             0x8086,
             0x7010,
+            true,
         );
     }
 
@@ -501,6 +504,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_ACPI_POWER,
             0x8086,
             0x7113,
+            true,
         );
     }
 
@@ -523,6 +527,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_NETSTACK,
             0x8086,
             0x10D3,
+            true,
         );
     }
 
@@ -545,6 +550,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_PS2_MOUSE,
             0xFFFF,
             0x0001,
+            true,
         );
     }
 
@@ -567,6 +573,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_USB_XHCI_HID,
             0x1B36,
             0x000D,
+            true,
         );
     }
 
@@ -589,6 +596,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_HYBRID_INPUT,
             0xFFFF,
             0x0002,
+            true,
         );
     }
 
@@ -611,6 +619,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ADM_ID_ASUTRA_GPU,
             0x1AF4,
             0x1050,
+            true,
         );
     }
 

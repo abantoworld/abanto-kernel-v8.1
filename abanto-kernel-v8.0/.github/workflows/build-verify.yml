@@ -18,7 +18,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Verify SHA-256 sync between bundle scripts
         shell: bash
@@ -109,14 +109,16 @@ jobs:
           set -euo pipefail
           mkdir -p build
           clang --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -nostdlib -O2 \
+            -fuse-ld=lld -fno-pie -Wl,-no-pie -Wl,--unresolved-symbols=ignore-all \
             -Icrates/abanto-sdk/include \
-            -c crates/abanto-sdk/examples/hello_c_app.c \
-            -o build/hello_c_app.o
+            crates/abanto-sdk/examples/hello_c_app.c \
+            -o build/hello_c_app.elf
           clang --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -nostdlib -O2 \
+            -fuse-ld=lld -fno-pie -Wl,-no-pie -Wl,--unresolved-symbols=ignore-all \
             -Icrates/abanto-sdk/include \
-            -c crates/abanto-sdk/examples/hello_c_drv.c \
-            -o build/hello_c_drv.o
-          ls -lh build/hello_c_app.o build/hello_c_drv.o
+            crates/abanto-sdk/examples/hello_c_drv.c \
+            -o build/hello_c_drv.elf
+          ls -lh build/hello_c_app.elf build/hello_c_drv.elf
 
       - name: Build release disk image
         working-directory: abanto-kernel-v8.0
@@ -159,7 +161,7 @@ jobs:
 
       - name: Upload build image and serial boot log artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: abanto-kernel-build-and-boot-logs
           path: |
