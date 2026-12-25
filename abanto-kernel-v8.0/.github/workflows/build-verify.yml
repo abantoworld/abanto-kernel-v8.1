@@ -107,18 +107,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
-          clang --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -nostdlib -O2 \
-            -fuse-ld=lld -fno-pie -Wl,-no-pie -Wl,--unresolved-symbols=ignore-all \
-            -Icrates/abanto-sdk/include \
-            crates/abanto-sdk/examples/hello_c_app.c \
-            -o build/hello_c_app.elf
-          clang --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -nostdlib -O2 \
-            -fuse-ld=lld -fno-pie -Wl,-no-pie -Wl,--unresolved-symbols=ignore-all \
-            -Icrates/abanto-sdk/include \
-            crates/abanto-sdk/examples/hello_c_drv.c \
-            -o build/hello_c_drv.elf
-          ls -lh build/hello_c_app.elf build/hello_c_drv.elf
+          bash scripts/build_c_abi.sh
 
       - name: Build release disk image
         working-directory: abanto-kernel-v8.0
