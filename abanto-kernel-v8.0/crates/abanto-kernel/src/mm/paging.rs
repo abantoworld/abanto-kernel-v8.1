@@ -150,6 +150,29 @@ pub fn invpcid_is_active() -> bool {
     INVPCID_ENABLED.load(Ordering::Acquire)
 }
 
+/// Mirrors BSP's `CR4.PCIDE` and `IA32_PAT` Write-Combining state onto an AP core
+/// before the AP loads any PCID-tagged `CR3` register.
+pub fn enable_pcid_and_pat_on_ap() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        if pcid_is_active() {
+            let mut raw_cr3: u64;
+            core::arch::asm!("mov {}, cr3", out(reg) raw_cr3, options(nomem, nostack));
+            if (raw_cr3 & CR3_PCID_MASK) != 0 {
+                let clean = raw_cr3 & ADDR_MASK;
+                core::arch::asm!("mov cr3, {}", in(reg) clean, options(nostack, preserves_flags));
+            }
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            if (cr4 & CR4_PCIDE) == 0 {
+                cr4 |= CR4_PCIDE;
+                core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+            }
+        }
+        init_pat_wc();
+    }
+}
+
 /// Allocates a deterministic non-zero 12-bit PCID (`1..=4095`) for a Ring-3 domain.
 /// PCID `0` is reserved strictly for kernel/boot context.
 pub fn alloc_pcid() -> u16 {
@@ -509,6 +532,7 @@ impl AddressSpace {
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
         }
+        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
         Some(old_phys)
     }
 
@@ -547,6 +571,7 @@ impl AddressSpace {
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
         }
+        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
         Some(old_phys)
     }
 
@@ -680,6 +705,7 @@ impl AddressSpace {
         }
         if self.pcid != 0 {
             invpcid_single_context(self.pcid);
+            crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, u64::MAX);
         }
         crate::mm::frame::free_frame(self.pml4_phys);
     }

@@ -88,6 +88,12 @@ pub fn read_byte_nonblocking() -> Option<u8> {
 }
 
 pub fn write_bytes(bytes: &[u8]) {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    let saved_rflags: u64 = unsafe {
+        let rf: u64;
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) rf, options(nomem, preserves_flags));
+        rf
+    };
     while SERIAL_SPINLOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -101,6 +107,12 @@ pub fn write_bytes(bytes: &[u8]) {
         write_byte(b);
     }
     SERIAL_SPINLOCK.store(false, Ordering::Release);
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    if (saved_rflags & 0x200) != 0 {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
 }
 
 pub struct SerialWriter;

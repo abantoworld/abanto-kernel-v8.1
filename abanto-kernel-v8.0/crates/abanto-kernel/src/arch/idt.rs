@@ -1,0 +1,377 @@
+//! x86_64 Shared Interrupt Descriptor Table (IDT), Preemptive LAPIC Timer ISR (0x20),
+//! Hardware IPI TLB Shootdown ISR (0xF0), and Fault Handlers (`#![no_std]`, zero-heap).
+
+use crate::arch::apic::{
+    is_lapic_in_service, lapic_eoi, process_local_tlb_shootdown, IPI_TLB_SHOOTDOWN_VECTOR,
+    LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR,
+};
+use crate::arch::cpu::{
+    halt_forever, irq12_input_handler, irq1_input_handler, pic_master_irq_handler,
+    pic_slave_irq_handler, record_timer_tick, remap_and_mask_pic, TrapFrame, IRQ_BIT_TIMER,
+    KERNEL_CS,
+};
+use core::mem::size_of;
+
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+pub struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+impl IdtEntry {
+    const fn missing() -> Self {
+        Self {
+            offset_low: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_high: 0,
+            zero: 0,
+        }
+    }
+
+    pub fn set_handler(&mut self, handler_addr: u64, ist: u8, dpl3: bool) {
+        self.offset_low = handler_addr as u16;
+        self.selector = KERNEL_CS;
+        self.ist = ist & 0x7;
+        self.type_attr = if dpl3 { 0xEE } else { 0x8E };
+        self.offset_mid = (handler_addr >> 16) as u16;
+        self.offset_high = (handler_addr >> 32) as u32;
+        self.zero = 0;
+    }
+}
+
+#[repr(C, align(16))]
+pub struct IdtTable {
+    entries: [IdtEntry; 256],
+}
+
+static mut IDT: IdtTable = IdtTable {
+    entries: [IdtEntry::missing(); 256],
+};
+
+#[repr(C, packed)]
+struct IdtDescriptor {
+    limit: u16,
+    base: u64,
+}
+
+/// Loads the shared 256-entry IDT into the calling core's IDTR (`lidt`).
+#[inline]
+pub unsafe fn load_shared_idt() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let idtr = IdtDescriptor {
+            limit: (size_of::<IdtTable>() - 1) as u16,
+            base: core::ptr::addr_of!(IDT) as u64,
+        };
+        core::arch::asm!("lidt [{idtr}]", idtr = in(reg) &idtr, options(nostack, preserves_flags));
+    }
+}
+
+/// Populates all CPU exception gates, legacy PIC IRQ0..15 remapped gates,
+/// LAPIC timer preemption vector (`0x20`), and IPI TLB shootdown vector (`0xF0`).
+pub unsafe fn init_idt_gates() {
+    unsafe {
+        IDT.entries[6].set_handler(ud_handler as *const () as u64, 0, false);
+        IDT.entries[8].set_handler(df_handler as *const () as u64, 1, false);
+        IDT.entries[13].set_handler(gp_handler as *const () as u64, 0, false);
+        IDT.entries[14].set_handler(pf_handler as *const () as u64, 0, false);
+
+        remap_and_mask_pic();
+        let master_irq = pic_master_irq_handler as *const () as u64;
+        let slave_irq = pic_slave_irq_handler as *const () as u64;
+        let mut vec = 32usize;
+        while vec < 40 {
+            IDT.entries[vec].set_handler(master_irq, 0, false);
+            vec += 1;
+        }
+        while vec < 48 {
+            IDT.entries[vec].set_handler(slave_irq, 0, false);
+            vec += 1;
+        }
+
+        // Vector 0x20 (32): Preemptive LAPIC Timer (+ PIT fallback during early boot)
+        IDT.entries[LAPIC_TIMER_VECTOR as usize]
+            .set_handler(lapic_timer_isr_trampoline as *const () as u64, 0, false);
+        IDT.entries[33].set_handler(irq1_input_handler as *const () as u64, 0, false);
+        IDT.entries[44].set_handler(irq12_input_handler as *const () as u64, 0, false);
+
+        // Vector 0xF0 (240): Hardware IPI TLB Shootdown
+        IDT.entries[IPI_TLB_SHOOTDOWN_VECTOR as usize]
+            .set_handler(ipi_tlb_shootdown_trampoline as *const () as u64, 0, false);
+        // Vector 0xFF (255): LAPIC Spurious Interrupt
+        IDT.entries[LAPIC_SPURIOUS_VECTOR as usize]
+            .set_handler(lapic_spurious_handler as *const () as u64, 0, false);
+
+        load_shared_idt();
+    }
+}
+
+#[repr(C)]
+pub struct InterruptFrame {
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+#[inline(always)]
+unsafe fn ensure_kernel_gs_for_fault(cs: u64) {
+    if (cs & 3) == 3 {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        unsafe {
+            core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+extern "x86-interrupt" fn ud_handler(frame: InterruptFrame) {
+    unsafe { ensure_kernel_gs_for_fault(frame.cs) };
+    let dom_id = crate::proc::domain::active_domain_id();
+    if dom_id != 0 {
+        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+        let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
+    }
+    crate::kprintln!(
+        "[FAULT #UD] cpu={} domain={} rip={:#x} cs={:#x}",
+        crate::arch::smp::current_cpu_id(),
+        dom_id,
+        frame.rip,
+        frame.cs
+    );
+    halt_forever();
+}
+
+extern "x86-interrupt" fn df_handler(frame: InterruptFrame, err: u64) -> ! {
+    unsafe { ensure_kernel_gs_for_fault(frame.cs) };
+    crate::kprintln!(
+        "[FAULT #DF] err={:#x} rip={:#x} cs={:#x} rsp={:#x}",
+        err,
+        frame.rip,
+        frame.cs,
+        frame.rsp
+    );
+    halt_forever();
+}
+
+extern "x86-interrupt" fn gp_handler(frame: InterruptFrame, err: u64) {
+    unsafe { ensure_kernel_gs_for_fault(frame.cs) };
+    let dom_id = crate::proc::domain::active_domain_id();
+    if dom_id != 0 {
+        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+        let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
+    }
+    crate::kprintln!(
+        "[FAULT #GP] cpu={} domain={} err={:#x} rip={:#x} cs={:#x}",
+        crate::arch::smp::current_cpu_id(),
+        dom_id,
+        err,
+        frame.rip,
+        frame.cs
+    );
+    halt_forever();
+}
+
+extern "x86-interrupt" fn pf_handler(frame: InterruptFrame, err: u64) {
+    unsafe { ensure_kernel_gs_for_fault(frame.cs) };
+    let mut cr2: u64 = 0;
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
+    }
+    let dom_id = crate::proc::domain::active_domain_id();
+    if dom_id != 0 {
+        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+        let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
+        crate::proc::shield_record_page_fault(dom_id);
+        let (verdict, _) = crate::proc::shield_evaluate_and_adapt(dom_id, false);
+        crate::kprintln!(
+            "[FAULT #PF] cpu={} domain={} verdict={:?} cr2={:#x} err={:#x} rip={:#x} cs={:#x}",
+            crate::arch::smp::current_cpu_id(),
+            dom_id,
+            verdict,
+            cr2,
+            err,
+            frame.rip,
+            frame.cs
+        );
+    } else {
+        crate::kprintln!(
+            "[FAULT #PF] cpu={} cr2={:#x} err={:#x} rip={:#x} cs={:#x}",
+            crate::arch::smp::current_cpu_id(),
+            cr2,
+            err,
+            frame.rip,
+            frame.cs
+        );
+    }
+    halt_forever();
+}
+
+extern "x86-interrupt" fn lapic_spurious_handler(_frame: InterruptFrame) {
+    // Spurious interrupts MUST NOT send EOI per Intel SDM Vol. 3A 10.9.
+}
+
+/// Rust handler invoked by `lapic_timer_isr_trampoline` (vector `0x20`).
+/// Acknowledges LAPIC EOI (or PIC EOI if fired before APIC masking), processes any pending
+/// IPI TLB shootdown, and performs preemptive Ring-3 time-slice switching when warranted.
+///
+/// Returns `0` to resume the interrupted context or non-zero `CR3` (with PCID/bit-63)
+/// when `frame` was swapped to another runnable Ring-3 domain.
+#[no_mangle]
+pub extern "C" fn lapic_timer_irq_dispatch(frame: &mut TrapFrame) -> u64 {
+    if is_lapic_in_service(LAPIC_TIMER_VECTOR) {
+        lapic_eoi();
+    } else {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        unsafe {
+            crate::arch::serial::outb(0x20, 0x20);
+        }
+    }
+
+    record_timer_tick(IRQ_BIT_TIMER);
+    crate::arch::smp::current_cpu()
+        .timer_ticks
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    process_local_tlb_shootdown();
+
+    // Only preempt when interrupting Ring-3 user execution (`CS.RPL == 3`)
+    if (frame.cs & 3) == 3 {
+        crate::proc::scheduler::on_timer_tick_preempt(frame)
+    } else {
+        0
+    }
+}
+
+/// Rust handler invoked by `ipi_tlb_shootdown_trampoline` (vector `0xF0`).
+#[no_mangle]
+pub extern "C" fn ipi_tlb_shootdown_dispatch() {
+    process_local_tlb_shootdown();
+    lapic_eoi();
+}
+
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[naked]
+pub unsafe extern "C" fn lapic_timer_isr_trampoline() {
+    unsafe {
+        core::arch::naked_asm!(
+            "test qword ptr [rsp + 8], 3",
+            "jz 1f",
+            "swapgs",
+            "1:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rdi",
+            "push rsi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov rdi, rsp",
+            "call {handler}",
+            "test rax, rax",
+            "jz 2f",
+            "mov rcx, cr3",
+            "mov r8, rax",
+            "shl r8, 1",
+            "shl rcx, 1",
+            "cmp r8, rcx",
+            "je 2f",
+            "mov cr3, rax",
+            "2:",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rsi",
+            "pop rdi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "test qword ptr [rsp + 8], 3",
+            "jz 3f",
+            "swapgs",
+            "3:",
+            "iretq",
+            handler = sym lapic_timer_irq_dispatch,
+        );
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(kani))))]
+pub unsafe extern "C" fn lapic_timer_isr_trampoline() {}
+
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[naked]
+pub unsafe extern "C" fn ipi_tlb_shootdown_trampoline() {
+    unsafe {
+        core::arch::naked_asm!(
+            "test qword ptr [rsp + 8], 3",
+            "jz 1f",
+            "swapgs",
+            "1:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rdi",
+            "push rsi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "call {handler}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rsi",
+            "pop rdi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "test qword ptr [rsp + 8], 3",
+            "jz 2f",
+            "swapgs",
+            "2:",
+            "iretq",
+            handler = sym ipi_tlb_shootdown_dispatch,
+        );
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(kani))))]
+pub unsafe extern "C" fn ipi_tlb_shootdown_trampoline() {}

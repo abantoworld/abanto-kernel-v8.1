@@ -212,7 +212,16 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Wake all SMP AP cores after NIC & memory structures are initialized
+    // Calibrate & start BSP Local APIC ~2 ms periodic preemption timer before waking APs
+    let lapic_2ms_ticks = arch::apic::init_bsp_apic();
+    kprintln!(
+        "[APIC] LAPIC periodic timer active (vec={:#x}, IPI={:#x}, 2ms={} ticks)",
+        arch::apic::LAPIC_TIMER_VECTOR,
+        arch::apic::IPI_TLB_SHOOTDOWN_VECTOR,
+        lapic_2ms_ticks
+    );
+
+    // Wake all SMP AP cores after APIC, NIC & memory structures are initialized
     hw_header.online_cpu_count = arch::smp::init_smp_cores();
     kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
 

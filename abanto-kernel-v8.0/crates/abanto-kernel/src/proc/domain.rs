@@ -1,11 +1,11 @@
 //! Ring-3 Domain Isolation, Capability Table, Zero-Copy IPC & Syscall Dispatcher
 
 use crate::arch::cpu::{
-    enter_ring3, halt_forever, halt_until_irq, irq_pending_mask, take_irq_pending, timer_irq_ticks,
-    SyscallFrame, IRQ_BIT_INPUT, IRQ_BIT_TIMER,
+    enter_ring3_trapframe, halt_forever, halt_until_irq, irq_pending_mask, take_irq_pending,
+    timer_irq_ticks, TrapFrame, IRQ_BIT_INPUT, IRQ_BIT_TIMER, USER_CS, USER_DS,
 };
 use crate::arch::serial::write_bytes;
-use crate::arch::smp;
+use crate::arch::smp::{self, ADM_SANDBOX_CPU_IDX, NO_DOMAIN_IDX};
 use crate::hw::{gpu, nic, nvme, xhci};
 use crate::mm::frame::{alloc_frame, hhdm_offset};
 use crate::mm::frame::hhdm_offset as _hhdm;
@@ -26,9 +26,10 @@ use abanto_abi::net_socket::{
 use abanto_abi::syscall::{SyscallError, SyscallNumber};
 use abanto_abi::PAGE_SIZE_4K;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-const ADM_SANDBOX_SENTINEL: usize = usize::MAX;
+const ADM_SANDBOX_SENTINEL: usize = ADM_SANDBOX_CPU_IDX as usize;
+const NO_RUNNING_CPU: u32 = u32::MAX;
 
 pub const MAX_DOMAINS: usize = 8;
 const IPC_RING_SLOTS: usize = 16;
@@ -101,8 +102,9 @@ pub struct DomainControlBlock {
     pub id: u64,
     pub role: ProcessRole,
     pub state: DomainState,
+    pub running_on_cpu: u32,
     pub space: AddressSpace,
-    pub frame: SyscallFrame,
+    pub frame: TrapFrame,
     pub handoff_vaddr: u64,
     pub caps: [CapabilityToken; MAX_HANDOFF_CAPS],
     pub cap_count: usize,
@@ -115,8 +117,9 @@ impl DomainControlBlock {
         id: 0,
         role: ProcessRole::Unknown,
         state: DomainState::Empty,
+        running_on_cpu: NO_RUNNING_CPU,
         space: AddressSpace::EMPTY,
-        frame: SyscallFrame::ZERO,
+        frame: TrapFrame::ZERO,
         handoff_vaddr: 0,
         caps: [CapabilityToken::EMPTY; MAX_HANDOFF_CAPS],
         cap_count: 0,
@@ -179,7 +182,6 @@ enum AdmExecPhase {
 }
 
 static mut DOMAINS: [DomainControlBlock; MAX_DOMAINS] = [const { DomainControlBlock::EMPTY }; MAX_DOMAINS];
-static mut ACTIVE_DOMAIN_IDX: usize = 0;
 static mut DOMAIN_COUNT: usize = 0;
 static mut IPC_MAILBOX: IpcMailbox = IpcMailbox::new();
 static mut ADM_EXEC_DCB: DomainControlBlock = DomainControlBlock::EMPTY;
@@ -191,6 +193,67 @@ static mut SYSCALL_NET_DATA_SCRATCH: [u8; ADM_NET_DATA_MAX] = [0u8; ADM_NET_DATA
 static mut SYSCALL_GDI_DATA_SCRATCH: [u8; ADM_GDI_DATA_MAX] = [0u8; ADM_GDI_DATA_MAX];
 static NEXT_CAP_HANDLE: AtomicU64 = AtomicU64::new(100);
 static KERNEL_TICKS: AtomicU64 = AtomicU64::new(1);
+static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
+static ADM_SANDBOX_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct SchedLockGuard {
+    active: bool,
+}
+
+impl SchedLockGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while SCHED_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::arch::apic::process_local_tlb_shootdown();
+            core::hint::spin_loop();
+        }
+        Self { active: true }
+    }
+
+    #[inline]
+    fn release_now(&mut self) {
+        if self.active {
+            SCHED_LOCK.store(false, Ordering::Release);
+            self.active = false;
+        }
+    }
+
+    #[inline]
+    fn reacquire(&mut self) {
+        if !self.active {
+            while SCHED_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                crate::arch::apic::process_local_tlb_shootdown();
+                core::hint::spin_loop();
+            }
+            self.active = true;
+        }
+    }
+}
+
+impl Drop for SchedLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+fn wait_and_claim_adm_sandbox(guard: &mut SchedLockGuard) {
+    while ADM_SANDBOX_BUSY
+        .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        guard.release_now();
+        crate::arch::apic::process_local_tlb_shootdown();
+        core::hint::spin_loop();
+        guard.reacquire();
+    }
+}
 
 pub fn register_domain(
     role: ProcessRole,
@@ -470,11 +533,15 @@ pub fn register_domain(
         let handoff_dst = (hhdm_offset() + handoff_phys) as *mut BootHandoffBlock;
         core::ptr::write_volatile(handoff_dst, handoff);
 
-        let mut frame = SyscallFrame::ZERO;
+        let mut frame = TrapFrame::ZERO;
+        frame.rip = entry_rip;
         frame.rcx = entry_rip;
+        frame.rflags = 0x202;
         frame.r11 = 0x202;
-        frame.user_rsp = stack_top;
+        frame.rsp = stack_top;
         frame.rdi = handoff_vaddr;
+        frame.cs = USER_CS as u64;
+        frame.ss = USER_DS as u64;
 
         let stack_bytes = (32 * 1024) as u32;
         let stack_base = (stack_top.saturating_add(8)).saturating_sub(stack_bytes as u64);
@@ -499,6 +566,7 @@ pub fn register_domain(
             id: domain_id,
             role,
             state: DomainState::Runnable,
+            running_on_cpu: NO_RUNNING_CPU,
             space,
             frame,
             handoff_vaddr,
@@ -508,22 +576,13 @@ pub fn register_domain(
             enclave,
         };
         DOMAIN_COUNT += 1;
-        let _ = smp::enqueue_on_core(idx, domain_id);
+        let _ = smp::enqueue_on_core(idx, domain_id as u32);
         Ok(idx)
     }
 }
 
 pub fn active_domain_id() -> u64 {
-    unsafe {
-        let idx = ACTIVE_DOMAIN_IDX;
-        if idx == ADM_SANDBOX_SENTINEL {
-            ADM_EXEC_DCB.id
-        } else if idx < DOMAIN_COUNT {
-            DOMAINS[idx].id
-        } else {
-            0
-        }
-    }
+    smp::current_cpu().current_domain.load(Ordering::Acquire) as u64
 }
 
 pub fn start_first_domain() -> ! {
@@ -532,31 +591,34 @@ pub fn start_first_domain() -> ! {
             crate::kprintln!("[KERNEL] No runnable Ring-3 domains loaded; halting.");
             halt_forever();
         }
-        ACTIVE_DOMAIN_IDX = 0;
-        let dom = &mut DOMAINS[0];
-        let is_ui = matches!(dom.role, ProcessRole::AsutraGui);
-        let (verdict, quantum) = crate::proc::shield_evaluate_and_adapt(dom.id, is_ui);
-        if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
-            dom.quantum_ticks = 0;
-            dom.state = DomainState::Quarantined;
-            crate::kprintln!("[AI-SHIELD] Initial domain {} quarantined; halting.", dom.id);
-            halt_forever();
-        }
-        dom.quantum_ticks = quantum;
+
+        // Release all AP cores so they can pull/steal ready domains (e.g. asutra-gui.aui) concurrently
+        smp::signal_scheduler_ready();
+
+        let bsp_cpu = smp::current_cpu();
+        let first_id = smp::pop_or_steal_domain(0).unwrap_or(DOMAINS[0].id as u32);
+        let claimed = claim_domain_for_dispatch(first_id, 0);
+        let (dom_idx, frame, cr3_val, quantum) = match claimed {
+            Some(v) => v,
+            None => {
+                crate::kprintln!("[AI-SHIELD] Initial domain quarantined or busy; halting.");
+                halt_forever();
+            }
+        };
+
+        bsp_cpu.current_domain.store(DOMAINS[dom_idx].id as u32, Ordering::Release);
+        bsp_cpu.current_domain_idx.store(dom_idx as u32, Ordering::Release);
+        bsp_cpu.remaining_quantum.store(quantum, Ordering::Release);
+
         crate::kprintln!(
-            "[RING3] Entering {:?} cr3={:#x} rip={:#x} rsp={:#x} handoff={:#x}",
-            dom.role,
-            dom.space.pml4_phys,
-            dom.frame.rcx,
-            dom.frame.user_rsp,
-            dom.handoff_vaddr
+            "[RING3] Entering {:?} on CPU #0 cr3={:#x} rip={:#x} rsp={:#x} handoff={:#x}",
+            DOMAINS[dom_idx].role,
+            DOMAINS[dom_idx].space.pml4_phys,
+            frame.rip,
+            frame.rsp,
+            DOMAINS[dom_idx].handoff_vaddr
         );
-        enter_ring3(
-            dom.space.cr3_value(false),
-            dom.frame.rcx,
-            dom.frame.user_rsp,
-            dom.handoff_vaddr,
-        );
+        enter_ring3_trapframe(cr3_val, smp::current_cpu_ptr(), &frame);
     }
 }
 
@@ -616,8 +678,10 @@ fn write_user_bytes(dom: &DomainControlBlock, user_vaddr: u64, src: &[u8]) -> Re
 }
 
 #[no_mangle]
-pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
+pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
     KERNEL_TICKS.fetch_add(1, Ordering::Relaxed);
+    let mut lock_guard = SchedLockGuard::acquire();
+
     let polled_inputs = if take_irq_pending(IRQ_BIT_INPUT) {
         let count = xhci::poll_all_input_sources();
         if count > 0 {
@@ -635,7 +699,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     let arg3 = frame.r10;
 
     unsafe {
-        let cur_idx = ACTIVE_DOMAIN_IDX;
+        let cpu = smp::current_cpu();
+        let cur_idx_raw = cpu.current_domain_idx.load(Ordering::Acquire);
+        if cur_idx_raw == NO_DOMAIN_IDX {
+            frame.rax = SyscallError::PermissionDenied as i64 as u64;
+            return 0;
+        }
+        let cur_idx = cur_idx_raw as usize;
         let dom = if cur_idx == ADM_SANDBOX_SENTINEL {
             &mut *core::ptr::addr_of_mut!(ADM_EXEC_DCB)
         } else {
@@ -864,13 +934,15 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             frame.rax = (sb.slot_idx + 1) as u64;
                             0
                         } else {
+                            wait_and_claim_adm_sandbox(&mut lock_guard);
                             DOMAINS[cur_idx].frame = *frame;
                             setup_adm_sandbox_dcb(&sb);
                             ADM_EXEC_PHASE = AdmExecPhase::RunningInit {
                                 caller_idx: cur_idx,
                                 slot_idx: sb.slot_idx,
                             };
-                            ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                            cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                            cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                             *frame = ADM_EXEC_DCB.frame;
                             sb.space.cr3_value(true)
                         }
@@ -947,6 +1019,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         return 0;
                     }
                 }
+                wait_and_claim_adm_sandbox(&mut lock_guard);
                 match adm_mgr::prepare_unload(old_slot) {
                     Ok(unload_sb) => {
                         DOMAINS[cur_idx].frame = *frame;
@@ -963,11 +1036,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             path: req.path,
                             path_len: req.path_len,
                         };
-                        ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                        cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                        cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                         *frame = ADM_EXEC_DCB.frame;
                         unload_sb.space.cr3_value(true)
                     }
                     Err(msg) => {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
                         crate::kprintln!("[APM] Update unload prep failed: {}", msg);
                         frame.rax = SyscallError::DeviceBusy as i64 as u64;
@@ -1003,6 +1078,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     frame.rax = SyscallError::NotFound as i64 as u64;
                     return 0;
                 };
+                wait_and_claim_adm_sandbox(&mut lock_guard);
                 match adm_mgr::prepare_unload(slot_idx) {
                     Ok(unload_sb) => {
                         DOMAINS[cur_idx].frame = *frame;
@@ -1011,11 +1087,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             caller_idx: cur_idx,
                             slot_idx,
                         };
-                        ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                        cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                        cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                         *frame = ADM_EXEC_DCB.frame;
                         unload_sb.space.cr3_value(true)
                     }
                     Err(_) => {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         frame.rax = SyscallError::DeviceBusy as i64 as u64;
                         0
                     }
@@ -1094,9 +1172,11 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     frame.rax = SyscallError::NotFound as i64 as u64;
                     return 0;
                 };
+                wait_and_claim_adm_sandbox(&mut lock_guard);
                 match adm_mgr::prepare_run_aep(slot_idx) {
                     Ok(run_sb) => {
                         if !setup_adm_sandbox_dcb(&run_sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                             crate::kprintln!(
                                 "[AI-SHIELD] Quarantined AEP sandbox slot #{} rejected",
                                 run_sb.slot_idx + 1
@@ -1109,11 +1189,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             caller_idx: cur_idx,
                             slot_idx: run_sb.slot_idx,
                         };
-                        ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                        cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                        cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                         *frame = ADM_EXEC_DCB.frame;
                         run_sb.space.cr3_value(true)
                     }
                     Err(msg) => {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         crate::kprintln!("[AEP] Launch rejected: {}", msg);
                         frame.rax = SyscallError::PermissionDenied as i64 as u64;
                         0
@@ -1159,6 +1241,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     frame.rax = SyscallError::InvalidUriScheme as i64 as u64;
                     return 0;
                 }
+                wait_and_claim_adm_sandbox(&mut lock_guard);
+                let dom_ref = &DOMAINS[cur_idx];
                 let data_user_va = req.data_ptr;
                 let data_cap = (req.data_cap as usize).min(ADM_VFS_DATA_MAX) as u32;
                 let in_len = if data_user_va != 0 && req.data_len > 0 {
@@ -1168,7 +1252,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                 };
                 let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_VFS_DATA_SCRATCH);
                 if in_len > 0 {
-                    if let Err(e) = read_user_slice(dom, data_user_va, in_len, &mut scratch[..in_len]) {
+                    if let Err(e) = read_user_slice(dom_ref, data_user_va, in_len, &mut scratch[..in_len]) {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         frame.rax = e as i64 as u64;
                         return 0;
                     }
@@ -1185,11 +1270,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             data_user_va,
                             data_cap,
                         };
-                        ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                        cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                        cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                         *frame = ADM_EXEC_DCB.frame;
                         sb.space.cr3_value(true)
                     }
                     Err(msg) => {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         crate::kprintln!("[VFS] Dispatch unavailable: {}", msg);
                         frame.rax = SyscallError::NotFound as i64 as u64;
                         0
@@ -1214,6 +1301,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     frame.rax = SyscallError::InvalidSyscall as i64 as u64;
                     return 0;
                 }
+                wait_and_claim_adm_sandbox(&mut lock_guard);
                 match adm_mgr::prepare_power_control() {
                     Ok(sb) => {
                         DOMAINS[cur_idx].frame = *frame;
@@ -1223,11 +1311,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             caller_idx: cur_idx,
                             mode: arg1,
                         };
-                        ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                        cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                        cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                         *frame = ADM_EXEC_DCB.frame;
                         sb.space.cr3_value(true)
                     }
                     Err(msg) => {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         crate::kprintln!(
                             "[POWER] Warning: {} — load abanto://samples/acpi_power.adm first.",
                             msg
@@ -1271,12 +1361,15 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const NetSocketRequest);
+                wait_and_claim_adm_sandbox(&mut lock_guard);
+                let dom_ref = &DOMAINS[cur_idx];
                 let use_zero_copy = (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
                 let data_user_va = req.data_ptr;
                 let data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
                 let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_NET_DATA_SCRATCH);
                 let in_len = if use_zero_copy {
-                    if data_user_va != 0 && !crate::proc::grant_validate_owner(data_user_va, dom.id) {
+                    if data_user_va != 0 && !crate::proc::grant_validate_owner(data_user_va, dom_ref.id) {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         frame.rax = SyscallError::PermissionDenied as i64 as u64;
                         return 0;
                     }
@@ -1288,7 +1381,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         0
                     };
                     if l > 0 {
-                        if let Err(e) = read_user_slice(dom, data_user_va, l, &mut scratch[..l]) {
+                        if let Err(e) = read_user_slice(dom_ref, data_user_va, l, &mut scratch[..l]) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                             frame.rax = e as i64 as u64;
                             return 0;
                         }
@@ -1308,11 +1402,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             data_user_va,
                             data_cap,
                         };
-                        ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                        cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                        cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                         *frame = ADM_EXEC_DCB.frame;
                         sb.space.cr3_value(true)
                     }
                     Err(msg) => {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         crate::kprintln!(
                             "[NET] Warning: {} - load abanto://samples/netstack.adm first.",
                             msg
@@ -1346,6 +1442,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     return 0;
                 }
                 let mut req = core::ptr::read_unaligned(req_buf.as_ptr() as *const GdiRequest);
+                wait_and_claim_adm_sandbox(&mut lock_guard);
+                let dom_ref = &DOMAINS[cur_idx];
                 let data_user_va = arg2;
                 let data_cap = (arg3 as usize).min(ADM_GDI_DATA_MAX) as u32;
                 let in_len = if data_user_va != 0 && req.data_len > 0 {
@@ -1355,12 +1453,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                 };
                 let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_GDI_DATA_SCRATCH);
                 if in_len > 0 {
-                    if let Err(e) = read_user_slice(dom, data_user_va, in_len, &mut scratch[..in_len]) {
+                    if let Err(e) = read_user_slice(dom_ref, data_user_va, in_len, &mut scratch[..in_len]) {
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         frame.rax = e as i64 as u64;
                         return 0;
                     }
                 }
-                match crate::proc::gdi_mgr::pre_prepare_request(dom.id, &mut req, &scratch[..in_len]) {
+                match crate::proc::gdi_mgr::pre_prepare_request(dom_ref.id, &mut req, &scratch[..in_len]) {
                     Ok((op, slot_hint)) => {
                         if adm_mgr::has_active_gdi_driver() {
                             match adm_mgr::prepare_gdi_dispatch(op, slot_hint, &req, &scratch[..in_len]) {
@@ -1379,7 +1478,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                                         data_user_va,
                                         data_cap,
                                     };
-                                    ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                                    cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                                    cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                                     *frame = ADM_EXEC_DCB.frame;
                                     return sb.space.cr3_value(true);
                                 }
@@ -1395,13 +1495,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                         );
                         let out_len = (req.bytes_transferred as usize).min(data_cap as usize).min(ADM_GDI_DATA_MAX);
                         if out_len > 0 && data_user_va != 0 {
-                            let _ = write_user_bytes(dom, data_user_va, &scratch[..out_len]);
+                            let _ = write_user_bytes(dom_ref, data_user_va, &scratch[..out_len]);
                         }
                         let raw_req = core::slice::from_raw_parts(
                             &req as *const GdiRequest as *const u8,
                             size_of::<GdiRequest>(),
                         );
-                        let _ = write_user_bytes(dom, arg1, raw_req);
+                        let _ = write_user_bytes(dom_ref, arg1, raw_req);
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         frame.rax = ret as u64;
                         0
                     }
@@ -1411,7 +1512,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                             &req as *const GdiRequest as *const u8,
                             size_of::<GdiRequest>(),
                         );
-                        let _ = write_user_bytes(dom, arg1, raw_req);
+                        let _ = write_user_bytes(dom_ref, arg1, raw_req);
+                        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         frame.rax = (status as i32) as i64 as u64;
                         0
                     }
@@ -1489,22 +1591,22 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     return 0;
                 }
                 let mailbox_empty = (*core::ptr::addr_of!(IPC_MAILBOX)).count == 0;
-                if matches!(dom.role, ProcessRole::AsutraGui)
+                if matches!(DOMAINS[cur_idx].role, ProcessRole::AsutraGui)
                     && polled_inputs == 0
                     && mailbox_empty
                     && (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) == 0
                 {
-                    dom.state = DomainState::WaitingInput;
+                    DOMAINS[cur_idx].state = DomainState::WaitingInput;
                 }
                 frame.rax = 0;
-                switch_to_next_domain(frame, false)
+                switch_to_next_domain(&mut lock_guard, frame, false)
             }
             SyscallNumber::ExitDomain => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
                     return handle_adm_sandbox_exit(frame, arg0 as i64);
                 }
-                crate::kprintln!("[KERNEL] Domain {} exited with code {}", dom.id, arg0);
-                switch_to_next_domain(frame, true)
+                crate::kprintln!("[KERNEL] Domain {} exited with code {}", DOMAINS[cur_idx].id, arg0);
+                switch_to_next_domain(&mut lock_guard, frame, true)
             }
         }
     }
@@ -1536,36 +1638,52 @@ unsafe fn setup_adm_sandbox_dcb(sb: &adm_mgr::PreparedSandbox) -> bool {
             dcb.caps[i] = sb.caps[i];
         }
         dcb.cap_count = cnt;
-        dcb.frame = SyscallFrame::ZERO;
+        let rflags = if sb.pkg_kind == PKG_KIND_ADM { 0x3202 } else { 0x202 };
+        dcb.frame = TrapFrame::ZERO;
+        dcb.frame.rip = sb.entry_rip;
         dcb.frame.rcx = sb.entry_rip;
-        dcb.frame.r11 = if sb.pkg_kind == PKG_KIND_ADM { 0x3202 } else { 0x202 };
-        dcb.frame.user_rsp = sb.stack_top;
+        dcb.frame.rflags = rflags;
+        dcb.frame.r11 = rflags;
+        dcb.frame.rsp = sb.stack_top;
         dcb.frame.rdi = sb.context_vaddr;
+        dcb.frame.cs = USER_CS as u64;
+        dcb.frame.ss = USER_DS as u64;
         true
     }
 }
 
-unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u64 {
+unsafe fn restore_caller_from_sandbox(caller_idx: usize, rax_val: u64, frame: &mut TrapFrame) -> u64 {
+    unsafe {
+        let cpu = smp::current_cpu();
+        let idx = caller_idx.min(DOMAIN_COUNT.saturating_sub(1));
+        cpu.current_domain
+            .store(DOMAINS[idx].id as u32, Ordering::Release);
+        cpu.current_domain_idx
+            .store(idx as u32, Ordering::Release);
+        DOMAINS[idx].running_on_cpu = cpu.cpu_id;
+        DOMAINS[idx].frame.rax = rax_val;
+        *frame = DOMAINS[idx].frame;
+        ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+        DOMAINS[idx].space.cr3_value(true)
+    }
+}
+
+unsafe fn handle_adm_sandbox_exit(frame: &mut TrapFrame, exit_code: i64) -> u64 {
     unsafe {
         let phase = ADM_EXEC_PHASE;
         ADM_EXEC_PHASE = AdmExecPhase::Idle;
+        let cpu = smp::current_cpu();
         match phase {
             AdmExecPhase::RunningInit { caller_idx, slot_idx } => {
                 let res = match adm_mgr::finish_install(slot_idx, exit_code) {
                     Ok(slot_id) => slot_id as i64 as u64,
                     Err(_) => SyscallError::HardwareFault as i64 as u64,
                 };
-                ACTIVE_DOMAIN_IDX = caller_idx;
-                DOMAINS[caller_idx].frame.rax = res;
-                *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.cr3_value(true)
+                restore_caller_from_sandbox(caller_idx, res, frame)
             }
             AdmExecPhase::RunningUnloadForRemove { caller_idx, slot_idx } => {
                 adm_mgr::finish_unload(slot_idx, true);
-                ACTIVE_DOMAIN_IDX = caller_idx;
-                DOMAINS[caller_idx].frame.rax = 0;
-                *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.cr3_value(true)
+                restore_caller_from_sandbox(caller_idx, 0, frame)
             }
             AdmExecPhase::RunningUnloadForUpdate {
                 caller_idx,
@@ -1593,10 +1711,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 match sb_res {
                     Ok(new_sb) => {
                         if new_sb.pkg_kind == PKG_KIND_AEP && !was_running {
-                            ACTIVE_DOMAIN_IDX = caller_idx;
-                            DOMAINS[caller_idx].frame.rax = (new_sb.slot_idx + 1) as u64;
-                            *frame = DOMAINS[caller_idx].frame;
-                            DOMAINS[caller_idx].space.cr3_value(true)
+                            restore_caller_from_sandbox(caller_idx, (new_sb.slot_idx + 1) as u64, frame)
                         } else if new_sb.pkg_kind == PKG_KIND_AEP && was_running {
                             match adm_mgr::prepare_run_aep(new_sb.slot_idx) {
                                 Ok(run_sb) => {
@@ -1605,15 +1720,18 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                                         caller_idx,
                                         slot_idx: run_sb.slot_idx,
                                     };
+                                    cpu.current_domain
+                                        .store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                                    cpu.current_domain_idx
+                                        .store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                                     *frame = ADM_EXEC_DCB.frame;
                                     run_sb.space.cr3_value(true)
                                 }
-                                Err(_) => {
-                                    ACTIVE_DOMAIN_IDX = caller_idx;
-                                    DOMAINS[caller_idx].frame.rax = (new_sb.slot_idx + 1) as u64;
-                                    *frame = DOMAINS[caller_idx].frame;
-                                    DOMAINS[caller_idx].space.cr3_value(true)
-                                }
+                                Err(_) => restore_caller_from_sandbox(
+                                    caller_idx,
+                                    (new_sb.slot_idx + 1) as u64,
+                                    frame,
+                                ),
                             }
                         } else {
                             setup_adm_sandbox_dcb(&new_sb);
@@ -1621,16 +1739,21 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                                 caller_idx,
                                 slot_idx: new_sb.slot_idx,
                             };
+                            cpu.current_domain
+                                .store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                            cpu.current_domain_idx
+                                .store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
                             *frame = ADM_EXEC_DCB.frame;
                             new_sb.space.cr3_value(true)
                         }
                     }
                     Err(msg) => {
                         crate::kprintln!("[APM] Update install phase failed: {}", msg);
-                        ACTIVE_DOMAIN_IDX = caller_idx;
-                        DOMAINS[caller_idx].frame.rax = SyscallError::InvalidBinary as i64 as u64;
-                        *frame = DOMAINS[caller_idx].frame;
-                        DOMAINS[caller_idx].space.cr3_value(true)
+                        restore_caller_from_sandbox(
+                            caller_idx,
+                            SyscallError::InvalidBinary as i64 as u64,
+                            frame,
+                        )
                     }
                 }
             }
@@ -1670,16 +1793,10 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                     }
                     Err(_) => SyscallError::HardwareFault as i64 as u64,
                 };
-                ACTIVE_DOMAIN_IDX = caller_idx;
-                DOMAINS[caller_idx].frame.rax = ret_val;
-                *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.cr3_value(true)
+                restore_caller_from_sandbox(caller_idx, ret_val, frame)
             }
             AdmExecPhase::RunningPowerControl { caller_idx, mode: _ } => {
-                ACTIVE_DOMAIN_IDX = caller_idx;
-                DOMAINS[caller_idx].frame.rax = exit_code as u64;
-                *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.cr3_value(true)
+                restore_caller_from_sandbox(caller_idx, exit_code as u64, frame)
             }
             AdmExecPhase::RunningNetDispatch {
                 caller_idx,
@@ -1715,10 +1832,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                     }
                     Err(_) => SyscallError::HardwareFault as i64 as u64,
                 };
-                ACTIVE_DOMAIN_IDX = caller_idx;
-                DOMAINS[caller_idx].frame.rax = ret_val;
-                *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.cr3_value(true)
+                restore_caller_from_sandbox(caller_idx, ret_val, frame)
             }
             AdmExecPhase::RunningGdiDispatch {
                 caller_idx,
@@ -1767,16 +1881,10 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                     }
                     Err(_) => SyscallError::HardwareFault as i64 as u64,
                 };
-                ACTIVE_DOMAIN_IDX = caller_idx;
-                DOMAINS[caller_idx].frame.rax = ret_val;
-                *frame = DOMAINS[caller_idx].frame;
-                DOMAINS[caller_idx].space.cr3_value(true)
+                restore_caller_from_sandbox(caller_idx, ret_val, frame)
             }
             AdmExecPhase::Idle => {
-                ACTIVE_DOMAIN_IDX = 0;
-                DOMAINS[0].frame.rax = SyscallError::HardwareFault as i64 as u64;
-                *frame = DOMAINS[0].frame;
-                DOMAINS[0].space.cr3_value(true)
+                restore_caller_from_sandbox(0, SyscallError::HardwareFault as i64 as u64, frame)
             }
         }
     }
@@ -1784,70 +1892,229 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
 
 unsafe fn wake_waiting_domains() {
     unsafe {
+        let cpu_hint = smp::current_cpu_id() as usize;
         for idx in 0..DOMAIN_COUNT {
             if DOMAINS[idx].state == DomainState::WaitingInput {
                 DOMAINS[idx].state = DomainState::Runnable;
+                if DOMAINS[idx].running_on_cpu == NO_RUNNING_CPU {
+                    let _ = smp::enqueue_on_core(idx.wrapping_add(cpu_hint), DOMAINS[idx].id as u32);
+                }
             }
         }
     }
 }
 
-unsafe fn switch_to_next_domain(frame: &mut SyscallFrame, mark_exited: bool) -> u64 {
+unsafe fn claim_domain_inner(
+    dom_idx: usize,
+    cpu_id: u32,
+) -> Option<(usize, TrapFrame, u64, u32)> {
     unsafe {
-        let cur_idx = ACTIVE_DOMAIN_IDX;
+        if dom_idx >= DOMAIN_COUNT {
+            return None;
+        }
+        let dom = &mut DOMAINS[dom_idx];
+        if dom.state != DomainState::Runnable || dom.running_on_cpu != NO_RUNNING_CPU {
+            return None;
+        }
+        let dom_id = dom.id;
+        let is_interactive_ui = matches!(dom.role, ProcessRole::AsutraGui);
+        let (verdict, recommended_quantum_ticks) =
+            crate::proc::shield_evaluate_and_adapt(dom_id, is_interactive_ui);
+        if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
+            dom.quantum_ticks = 0;
+            dom.state = DomainState::Quarantined;
+            crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+            let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
+            crate::kprintln!(
+                "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
+                dom_id
+            );
+            return None;
+        }
+        dom.quantum_ticks = recommended_quantum_ticks;
+        dom.running_on_cpu = cpu_id;
+        Some((
+            dom_idx,
+            dom.frame,
+            dom.space.cr3_value(true),
+            recommended_quantum_ticks,
+        ))
+    }
+}
+
+/// Polls deferred input/timer wakeups on an AP core without blocking if `SCHED_LOCK` is busy.
+pub fn poll_wakeup_events_for_smp(_cpu_idx: usize) {
+    if SCHED_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = SchedLockGuard { active: true };
+    if take_irq_pending(IRQ_BIT_INPUT) {
+        let _ = xhci::poll_all_input_sources();
+    }
+    let _ = take_irq_pending(IRQ_BIT_TIMER);
+    unsafe {
+        wake_waiting_domains();
+    }
+}
+
+/// Claims a runnable Ring-3 domain exclusively for execution on `cpu_id`.
+pub fn claim_domain_for_dispatch(
+    domain_id: u32,
+    cpu_id: u32,
+) -> Option<(usize, TrapFrame, u64, u32)> {
+    let _guard = SchedLockGuard::acquire();
+    unsafe {
+        for idx in 0..DOMAIN_COUNT {
+            if DOMAINS[idx].id as u32 == domain_id {
+                return claim_domain_inner(idx, cpu_id);
+            }
+        }
+        None
+    }
+}
+
+/// Non-blocking LAPIC timer preemption swap: pops/steals another ready domain under
+/// `SCHED_LOCK`, saves `cur_frame`, returns the outgoing domain to `cpu_id`'s lock-free
+/// run-queue, and returns the claimed incoming domain's `(idx, id, frame, cr3, quantum)`.
+pub fn try_preempt_on_tick(
+    cpu_id: u32,
+    cur_idx: usize,
+    cur_frame: &TrapFrame,
+) -> Option<(usize, u32, TrapFrame, u64, u32)> {
+    if SCHED_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    let _guard = SchedLockGuard { active: true };
+    unsafe {
+        if cur_idx >= DOMAIN_COUNT {
+            return None;
+        }
+        let cur_dom_id = DOMAINS[cur_idx].id as u32;
+        let candidate_id = smp::pop_or_steal_domain(cpu_id as usize)?;
+        if candidate_id == cur_dom_id {
+            let _ = smp::enqueue_on_core(cpu_id as usize, candidate_id);
+            return None;
+        }
+        let mut claimed = None;
+        for idx in 0..DOMAIN_COUNT {
+            if DOMAINS[idx].id as u32 == candidate_id {
+                claimed = claim_domain_inner(idx, cpu_id);
+                break;
+            }
+        }
+        let (next_idx, next_frame, next_cr3, next_quantum) = claimed?;
+        DOMAINS[cur_idx].frame = *cur_frame;
+        DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
+        if DOMAINS[cur_idx].state == DomainState::Runnable {
+            let _ = smp::enqueue_on_core(cpu_id as usize, cur_dom_id);
+        }
+        Some((
+            next_idx,
+            DOMAINS[next_idx].id as u32,
+            next_frame,
+            next_cr3,
+            next_quantum,
+        ))
+    }
+}
+
+unsafe fn switch_to_next_domain(
+    lock_guard: &mut SchedLockGuard,
+    frame: &mut TrapFrame,
+    mark_exited: bool,
+) -> u64 {
+    unsafe {
+        let cpu = smp::current_cpu();
+        let my_cpu = cpu.cpu_id;
+        let cur_idx_raw = cpu.current_domain_idx.load(Ordering::Acquire);
+        let cur_idx = if (cur_idx_raw as usize) < DOMAIN_COUNT {
+            cur_idx_raw as usize
+        } else {
+            0
+        };
+        let prev_dom_id = DOMAINS[cur_idx].id as u32;
         DOMAINS[cur_idx].frame = *frame;
+        DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(DOMAINS[cur_idx].id);
             let _ = crate::proc::grant_revoke_all_for_domain(DOMAINS[cur_idx].id);
+        } else if DOMAINS[cur_idx].state == DomainState::Runnable {
+            let _ = smp::enqueue_on_core(my_cpu as usize, prev_dom_id);
         }
+
+        cpu.current_domain.store(0, Ordering::Release);
+        cpu.current_domain_idx.store(NO_DOMAIN_IDX, Ordering::Release);
 
         if (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) != 0 {
             wake_waiting_domains();
         }
 
         loop {
-            let mut has_waiting = false;
+            if let Some(dom_id) = smp::pop_or_steal_domain(my_cpu as usize) {
+                for idx in 0..DOMAIN_COUNT {
+                    if DOMAINS[idx].id as u32 == dom_id {
+                        if let Some((next_idx, next_frame, next_cr3, next_q)) =
+                            claim_domain_inner(idx, my_cpu)
+                        {
+                            cpu.current_domain
+                                .store(DOMAINS[next_idx].id as u32, Ordering::Release);
+                            cpu.current_domain_idx
+                                .store(next_idx as u32, Ordering::Release);
+                            cpu.remaining_quantum.store(next_q, Ordering::Release);
+                            *frame = next_frame;
+                            return next_cr3;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let mut has_waiting_or_busy = false;
             for offset in 1..=DOMAIN_COUNT {
                 let candidate = (cur_idx + offset) % DOMAIN_COUNT;
-                if DOMAINS[candidate].state == DomainState::WaitingInput {
-                    has_waiting = true;
-                    continue;
-                }
-                if DOMAINS[candidate].state == DomainState::Runnable {
-                    let dom_id = DOMAINS[candidate].id;
-                    let is_interactive_ui = matches!(DOMAINS[candidate].role, ProcessRole::AsutraGui);
-                    let (verdict, recommended_quantum_ticks) =
-                        crate::proc::shield_evaluate_and_adapt(dom_id, is_interactive_ui);
-                    if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
-                        DOMAINS[candidate].quantum_ticks = 0;
-                        DOMAINS[candidate].state = DomainState::Quarantined;
-                        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
-                        let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
-                        crate::kprintln!(
-                            "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
-                            dom_id
-                        );
-                        continue;
+                match DOMAINS[candidate].state {
+                    DomainState::WaitingInput => {
+                        has_waiting_or_busy = true;
                     }
-                    DOMAINS[candidate].quantum_ticks = recommended_quantum_ticks;
-                    if candidate == cur_idx {
-                        return 0;
+                    DomainState::Runnable => {
+                        if DOMAINS[candidate].running_on_cpu != NO_RUNNING_CPU {
+                            has_waiting_or_busy = true;
+                        } else if let Some((next_idx, next_frame, next_cr3, next_q)) =
+                            claim_domain_inner(candidate, my_cpu)
+                        {
+                            cpu.current_domain
+                                .store(DOMAINS[next_idx].id as u32, Ordering::Release);
+                            cpu.current_domain_idx
+                                .store(next_idx as u32, Ordering::Release);
+                            cpu.remaining_quantum.store(next_q, Ordering::Release);
+                            *frame = next_frame;
+                            return next_cr3;
+                        }
                     }
-                    ACTIVE_DOMAIN_IDX = candidate;
-                    *frame = DOMAINS[candidate].frame;
-                    return DOMAINS[candidate].space.cr3_value(true);
+                    _ => {}
                 }
             }
 
-            if !has_waiting {
+            if !has_waiting_or_busy {
                 break;
             }
 
-            // Event-driven idle sleep: wait for hardware IRQ (timer/input) without busy-polling.
-            while irq_pending_mask() == 0 {
+            // Event-driven idle sleep: release SCHED_LOCK so peer SMP cores & IRQs make progress.
+            lock_guard.release_now();
+            cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
+            if irq_pending_mask() == 0 && !smp::any_queue_nonempty() {
                 halt_until_irq();
             }
+            crate::arch::apic::process_local_tlb_shootdown();
+            lock_guard.reacquire();
             if take_irq_pending(IRQ_BIT_INPUT) {
                 let _ = xhci::poll_all_input_sources();
             }
@@ -1855,6 +2122,7 @@ unsafe fn switch_to_next_domain(frame: &mut SyscallFrame, mark_exited: bool) -> 
             wake_waiting_domains();
         }
 
+        lock_guard.release_now();
         crate::kprintln!("[KERNEL] All Ring-3 domains exited or quarantined. System idle.");
         halt_forever();
     }

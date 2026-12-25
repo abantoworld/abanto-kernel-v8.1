@@ -6,6 +6,7 @@ pub mod adm_mgr;
 pub mod domain;
 pub mod gdi_mgr;
 pub mod grant;
+pub mod scheduler;
 
 use ai_shield::{AiBehavioralShield, BehavioralVerdict, DomainBehaviorProfile};
 use hw_enclave::{HardwareEnclaveContext, HardwareSecurityEnclaveManager, TeeHardwareCaps};
@@ -35,6 +36,7 @@ impl AiShieldCell {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            crate::arch::apic::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
         let res = unsafe { f(&mut *self.inner.get()) };
@@ -106,6 +108,7 @@ impl HwEnclaveCell {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            crate::arch::apic::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
         let res = unsafe { f(&mut *self.inner.get()) };
@@ -174,6 +177,7 @@ impl GrantTableCell {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            crate::arch::apic::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
         let res = unsafe { f(&mut *self.inner.get()) };
