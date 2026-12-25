@@ -265,9 +265,9 @@ pub unsafe extern "C" fn lapic_timer_isr_trampoline() {
     unsafe {
         core::arch::naked_asm!(
             "test qword ptr [rsp + 8], 3",
-            "jz 1f",
+            "jz 2f",
             "swapgs",
-            "1:",
+            "2:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -286,15 +286,68 @@ pub unsafe extern "C" fn lapic_timer_isr_trampoline() {
             "mov rdi, rsp",
             "call {handler}",
             "test rax, rax",
-            "jz 2f",
+            "jz 3f",
             "mov rcx, cr3",
             "mov r8, rax",
             "shl r8, 1",
             "shl rcx, 1",
             "cmp r8, rcx",
-            "je 2f",
+            "je 3f",
             "mov cr3, rax",
+            "3:",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rsi",
+            "pop rdi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "test qword ptr [rsp + 8], 3",
+            "jz 4f",
+            "swapgs",
+            "4:",
+            "iretq",
+            handler = sym lapic_timer_irq_dispatch,
+        );
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(kani))))]
+pub unsafe extern "C" fn lapic_timer_isr_trampoline() {}
+
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[naked]
+pub unsafe extern "C" fn ipi_tlb_shootdown_trampoline() {
+    unsafe {
+        core::arch::naked_asm!(
+            "test qword ptr [rsp + 8], 3",
+            "jz 2f",
+            "swapgs",
             "2:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rdi",
+            "push rsi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "call {handler}",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -314,59 +367,6 @@ pub unsafe extern "C" fn lapic_timer_isr_trampoline() {
             "jz 3f",
             "swapgs",
             "3:",
-            "iretq",
-            handler = sym lapic_timer_irq_dispatch,
-        );
-    }
-}
-
-#[cfg(not(all(target_arch = "x86_64", not(kani))))]
-pub unsafe extern "C" fn lapic_timer_isr_trampoline() {}
-
-#[cfg(all(target_arch = "x86_64", not(kani)))]
-#[naked]
-pub unsafe extern "C" fn ipi_tlb_shootdown_trampoline() {
-    unsafe {
-        core::arch::naked_asm!(
-            "test qword ptr [rsp + 8], 3",
-            "jz 1f",
-            "swapgs",
-            "1:",
-            "push rax",
-            "push rcx",
-            "push rdx",
-            "push rdi",
-            "push rsi",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
-            "push rbx",
-            "push rbp",
-            "push r12",
-            "push r13",
-            "push r14",
-            "push r15",
-            "call {handler}",
-            "pop r15",
-            "pop r14",
-            "pop r13",
-            "pop r12",
-            "pop rbp",
-            "pop rbx",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rsi",
-            "pop rdi",
-            "pop rdx",
-            "pop rcx",
-            "pop rax",
-            "test qword ptr [rsp + 8], 3",
-            "jz 2f",
-            "swapgs",
-            "2:",
             "iretq",
             handler = sym ipi_tlb_shootdown_dispatch,
         );
