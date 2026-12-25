@@ -281,6 +281,21 @@ pub fn invlpg(vaddr: u64) {
     let _ = vaddr;
 }
 
+/// Issues `invpcid rax, oword ptr [rcx]` via raw instruction bytes so baseline
+/// `x86_64-unknown-none` builds without `-C target-feature=+invpcid` still assemble cleanly.
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[inline(always)]
+unsafe fn exec_invpcid(kind: u64, desc: &InvpcidDescriptor) {
+    unsafe {
+        core::arch::asm!(
+            ".byte 0x66, 0x0f, 0x38, 0x82, 0x01",
+            in("rax") kind,
+            in("rcx") desc as *const InvpcidDescriptor,
+            options(readonly, preserves_flags)
+        );
+    }
+}
+
 /// Executes `INVPCID` type 0 (individual-address) for `(pcid, vaddr)` when hardware
 /// supports both `PCID` and `INVPCID`; otherwise falls back to `invlpg(vaddr)`.
 #[inline(always)]
@@ -292,12 +307,7 @@ pub fn invpcid_single_addr(pcid: u16, vaddr: u64) {
                 pcid: (pcid as u64) & CR3_PCID_MASK,
                 addr: vaddr,
             };
-            core::arch::asm!(
-                "invpcid {kind}, [{desc}]",
-                kind = in(reg) INVPCID_SINGLE_ADDR,
-                desc = in(reg) &desc,
-                options(nostack, preserves_flags)
-            );
+            exec_invpcid(INVPCID_SINGLE_ADDR, &desc);
             return;
         }
     }
@@ -316,12 +326,7 @@ pub fn invpcid_single_context(pcid: u16) {
                 pcid: (pcid as u64) & CR3_PCID_MASK,
                 addr: 0,
             };
-            core::arch::asm!(
-                "invpcid {kind}, [{desc}]",
-                kind = in(reg) INVPCID_SINGLE_CONTEXT,
-                desc = in(reg) &desc,
-                options(nostack, preserves_flags)
-            );
+            exec_invpcid(INVPCID_SINGLE_CONTEXT, &desc);
             return;
         }
         let cr3 = read_cr3();
@@ -338,12 +343,7 @@ pub fn flush_tlb_all() {
     unsafe {
         if pcid_is_active() && invpcid_is_active() {
             let desc = InvpcidDescriptor { pcid: 0, addr: 0 };
-            core::arch::asm!(
-                "invpcid {kind}, [{desc}]",
-                kind = in(reg) INVPCID_ALL_INCL_GLOBAL,
-                desc = in(reg) &desc,
-                options(nostack, preserves_flags)
-            );
+            exec_invpcid(INVPCID_ALL_INCL_GLOBAL, &desc);
             return;
         }
         let cr3 = read_cr3();
