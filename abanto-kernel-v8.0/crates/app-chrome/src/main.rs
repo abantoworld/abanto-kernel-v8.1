@@ -1,12 +1,16 @@
 //! Chrome-Clone Sandboxed User Application (`chrome.aep`, `AEP8`, `app_id = 203`)
 //!
-//! 100% `#![no_std]` Ring-3 `.aep` web browser with strictly ZERO hardware privileges
-//! (no MMIO, no DMA, no IRQ, no raw block I/O). Includes:
-//! - HTML5 DOM Tokenizer & Tree Builder (`dom.rs`)
-//! - CSS3 Stylesheet Parser & Cascade Engine (`css.rs`)
+//! 100% `#![no_std]`, zero-heap Ring-3 native web browser:
+//! - 1024x768 Chrome-style UI with 4 static tabs, Back/Forward/Reload/Home,
+//!   interactive Omnibox URL/search bar, bookmarks bar, status bar, and scroll viewport (`ui.rs`)
+//! - Live HTTPS/HTTP client via `netstack.adm` (`id=212`) with DNS, TLS 1.3,
+//!   HTTP/1.1 + HTTP/2 framing, 301/302 redirects, chunked decoding, and static
+//!   `[u8; 262144]` response buffer (`net.rs`)
+//! - Streaming 512-node fixed-arena HTML5 DOM parser (`dom.rs`)
+//! - CSS3 Stylesheet + inline `style=` engine (`css.rs`)
 //! - Embedded JS (`document.getElementById`, `.textContent`, `.style`, `fetch`) (`js.rs`)
 //! - 60 FPS Remote Chromium/V8 Bridge (`CRB1`) packet codec (`bridge.rs`)
-//! - Isolated AppData sandbox check: `abanto://users/appdata/chrome/`
+//! - Isolated AppData sandbox: `abanto://users/appdata/chrome/` (ZERO hardware access)
 
 #![no_std]
 #![no_main]
@@ -16,8 +20,11 @@ mod bridge;
 mod css;
 mod dom;
 mod js;
+mod net;
+mod ui;
 
-use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
+use abanto_abi::asutra_ring::AsutraCommandRing;
+use abanto_abi::input_ring::AsutraInputEvent;
 use abanto_abi::module_lifecycle::{AepAppFn, AppContext};
 use abanto_abi::net_socket::ChromiumBridgeMsgKind;
 use abanto_abi::syscall::{sys_console_write, sys_exit, sys_gpu_submit};
@@ -25,9 +32,7 @@ use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
 use crate::bridge::encode_bridge_packet;
-use crate::css::apply_stylesheet;
-use crate::dom::DomTree;
-use crate::js::JsEngine;
+use crate::ui::{BROWSER, CHROME_WIN_H, CHROME_WIN_W};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -38,7 +43,17 @@ fn panic(_info: &PanicInfo) -> ! {
 #[link_section = ".aep_exports"]
 static AEP_EXPORTS: [AepAppFn; 2] = [app_main, app_close];
 
-const DEFAULT_HOME_HTML: &[u8] = b"<html><head><title>Abanto Chrome</title><style>body{background:#ffffff;color:#0f172a}h1{color:#1a73e8}p{color:#475569}</style></head><body><h1>Abanto Chrome v8</h1><p id='status'>Initializing HTML5 + CSS3 + JS engine...</p><script>document.getElementById('status').textContent='Chrome AEP8 Sandbox Ready (DOM+CSS3+JS OK)';</script></body></html>";
+fn render_if_capable(a: &mut AppContext) {
+    if a.gpu_ring_cap.is_valid() && a.gpu_ring_cap.base_vaddr != 0 {
+        let ring = unsafe { &*(a.gpu_ring_cap.base_vaddr as *const AsutraCommandRing) };
+        if ring.magic == AsutraCommandRing::RING_MAGIC {
+            let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
+            browser.render_to_ring(ring);
+            let _ = sys_gpu_submit(a.gpu_ring_cap.handle);
+            a.status_flags |= 0x2;
+        }
+    }
+}
 
 #[no_mangle]
 #[link_section = ".text.app_main"]
@@ -51,11 +66,17 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         return -2;
     }
 
-    let mut dom = DomTree::EMPTY;
-    dom.parse_html(DEFAULT_HOME_HTML);
-    apply_stylesheet(&mut dom);
-    let mut js = JsEngine::new();
-    js.eval_dom_scripts(&mut dom);
+    let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
+    let win_w = if a.window_w >= 320 { a.window_w } else { CHROME_WIN_W as u32 };
+    let win_h = if a.window_h >= 240 { a.window_h } else { CHROME_WIN_H as u32 };
+    if !browser.initialized {
+        browser.init(a.window_x, a.window_y, win_w, win_h, 0);
+    } else {
+        browser.win_x = a.window_x;
+        browser.win_y = a.window_y;
+        browser.win_w = win_w as i32;
+        browser.win_h = win_h as i32;
+    }
 
     // Prepare CRB1 Remote Chromium/V8 60 FPS Bridge hello packet
     let mut bridge_pkt = [0u8; 64];
@@ -64,14 +85,15 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         ChromiumBridgeMsgKind::Hello,
         60,
         1,
-        b"chrome.aep/8.0",
+        b"chrome.aep/8.1",
     );
 
     if a.user_heap_vaddr != 0 && a.user_heap_bytes >= 128 {
         let heap = a.user_heap_vaddr as *mut u64;
         unsafe {
             core::ptr::write_volatile(heap, 0x4145_5038_C803_0001);
-            core::ptr::write_volatile(heap.add(1), js.executed_stmts as u64);
+            core::ptr::write_volatile(heap.add(1), browser.js.executed_stmts as u64);
+            core::ptr::write_volatile(heap.add(2), browser.dom.count as u64);
         }
     }
 
@@ -99,40 +121,7 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         }
     }
 
-    if a.gpu_ring_cap.is_valid() && a.gpu_ring_cap.base_vaddr != 0 {
-        let ring = unsafe { &*(a.gpu_ring_cap.base_vaddr as *const AsutraCommandRing) };
-        if ring.magic == AsutraCommandRing::RING_MAGIC {
-            let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
-                a.window_x,
-                a.window_y,
-                a.window_w,
-                a.window_h,
-                dom.bg_argb,
-                0xFF1A_73E8,
-                0,
-                10,
-                250,
-            ));
-            let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                a.window_x + 14,
-                a.window_y + 18,
-                0xFF1A_73E8,
-                1,
-                b"chrome.aep [AEP8] - HTML5 + CSS3 + JS + CRB1",
-            ));
-            if dom.count >= 2 {
-                let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                    a.window_x + 14,
-                    a.window_y + 42,
-                    0xFF0F_172A,
-                    1,
-                    dom.nodes[1].text_bytes(),
-                ));
-            }
-            let _ = sys_gpu_submit(a.gpu_ring_cap.handle);
-            a.status_flags |= 0x2;
-        }
-    }
+    render_if_capable(a);
 
     a.status_flags |= 0x1;
     a.frame_counter = a.frame_counter.wrapping_add(1);
@@ -140,13 +129,64 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         a.status_flags |= 0x4;
         let _ = sys_console_write(
             a.console_cap.handle,
-            b"[AEP:chrome] Sandbox Cap: RW ONLY abanto://users/appdata/chrome/ (DOM/CSS3/JS/CRB1 OK).\n",
+            b"[AEP:chrome] v8.1 ready (1024x768, 4 tabs, 512-node DOM, 256KiB HTTP, TLS1.3, sandbox RW).\n",
         );
     } else {
         let _ = sys_console_write(
             a.console_cap.handle,
             b"[AEP:chrome] app_main() running in Zero-HW Ring-3 sandbox.\n",
         );
+    }
+    0
+}
+
+/// Navigates the active tab (supports live HTTPS/HTTP when a `net_sock_cap` is provided).
+#[no_mangle]
+pub extern "C" fn app_navigate(
+    ctx: *mut AppContext,
+    url_ptr: *const u8,
+    url_len: usize,
+    net_sock_cap: u64,
+) -> i64 {
+    if ctx.is_null() || url_ptr.is_null() || url_len == 0 {
+        return -1;
+    }
+    let a = unsafe { &mut *ctx };
+    if a.abi_magic != ABANTO_ABI_MAGIC {
+        return -2;
+    }
+    let url = unsafe { core::slice::from_raw_parts(url_ptr, url_len.min(net::MAX_URL_BYTES)) };
+    let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
+    if !browser.initialized {
+        browser.init(a.window_x, a.window_y, a.window_w, a.window_h, net_sock_cap);
+    } else {
+        browser.net_sock_cap = net_sock_cap;
+    }
+    browser.navigate(url, true);
+    render_if_capable(a);
+    a.frame_counter = a.frame_counter.wrapping_add(1);
+    browser.tabs[browser.active_tab].http_status as i64
+}
+
+/// Dispatches a `hybrid_input.adm` mouse/keyboard/scroll event and repaints if state changed.
+#[no_mangle]
+pub extern "C" fn app_dispatch_event(ctx: *mut AppContext, ev_ptr: *const AsutraInputEvent) -> i64 {
+    if ctx.is_null() || ev_ptr.is_null() {
+        return -1;
+    }
+    let a = unsafe { &mut *ctx };
+    if a.abi_magic != ABANTO_ABI_MAGIC {
+        return -2;
+    }
+    let ev = unsafe { &*ev_ptr };
+    let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
+    if !browser.initialized {
+        return -3;
+    }
+    if browser.handle_input(ev) {
+        render_if_capable(a);
+        a.frame_counter = a.frame_counter.wrapping_add(1);
+        return 1;
     }
     0
 }

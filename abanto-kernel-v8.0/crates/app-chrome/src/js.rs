@@ -1,30 +1,37 @@
 //! Pure `#![no_std]` Embedded JavaScript (ECMAScript Subset) Interpreter (`chrome.aep`)
 //!
 //! Supports `document.getElementById('id').textContent = '...'`, `.innerHTML = '...'`,
-//! `.style.color = '#RRGGBB'`, `.style.backgroundColor = '#RRGGBB'`, `addEventListener`,
-//! `console.log(...)`, and `fetch('...')` hook invocation.
+//! `.style.color = '#RRGGBB'`, `.style.backgroundColor = '#RRGGBB'`, and `fetch('...')`.
 
 use crate::css::parse_css_color;
-use crate::dom::DomTree;
+use crate::dom::{DomTree, SCRIPT_POOL_BYTES};
 
 pub struct JsEngine {
     pub executed_stmts: u32,
-    pub last_fetch_url: [u8; 64],
+    pub last_fetch_url: [u8; 96],
     pub last_fetch_len: u8,
 }
+
+static mut SCRIPT_SCRATCH: [u8; SCRIPT_POOL_BYTES] = [0u8; SCRIPT_POOL_BYTES];
 
 impl JsEngine {
     pub const fn new() -> Self {
         Self {
             executed_stmts: 0,
-            last_fetch_url: [0; 64],
+            last_fetch_url: [0; 96],
             last_fetch_len: 0,
         }
     }
 
     pub fn eval_dom_scripts(&mut self, dom: &mut DomTree) {
-        let src_buf = dom.script_buf;
-        let src = &src_buf[..dom.script_len];
+        let src_len = dom.script_len.min(SCRIPT_POOL_BYTES);
+        if src_len == 0 {
+            return;
+        }
+        let src_buf = unsafe { &mut *core::ptr::addr_of_mut!(SCRIPT_SCRATCH) };
+        src_buf[..src_len].copy_from_slice(&dom.script_buf[..src_len]);
+        let src = &src_buf[..src_len];
+
         let mut i = 0usize;
         while i < src.len() {
             let end = src[i..].iter().position(|&b| b == b';').unwrap_or(src.len() - i);
@@ -44,32 +51,32 @@ impl JsEngine {
                         .or_else(|| strip_prefix(rest, b".innerHTML ="))
                     {
                         if let Some((txt, _)) = parse_quoted_arg(trim_js(val_part)) {
-                            if let Some(node) = dom.find_by_id_mut(id) {
-                                node.set_text(txt);
+                            if let Some(idx) = dom.find_by_id(id) {
+                                dom.set_node_text(idx, txt);
                             }
                         }
                     } else if let Some(val_part) = strip_prefix(rest, b".style.color=")
                         .or_else(|| strip_prefix(rest, b".style.color ="))
                     {
                         if let Some((col, _)) = parse_quoted_arg(trim_js(val_part)) {
-                            if let (Some(c), Some(node)) = (parse_css_color(col), dom.find_by_id_mut(id)) {
-                                node.fg_argb = c;
+                            if let (Some(c), Some(idx)) = (parse_css_color(col), dom.find_by_id(id)) {
+                                dom.nodes[idx].fg_argb = c;
                             }
                         }
                     } else if let Some(val_part) = strip_prefix(rest, b".style.backgroundColor=")
                         .or_else(|| strip_prefix(rest, b".style.backgroundColor ="))
                     {
                         if let Some((col, _)) = parse_quoted_arg(trim_js(val_part)) {
-                            if let (Some(c), Some(node)) = (parse_css_color(col), dom.find_by_id_mut(id)) {
-                                node.bg_argb = c;
+                            if let (Some(c), Some(idx)) = (parse_css_color(col), dom.find_by_id(id)) {
+                                dom.nodes[idx].bg_argb = c;
                             }
                         }
                     }
                 }
             } else if let Some(after) = strip_prefix(stmt, b"fetch(") {
                 if let Some((url, _)) = parse_quoted_arg(after) {
-                    let n = url.len().min(64);
-                    self.last_fetch_url = [0; 64];
+                    let n = url.len().min(96);
+                    self.last_fetch_url = [0; 96];
                     self.last_fetch_url[..n].copy_from_slice(&url[..n]);
                     self.last_fetch_len = n as u8;
                 }
