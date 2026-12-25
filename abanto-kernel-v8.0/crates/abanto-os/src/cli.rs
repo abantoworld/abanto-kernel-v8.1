@@ -1323,13 +1323,28 @@ fn handle_apm_command(
             .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
             .map(|(_, id)| id)
             .unwrap_or(abanto_sdk::AUTO_ID);
+        let mut aep_exec_override: Option<&[u8]> = None;
+        let mut aep_wipe_len = 0usize;
         if pkg_kind == PKG_KIND_AEP {
             if let Some(n) = local_len {
-                if let Err(err) = crate::aep_loader::validate_aep_package(&scratch[..n]) {
-                    write_str(console_cap, "[SECURITY] Refused .aep install: ");
-                    write_str(console_cap, err.as_str());
-                    write_str(console_cap, "\n");
-                    return false;
+                match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
+                    Ok(info) => {
+                        aep_wipe_len = info.plaintext_len;
+                        if info.pqc_encrypted {
+                            let Some(exec_img) = crate::aep_loader::build_kernel_aep_image(&info) else {
+                                crate::aep_loader::wipe_domain_pages(info.plaintext_len);
+                                write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for Ring-3 mapping\n");
+                                return false;
+                            };
+                            aep_exec_override = Some(exec_img);
+                        }
+                    }
+                    Err(err) => {
+                        write_str(console_cap, "[SECURITY] Refused .aep install: ");
+                        write_str(console_cap, err.as_str());
+                        write_str(console_cap, "\n");
+                        return false;
+                    }
                 }
             }
         } else if pkg_kind == PKG_KIND_ADM {
@@ -1343,10 +1358,13 @@ fn handle_apm_command(
             }
         }
         let res = {
-            let local_bytes = local_len.map(|n| &scratch[..n]);
+            let local_bytes = aep_exec_override.or_else(|| local_len.map(|n| &scratch[..n]));
             let req = AdmLifecycleRequest::from_path(stem, path, local_bytes);
             sys_module_install(mc, &req)
         };
+        if aep_wipe_len > 0 {
+            crate::aep_loader::wipe_domain_pages(aep_wipe_len);
+        }
         if res >= 0 {
             let _ = volume.refresh_status();
             let final_kind = if pkg_kind != 0 {
@@ -1430,13 +1448,28 @@ fn handle_apm_command(
         let is_aep = local_len
             .map(|n| detect_package_kind(&scratch[..n]) == PKG_KIND_AEP)
             .unwrap_or_else(|| lookup_installed_kind(mc, name) == PKG_KIND_AEP);
+        let mut aep_exec_override: Option<&[u8]> = None;
+        let mut aep_wipe_len = 0usize;
         if is_aep {
             if let Some(n) = local_len {
-                if let Err(err) = crate::aep_loader::validate_aep_package(&scratch[..n]) {
-                    write_str(console_cap, "[SECURITY] Refused .aep update: ");
-                    write_str(console_cap, err.as_str());
-                    write_str(console_cap, "\n");
-                    return false;
+                match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
+                    Ok(info) => {
+                        aep_wipe_len = info.plaintext_len;
+                        if info.pqc_encrypted {
+                            let Some(exec_img) = crate::aep_loader::build_kernel_aep_image(&info) else {
+                                crate::aep_loader::wipe_domain_pages(info.plaintext_len);
+                                write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for Ring-3 mapping\n");
+                                return false;
+                            };
+                            aep_exec_override = Some(exec_img);
+                        }
+                    }
+                    Err(err) => {
+                        write_str(console_cap, "[SECURITY] Refused .aep update: ");
+                        write_str(console_cap, err.as_str());
+                        write_str(console_cap, "\n");
+                        return false;
+                    }
                 }
             }
         } else if let Some(n) = local_len {
@@ -1450,10 +1483,13 @@ fn handle_apm_command(
             }
         }
         let res = {
-            let local_bytes = local_len.map(|n| &scratch[..n]);
+            let local_bytes = aep_exec_override.or_else(|| local_len.map(|n| &scratch[..n]));
             let req = AdmLifecycleRequest::from_path(name, path, local_bytes);
             sys_module_update(mc, &req)
         };
+        if aep_wipe_len > 0 {
+            crate::aep_loader::wipe_domain_pages(aep_wipe_len);
+        }
         if res >= 0 {
             if is_aep {
                 if let Some(n) = local_len {
@@ -1570,7 +1606,7 @@ fn handle_apm_command(
             return false;
         }
         let stem = strip_ver(derive_module_name_from_path(raw_app));
-        let staged_wipe_len = {
+        let (staged_wipe_len, exec_override) = {
             let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
             let mut app_uri_buf = [0u8; 96];
             let local_len = try_read_pkg_from_vfs(volume, raw_app, scratch).or_else(|| {
@@ -1580,13 +1616,21 @@ fn handle_apm_command(
             if let Some(n) = local_len {
                 match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
                     Ok(info) => {
-                        if info.pqc_encrypted {
+                        let exec_img = if info.pqc_encrypted {
+                            let Some(img) = crate::aep_loader::build_kernel_aep_image(&info) else {
+                                crate::aep_loader::wipe_domain_pages(info.plaintext_len);
+                                write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for execution\n");
+                                return false;
+                            };
                             write_str(
                                 console_cap,
-                                "[PQC-AEP8] SLH-DSA/SHA3-256 + Poly1305 OK -> decrypted in-place (zero-heap)\n",
+                                "[PQC-AEP8] SLH-DSA/SHA3-256 + Poly1305 OK -> unwrapped in-place (zero-heap)\n",
                             );
-                        }
-                        info.plaintext_len
+                            Some(img)
+                        } else {
+                            None
+                        };
+                        (info.plaintext_len, exec_img)
                     }
                     Err(err) => {
                         write_str(console_cap, "[SECURITY] Refused .aep execution: ");
@@ -1596,10 +1640,10 @@ fn handle_apm_command(
                     }
                 }
             } else {
-                0
+                (0, None)
             }
         };
-        let req = AdmLifecycleRequest::from_path(stem, raw_app, None);
+        let req = AdmLifecycleRequest::from_path(stem, raw_app, exec_override);
         let res = sys_package_run(mc, &req);
         if staged_wipe_len > 0 {
             crate::aep_loader::wipe_domain_pages(staged_wipe_len);

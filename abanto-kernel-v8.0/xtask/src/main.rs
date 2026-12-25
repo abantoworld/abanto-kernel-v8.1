@@ -413,7 +413,10 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             vid_ld.display()
         );
         let vid_elf = cargo_build_crate(root, "sample-videoplayer-app", "x86_64-unknown-none", opts.release, &vid_flags);
-        pack_aep_file(&vid_elf, &build_dir.join("videoplayer.aep"), 201, 1, 1);
+        // Built-in catalog apps are mapped directly by the unmodified Ring-0 kernel at
+        // AEP_APP_BASE_VA (0x3000000) without stripping a PQC8 envelope, so pack them as
+        // symbol-stripped flat AEP8 images. External apps still use `pack-aep` (AEP8 v2 PQC).
+        pack_aep_legacy_file(&vid_elf, &build_dir.join("videoplayer.aep"), 201, 1, 1);
 
         let ff_ld = root.join("crates/sample-firefox-app/app-aep.ld");
         let ff_flags = format!(
@@ -421,7 +424,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ff_ld.display()
         );
         let ff_elf = cargo_build_crate(root, "sample-firefox-app", "x86_64-unknown-none", opts.release, &ff_flags);
-        pack_aep_file(&ff_elf, &build_dir.join("firefox.aep"), 202, 1, 1);
+        pack_aep_legacy_file(&ff_elf, &build_dir.join("firefox.aep"), 202, 1, 1);
     }
 
     if !incremental || !build_dir.join("abantofs.adm").exists() || !build_dir.join("abantofs_v25.adm").exists() {
@@ -630,7 +633,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &chr_flags,
         );
-        pack_aep_file(
+        pack_aep_legacy_file(
             &chr_elf,
             &build_dir.join("chrome.aep"),
             AEP_ID_CHROME,
@@ -652,7 +655,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             opts.release,
             &kb_flags,
         );
-        pack_aep_file(
+        pack_aep_legacy_file(
             &kb_elf,
             &build_dir.join("keyboard.aep"),
             AEP_ID_KEYBOARD,
