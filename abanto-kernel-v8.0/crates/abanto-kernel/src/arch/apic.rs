@@ -87,11 +87,14 @@ const LAPIC_REG_TIMER_CUR: usize = 0x390;
 const LAPIC_REG_TIMER_DIV: usize = 0x3E0;
 
 const LAPIC_TIMER_PERIODIC: u32 = 1 << 17;
+const LAPIC_TIMER_TSC_DEADLINE: u32 = 0b10 << 17;
 const LAPIC_TIMER_MASKED: u32 = 1 << 16;
 const LAPIC_DIV_BY_16: u32 = 0x03;
 
 /// Conservative fallback initial count for ~2 ms @ 62.5 MHz APIC bus clock (/16 = ~125,000).
 const DEFAULT_2MS_TICKS: u32 = 125_000;
+/// Conservative fallback TSC cycles per millisecond (~2 GHz nominal).
+const DEFAULT_TSC_CYCLES_PER_MS: u64 = 2_000_000;
 
 const APIC_BASE_EXTD: u64 = 1 << 10;
 const X2APIC_MSR_BASE: u32 = 0x800;
@@ -103,6 +106,7 @@ const IA32_TSC_DEADLINE_MSR: u32 = 0x6E0;
 static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TSC_DEADLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ARAT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TSC_CYCLES_PER_MS: AtomicU64 = AtomicU64::new(DEFAULT_TSC_CYCLES_PER_MS);
 
 pub fn detect_x2apic_and_tsc_deadline() -> (bool, bool, bool) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
@@ -279,8 +283,8 @@ pub fn lapic_eoi() {
         if X2APIC_ACTIVE.load(Ordering::Acquire) {
             #[cfg(all(target_arch = "x86_64", not(kani)))]
             unsafe {
-                let cpuid1 = core::arch::x86_64::__cpuid(1);
-                if (cpuid1.ecx & (1 << 21)) != 0 {
+                let max_std = core::arch::x86_64::__cpuid(0).eax;
+                if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 21)) != 0 {
                     wrmsr(X2APIC_REG_EOI, 0);
                     return;
                 }
@@ -290,8 +294,25 @@ pub fn lapic_eoi() {
     }
 }
 
-/// Calibrates the Local APIC timer using PIT Channel 2 (port 0x61/0x42/0x43) for ~10 ms
-/// to derive a deterministic ~2 ms periodic quantum counter.
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[inline(always)]
+unsafe fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Calibrates both the Local APIC periodic timer and `TSC_CYCLES_PER_MS` using PIT Channel 2
+/// (port 0x61/0x42/0x43) for ~10 ms to derive deterministic ~2 ms LAPIC and nanosecond-scale
+/// `IA32_TSC_DEADLINE` (`ChronoPulse`) intervals.
 fn calibrate_lapic_timer_2ms() -> u32 {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
@@ -311,6 +332,7 @@ fn calibrate_lapic_timer_2ms() -> u32 {
         outb(0x61, gate | 0x01);
 
         lapic_write(LAPIC_REG_TIMER_INIT, 0xFFFF_FFFF);
+        let tsc_start = read_tsc();
 
         // Wait bounded cycles for PIT Ch2 OUT2 (bit 5 of port 0x61)
         let mut spins = 0u32;
@@ -322,8 +344,15 @@ fn calibrate_lapic_timer_2ms() -> u32 {
             core::hint::spin_loop();
         }
 
+        let tsc_end = read_tsc();
         let remaining = lapic_read(LAPIC_REG_TIMER_CUR);
         lapic_write(LAPIC_REG_TIMER_INIT, 0);
+
+        if spins < 2_500_000 && tsc_end > tsc_start {
+            let tsc_10ms = tsc_end.wrapping_sub(tsc_start);
+            let tsc_per_ms = (tsc_10ms / 10).clamp(100_000, 20_000_000);
+            TSC_CYCLES_PER_MS.store(tsc_per_ms, Ordering::Release);
+        }
 
         if spins < 2_500_000 && remaining < 0xFFFF_FFFF {
             let ticks_10ms = 0xFFFF_FFFFu32.saturating_sub(remaining);
@@ -357,14 +386,27 @@ pub fn enable_lapic_on_core() {
         lapic_write(LAPIC_REG_ESR, 0);
         lapic_write(LAPIC_REG_SVR, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
         lapic_write(LAPIC_REG_TIMER_DIV, LAPIC_DIV_BY_16);
-        lapic_write(
-            LAPIC_REG_LVT_TIMER,
-            LAPIC_TIMER_PERIODIC | (LAPIC_TIMER_VECTOR as u32),
-        );
-        lapic_write(
-            LAPIC_REG_TIMER_INIT,
-            LAPIC_2MS_INIT_COUNT.load(Ordering::Acquire),
-        );
+        let has_tsc_deadline =
+            max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 24)) != 0;
+        if TSC_DEADLINE_ACTIVE.load(Ordering::Acquire) && has_tsc_deadline {
+            // Switch LVT timer to dynamic tickless IA32_TSC_DEADLINE mode (0b10 << 17).
+            lapic_write(
+                LAPIC_REG_LVT_TIMER,
+                LAPIC_TIMER_TSC_DEADLINE | (LAPIC_TIMER_VECTOR as u32),
+            );
+            // Intel SDM requires a serializing mfence between LVT mode switch and MSR 0x6E0 write.
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+            arm_chronopulse_ms(2);
+        } else {
+            lapic_write(
+                LAPIC_REG_LVT_TIMER,
+                LAPIC_TIMER_PERIODIC | (LAPIC_TIMER_VECTOR as u32),
+            );
+            lapic_write(
+                LAPIC_REG_TIMER_INIT,
+                LAPIC_2MS_INIT_COUNT.load(Ordering::Acquire),
+            );
+        }
     }
 }
 
@@ -425,8 +467,8 @@ pub fn send_ipi(dest_apic_id: u32, vector: u8) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         if X2APIC_ACTIVE.load(Ordering::Acquire) {
-            let cpuid1 = core::arch::x86_64::__cpuid(1);
-            if (cpuid1.ecx & (1 << 21)) != 0 {
+            let max_std = core::arch::x86_64::__cpuid(0).eax;
+            if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 21)) != 0 {
                 let icr_val = ((dest_apic_id as u64) << 32) | (1u64 << 14) | (vector as u64);
                 wrmsr(X2APIC_REG_ICR, icr_val);
                 return;
@@ -449,17 +491,45 @@ pub fn send_ipi(dest_apic_id: u32, vector: u8) {
 }
 
 #[inline(always)]
+pub fn tsc_cycles_per_ms() -> u64 {
+    TSC_CYCLES_PER_MS.load(Ordering::Acquire).max(100_000)
+}
+
+#[inline(always)]
 pub fn arm_chronopulse_deadline(delta_cycles: u64) {
     if TSC_DEADLINE_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let cpuid1 = core::arch::x86_64::__cpuid(1);
-            if (cpuid1.ecx & (1 << 24)) != 0 {
-                let mut lo: u32;
-                let mut hi: u32;
-                core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
-                let current_tsc = ((hi as u64) << 32) | (lo as u64);
-                wrmsr(IA32_TSC_DEADLINE_MSR, current_tsc.wrapping_add(delta_cycles));
+            let max_std = core::arch::x86_64::__cpuid(0).eax;
+            if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 24)) != 0 {
+                let current_tsc = read_tsc();
+                let delta = delta_cycles.max(1_000);
+                wrmsr(IA32_TSC_DEADLINE_MSR, current_tsc.wrapping_add(delta));
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+        let _ = delta_cycles;
+    }
+}
+
+/// Arms a dynamic tickless `IA32_TSC_DEADLINE` (`ChronoPulse`) wakeup `ms` milliseconds in the
+/// future. Safe no-op when TSC-Deadline is unavailable (periodic LAPIC timer remains active).
+#[inline(always)]
+pub fn arm_chronopulse_ms(ms: u64) {
+    let clamped_ms = ms.max(1);
+    let delta = clamped_ms.saturating_mul(tsc_cycles_per_ms());
+    arm_chronopulse_deadline(delta);
+}
+
+/// Disarms any pending `IA32_TSC_DEADLINE` (`MSR 0x6E0 = 0`) when supported.
+#[inline(always)]
+pub fn disarm_chronopulse() {
+    if TSC_DEADLINE_ACTIVE.load(Ordering::Acquire) {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        unsafe {
+            let max_std = core::arch::x86_64::__cpuid(0).eax;
+            if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 24)) != 0 {
+                wrmsr(IA32_TSC_DEADLINE_MSR, 0);
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Ring-3 Domain Isolation, Capability Table, Zero-Copy IPC & Syscall Dispatcher
 
 use crate::arch::cpu::{
-    enter_ring3_trapframe, halt_forever, halt_until_irq, irq_pending_mask, take_irq_pending,
+    enter_ring3_trapframe, halt_forever, irq_pending_mask, take_irq_pending,
     timer_irq_ticks, xsave_restore, xsave_save, TrapFrame, XSaveArea, IRQ_BIT_DOORBELL,
     IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET, IRQ_BIT_TIMER, USER_CS, USER_DS,
 };
@@ -30,7 +30,7 @@ use abanto_abi::net_socket::{
 use abanto_abi::syscall::{SyscallError, SyscallNumber};
 use abanto_abi::PAGE_SIZE_4K;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const ADM_SANDBOX_SENTINEL: usize = ADM_SANDBOX_CPU_IDX as usize;
 const NO_RUNNING_CPU: u32 = u32::MAX;
@@ -108,7 +108,7 @@ pub struct DomainControlBlock {
     pub role: ProcessRole,
     pub cap_profile: DomainCapabilityProfile,
     pub state: DomainState,
-    pub running_on_cpu: u32,
+    pub running_on_cpu: AtomicU32,
     pub space: AddressSpace,
     pub frame: TrapFrame,
     pub handoff_vaddr: u64,
@@ -126,7 +126,7 @@ impl DomainControlBlock {
         role: ProcessRole::Unknown,
         cap_profile: DomainCapabilityProfile::NONE,
         state: DomainState::Empty,
-        running_on_cpu: NO_RUNNING_CPU,
+        running_on_cpu: AtomicU32::new(NO_RUNNING_CPU),
         space: AddressSpace::EMPTY,
         frame: TrapFrame::ZERO,
         handoff_vaddr: 0,
@@ -204,30 +204,198 @@ static mut SYSCALL_NET_DATA_SCRATCH: [u8; ADM_NET_DATA_MAX] = [0u8; ADM_NET_DATA
 static mut SYSCALL_GDI_DATA_SCRATCH: [u8; ADM_GDI_DATA_MAX] = [0u8; ADM_GDI_DATA_MAX];
 static NEXT_CAP_HANDLE: AtomicU64 = AtomicU64::new(100);
 static KERNEL_TICKS: AtomicU64 = AtomicU64::new(1);
-static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
+pub const PER_CORE_RQ_SLOTS: usize = 32;
+pub const MAX_SCHED_CORES: usize = 64;
+
+/// Cache-line-aligned lock-free per-core run queue with atomic head/tail cursors,
+/// 64-bit core-pinned domain bitmask, and a fine-grained per-core lock used ONLY
+/// during cross-core domain migration (zero cross-core lock contention on pinned fastpaths).
+#[repr(C, align(64))]
+pub struct PerCoreRunQueue {
+    pub lock: AtomicBool,
+    pub head: AtomicUsize,
+    pub tail: AtomicUsize,
+    pub pinned_mask: AtomicU64,
+    pub slots: [AtomicU32; PER_CORE_RQ_SLOTS],
+}
+
+impl PerCoreRunQueue {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            pinned_mask: AtomicU64::new(0),
+            slots: [const { AtomicU32::new(0) }; PER_CORE_RQ_SLOTS],
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_pinned(&self, dom_idx: usize) {
+        if dom_idx < MAX_DOMAINS {
+            self.pinned_mask.fetch_or(1u64 << dom_idx, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_pinned(&self, dom_idx: usize) {
+        if dom_idx < MAX_DOMAINS {
+            self.pinned_mask
+                .fetch_and(!(1u64 << dom_idx), Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        let t = self.tail.load(Ordering::Acquire);
+        let h = self.head.load(Ordering::Acquire);
+        t.wrapping_sub(h) == 0
+    }
+
+    /// Lock-free atomic push of `domain_id` onto this core's ring queue.
+    pub fn push(&self, domain_id: u32) -> bool {
+        if domain_id == 0 {
+            return false;
+        }
+        for _ in 0..32 {
+            let t = self.tail.load(Ordering::Acquire);
+            let h = self.head.load(Ordering::Acquire);
+            if t.wrapping_sub(h) >= PER_CORE_RQ_SLOTS {
+                return false;
+            }
+            let idx = t & (PER_CORE_RQ_SLOTS - 1);
+            if self.slots[idx].load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if self
+                .tail
+                .compare_exchange_weak(t, t.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.slots[idx].store(domain_id, Ordering::Release);
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Lock-free atomic pop of the next ready `domain_id` from this core's ring queue.
+    pub fn pop(&self) -> Option<u32> {
+        for _ in 0..16 {
+            let h = self.head.load(Ordering::Acquire);
+            let t = self.tail.load(Ordering::Acquire);
+            if t.wrapping_sub(h) == 0 {
+                return None;
+            }
+            let idx = h & (PER_CORE_RQ_SLOTS - 1);
+            let val = self.slots[idx].load(Ordering::Acquire);
+            if val == 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if self
+                .head
+                .compare_exchange_weak(h, h.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let taken = self.slots[idx].swap(0, Ordering::AcqRel);
+                if taken != 0 {
+                    return Some(taken);
+                }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+}
+
+pub static PER_CORE_RUNQUEUES: [PerCoreRunQueue; MAX_SCHED_CORES] =
+    [const { PerCoreRunQueue::new() }; MAX_SCHED_CORES];
+
+static IPC_MAILBOX_LOCK: AtomicBool = AtomicBool::new(false);
 static ADM_SANDBOX_BUSY: AtomicBool = AtomicBool::new(false);
 
-struct SchedLockGuard {
+#[inline]
+fn ipc_lock_acquire() {
+    while IPC_MAILBOX_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        crate::arch::apic::process_local_tlb_shootdown();
+        core::hint::spin_loop();
+    }
+}
+
+#[inline]
+fn ipc_lock_release() {
+    IPC_MAILBOX_LOCK.store(false, Ordering::Release);
+}
+
+#[inline]
+fn ipc_mailbox_is_empty() -> bool {
+    ipc_lock_acquire();
+    let empty = unsafe { (*core::ptr::addr_of!(IPC_MAILBOX)).count == 0 };
+    ipc_lock_release();
+    empty
+}
+
+/// Fine-grained per-core guard that locks only `PER_CORE_RUNQUEUES[core_idx]`.
+/// Eliminates global cross-core lock contention when cores schedule pinned domains.
+struct CoreSchedGuard {
+    core_idx: usize,
     active: bool,
 }
 
-impl SchedLockGuard {
+impl CoreSchedGuard {
     #[inline]
-    fn acquire() -> Self {
-        while SCHED_LOCK
+    fn acquire_local() -> Self {
+        let core_idx = (smp::current_cpu_id() as usize) % MAX_SCHED_CORES;
+        Self::acquire_for_core(core_idx)
+    }
+
+    #[inline]
+    fn acquire_for_core(core_idx: usize) -> Self {
+        let idx = core_idx % MAX_SCHED_CORES;
+        let q = &PER_CORE_RUNQUEUES[idx];
+        while q
+            .lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             crate::arch::apic::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
-        Self { active: true }
+        Self {
+            core_idx: idx,
+            active: true,
+        }
+    }
+
+    #[inline]
+    fn try_acquire_local() -> Option<Self> {
+        let idx = (smp::current_cpu_id() as usize) % MAX_SCHED_CORES;
+        if PER_CORE_RUNQUEUES[idx]
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(Self {
+                core_idx: idx,
+                active: true,
+            })
+        } else {
+            None
+        }
     }
 
     #[inline]
     fn release_now(&mut self) {
         if self.active {
-            SCHED_LOCK.store(false, Ordering::Release);
+            PER_CORE_RUNQUEUES[self.core_idx]
+                .lock
+                .store(false, Ordering::Release);
             self.active = false;
         }
     }
@@ -235,7 +403,9 @@ impl SchedLockGuard {
     #[inline]
     fn reacquire(&mut self) {
         if !self.active {
-            while SCHED_LOCK
+            let q = &PER_CORE_RUNQUEUES[self.core_idx];
+            while q
+                .lock
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
@@ -247,14 +417,61 @@ impl SchedLockGuard {
     }
 }
 
-impl Drop for SchedLockGuard {
+impl Drop for CoreSchedGuard {
     #[inline]
     fn drop(&mut self) {
         self.release_now();
     }
 }
 
-fn wait_and_claim_adm_sandbox(guard: &mut SchedLockGuard) {
+#[inline]
+pub fn pop_local_runqueue(core_idx: usize) -> Option<u32> {
+    PER_CORE_RUNQUEUES[core_idx % MAX_SCHED_CORES].pop()
+}
+
+#[inline]
+pub fn enqueue_runqueue(core_idx: usize, domain_id: u32) -> bool {
+    let target = core_idx % MAX_SCHED_CORES;
+    let pushed = PER_CORE_RUNQUEUES[target].push(domain_id);
+    if !pushed {
+        return smp::enqueue_on_core(core_idx, domain_id);
+    }
+    true
+}
+
+#[inline]
+pub fn any_per_core_queue_nonempty() -> bool {
+    let online = (smp::online_cpu_count() as usize).max(1).min(MAX_SCHED_CORES);
+    let mut c = 0usize;
+    while c < online {
+        if !PER_CORE_RUNQUEUES[c].is_empty() {
+            return true;
+        }
+        c += 1;
+    }
+    smp::any_queue_nonempty()
+}
+
+fn migrate_domain_core(dom_idx: usize, dom_id: u32, old_core: Option<u32>, new_core: u32) {
+    let dst = (new_core as usize) % MAX_SCHED_CORES;
+    if let Some(prev) = old_core {
+        let src = (prev as usize) % MAX_SCHED_CORES;
+        if src != dst {
+            // Canonical lock ordering prevents cross-core AB-BA deadlocks during migration.
+            let (first, second) = if src < dst { (src, dst) } else { (dst, src) };
+            let _g1 = CoreSchedGuard::acquire_for_core(first);
+            let _g2 = CoreSchedGuard::acquire_for_core(second);
+            PER_CORE_RUNQUEUES[src].clear_pinned(dom_idx);
+            PER_CORE_RUNQUEUES[dst].set_pinned(dom_idx);
+            let _ = PER_CORE_RUNQUEUES[dst].push(dom_id);
+            return;
+        }
+    }
+    PER_CORE_RUNQUEUES[dst].set_pinned(dom_idx);
+    let _ = PER_CORE_RUNQUEUES[dst].push(dom_id);
+}
+
+fn wait_and_claim_adm_sandbox(guard: &mut CoreSchedGuard) {
     while ADM_SANDBOX_BUSY
         .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -579,7 +796,7 @@ pub fn register_domain(
             role,
             cap_profile,
             state: DomainState::Runnable,
-            running_on_cpu: NO_RUNNING_CPU,
+            running_on_cpu: AtomicU32::new(NO_RUNNING_CPU),
             space,
             frame,
             handoff_vaddr,
@@ -592,6 +809,7 @@ pub fn register_domain(
         };
         DOMAINS[idx].xsave.init_default();
         DOMAIN_COUNT += 1;
+        let _ = enqueue_runqueue(idx, domain_id as u32);
         let _ = smp::enqueue_on_core(idx, domain_id as u32);
         Ok(idx)
     }
@@ -711,7 +929,7 @@ fn write_user_bytes(dom: &DomainControlBlock, user_vaddr: u64, src: &[u8]) -> Re
 #[no_mangle]
 pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
     KERNEL_TICKS.fetch_add(1, Ordering::Relaxed);
-    let mut lock_guard = SchedLockGuard::acquire();
+    let mut lock_guard = CoreSchedGuard::acquire_local();
 
     let polled_inputs = if take_irq_pending(IRQ_BIT_INPUT) {
         let count = xhci::poll_all_input_sources();
@@ -884,7 +1102,10 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 let len = (arg2 as usize).min(kbuf.len());
                 match read_user_slice(dom, arg1, len, &mut kbuf) {
                     Ok(slice) => {
-                        if (*core::ptr::addr_of_mut!(IPC_MAILBOX)).push(slice).is_ok() {
+                        ipc_lock_acquire();
+                        let pushed = (*core::ptr::addr_of_mut!(IPC_MAILBOX)).push(slice).is_ok();
+                        ipc_lock_release();
+                        if pushed {
                             wake_waiting_domains();
                             frame.rax = slice.len() as u64;
                         } else {
@@ -903,7 +1124,10 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 }
                 let mut kbuf = [0u8; IPC_MSG_MAX];
                 let max_len = (arg2 as usize).min(kbuf.len());
-                if let Some(n) = (*core::ptr::addr_of_mut!(IPC_MAILBOX)).pop(&mut kbuf[..max_len]) {
+                ipc_lock_acquire();
+                let popped = (*core::ptr::addr_of_mut!(IPC_MAILBOX)).pop(&mut kbuf[..max_len]);
+                ipc_lock_release();
+                if let Some(n) = popped {
                     match write_user_bytes(dom, arg1, &kbuf[..n]) {
                         Ok(()) => frame.rax = n as u64,
                         Err(e) => frame.rax = e as i64 as u64,
@@ -1655,7 +1879,12 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 if target_core >= online {
                     frame.rax = abanto_abi::syscall::SyscallError::InvalidCapability as i64 as u64;
                 } else {
+                    let prev_core = dom.affinity_core;
+                    let dom_id = dom.id as u32;
                     dom.affinity_core = Some(target_core);
+                    if cur_idx < MAX_DOMAINS {
+                        migrate_domain_core(cur_idx, dom_id, prev_core, target_core);
+                    }
                     frame.rax = 0;
                 }
                 0
@@ -1669,7 +1898,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     frame.rax = polled_inputs as u64;
                     return 0;
                 }
-                let mailbox_empty = (*core::ptr::addr_of!(IPC_MAILBOX)).count == 0;
+                let mailbox_empty = ipc_mailbox_is_empty();
                 if DOMAINS[cur_idx]
                     .cap_profile
                     .has(DomainCapabilityProfile::INTERACTIVE_UI)
@@ -1745,7 +1974,7 @@ unsafe fn restore_caller_from_sandbox(caller_idx: usize, rax_val: u64, frame: &m
             .store(DOMAINS[idx].id as u32, Ordering::Release);
         cpu.current_domain_idx
             .store(idx as u32, Ordering::Release);
-        DOMAINS[idx].running_on_cpu = cpu.cpu_id;
+        DOMAINS[idx].running_on_cpu.store(cpu.cpu_id, Ordering::Release);
         DOMAINS[idx].frame.rax = rax_val;
         xsave_restore(&DOMAINS[idx].xsave);
         *frame = DOMAINS[idx].frame;
@@ -1984,8 +2213,12 @@ unsafe fn wake_waiting_domains() {
         for idx in 0..DOMAIN_COUNT {
             if DOMAINS[idx].state == DomainState::WaitingInput {
                 DOMAINS[idx].state = DomainState::Runnable;
-                if DOMAINS[idx].running_on_cpu == NO_RUNNING_CPU {
-                    let _ = smp::enqueue_on_core(idx.wrapping_add(cpu_hint), DOMAINS[idx].id as u32);
+                if DOMAINS[idx].running_on_cpu.load(Ordering::Acquire) == NO_RUNNING_CPU {
+                    let target = DOMAINS[idx]
+                        .affinity_core
+                        .map(|c| c as usize)
+                        .unwrap_or(idx.wrapping_add(cpu_hint));
+                    let _ = enqueue_runqueue(target, DOMAINS[idx].id as u32);
                 }
             }
         }
@@ -2001,13 +2234,23 @@ unsafe fn claim_domain_inner(
             return None;
         }
         let dom = &mut DOMAINS[dom_idx];
-        if dom.state != DomainState::Runnable || dom.running_on_cpu != NO_RUNNING_CPU {
+        if dom.state != DomainState::Runnable {
+            return None;
+        }
+        // Lock-free atomic CAS ensures exclusive ownership across all cores with zero global lock.
+        if dom
+            .running_on_cpu
+            .compare_exchange(NO_RUNNING_CPU, cpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return None;
         }
         if let Some(pinned_core) = dom.affinity_core {
             let online = smp::online_cpu_count();
             if pinned_core < online && pinned_core != cpu_id {
-                let _ = smp::enqueue_on_core(pinned_core as usize, dom.id as u32);
+                let dom_id = dom.id as u32;
+                dom.running_on_cpu.store(NO_RUNNING_CPU, Ordering::Release);
+                let _ = enqueue_runqueue(pinned_core as usize, dom_id);
                 return None;
             }
         }
@@ -2034,7 +2277,6 @@ unsafe fn claim_domain_inner(
             return None;
         }
         dom.quantum_ticks = recommended_quantum_ticks;
-        dom.running_on_cpu = cpu_id;
         Some((
             dom_idx,
             dom.frame,
@@ -2044,15 +2286,11 @@ unsafe fn claim_domain_inner(
     }
 }
 
-/// Polls deferred input/timer/MSI-X/doorbell wakeups on an AP core without blocking if `SCHED_LOCK` is busy.
+/// Polls deferred input/timer/MSI-X/doorbell wakeups using only the calling core's lock-free slot.
 pub fn poll_wakeup_events_for_smp(_cpu_idx: usize) {
-    if SCHED_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    let Some(_guard) = CoreSchedGuard::try_acquire_local() else {
         return;
-    }
-    let _guard = SchedLockGuard { active: true };
+    };
     if take_irq_pending(IRQ_BIT_INPUT) {
         let _ = xhci::poll_all_input_sources();
     }
@@ -2062,12 +2300,12 @@ pub fn poll_wakeup_events_for_smp(_cpu_idx: usize) {
     }
 }
 
-/// Claims a runnable Ring-3 domain exclusively for execution on `cpu_id`.
+/// Claims a runnable Ring-3 domain exclusively for execution on `cpu_id` via atomic CAS.
 pub fn claim_domain_for_dispatch(
     domain_id: u32,
     cpu_id: u32,
 ) -> Option<(usize, TrapFrame, u64, u32)> {
-    let _guard = SchedLockGuard::acquire();
+    let _guard = CoreSchedGuard::acquire_for_core(cpu_id as usize);
     unsafe {
         for idx in 0..DOMAIN_COUNT {
             if DOMAINS[idx].id as u32 == domain_id {
@@ -2090,29 +2328,22 @@ pub unsafe fn restore_domain_xsave(dom_idx: usize) {
     }
 }
 
-/// Non-blocking LAPIC timer preemption swap: pops/steals another ready domain under
-/// `SCHED_LOCK`, saves `cur_frame` + `XSaveArea`, returns the outgoing domain to `cpu_id`'s
-/// lock-free run-queue, restores incoming `XSaveArea`, and returns `(idx, id, frame, cr3, quantum)`.
+/// Non-blocking LAPIC timer preemption swap using only the calling core's lock-free run queue.
 pub fn try_preempt_on_tick(
     cpu_id: u32,
     cur_idx: usize,
     cur_frame: &TrapFrame,
 ) -> Option<(usize, u32, TrapFrame, u64, u32)> {
-    if SCHED_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return None;
-    }
-    let _guard = SchedLockGuard { active: true };
+    let _guard = CoreSchedGuard::try_acquire_local()?;
     unsafe {
         if cur_idx >= DOMAIN_COUNT {
             return None;
         }
         let cur_dom_id = DOMAINS[cur_idx].id as u32;
-        let candidate_id = smp::pop_or_steal_domain(cpu_id as usize)?;
+        let candidate_id = pop_local_runqueue(cpu_id as usize)
+            .or_else(|| smp::pop_or_steal_domain(cpu_id as usize))?;
         if candidate_id == cur_dom_id {
-            let _ = smp::enqueue_on_core(cpu_id as usize, candidate_id);
+            let _ = enqueue_runqueue(cpu_id as usize, candidate_id);
             return None;
         }
         let mut claimed = None;
@@ -2125,12 +2356,12 @@ pub fn try_preempt_on_tick(
         let (next_idx, next_frame, next_cr3, next_quantum) = claimed?;
         DOMAINS[cur_idx].frame = *cur_frame;
         xsave_save(&mut DOMAINS[cur_idx].xsave);
-        DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
+        DOMAINS[cur_idx].running_on_cpu.store(NO_RUNNING_CPU, Ordering::Release);
         if DOMAINS[cur_idx].state == DomainState::Runnable {
             let target_core = DOMAINS[cur_idx]
                 .affinity_core
                 .unwrap_or(cpu_id) as usize;
-            let _ = smp::enqueue_on_core(target_core, cur_dom_id);
+            let _ = enqueue_runqueue(target_core, cur_dom_id);
         }
         xsave_restore(&DOMAINS[next_idx].xsave);
         Some((
@@ -2144,7 +2375,7 @@ pub fn try_preempt_on_tick(
 }
 
 unsafe fn switch_to_next_domain(
-    lock_guard: &mut SchedLockGuard,
+    lock_guard: &mut CoreSchedGuard,
     frame: &mut TrapFrame,
     mark_exited: bool,
 ) -> u64 {
@@ -2162,15 +2393,17 @@ unsafe fn switch_to_next_domain(
         if !mark_exited {
             xsave_save(&mut DOMAINS[cur_idx].xsave);
         }
-        DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
+        DOMAINS[cur_idx].running_on_cpu.store(NO_RUNNING_CPU, Ordering::Release);
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(DOMAINS[cur_idx].id);
             let _ = crate::proc::doorbell_revoke_for_domain(DOMAINS[cur_idx].id);
             let _ = crate::proc::grant_revoke_all_for_domain(DOMAINS[cur_idx].id);
             let _ = crate::hw::iommu::iommu_revoke_domain_dma(DOMAINS[cur_idx].id);
+            crate::proc::epoch::retire_domain_slot(DOMAINS[cur_idx].id);
         } else if DOMAINS[cur_idx].state == DomainState::Runnable {
-            let _ = smp::enqueue_on_core(my_cpu as usize, prev_dom_id);
+            let target = DOMAINS[cur_idx].affinity_core.unwrap_or(my_cpu) as usize;
+            let _ = enqueue_runqueue(target, prev_dom_id);
         }
 
         cpu.current_domain.store(0, Ordering::Release);
@@ -2184,7 +2417,9 @@ unsafe fn switch_to_next_domain(
         }
 
         loop {
-            if let Some(dom_id) = smp::pop_or_steal_domain(my_cpu as usize) {
+            if let Some(dom_id) = pop_local_runqueue(my_cpu as usize)
+                .or_else(|| smp::pop_or_steal_domain(my_cpu as usize))
+            {
                 for idx in 0..DOMAIN_COUNT {
                     if DOMAINS[idx].id as u32 == dom_id {
                         if let Some((next_idx, next_frame, next_cr3, next_q)) =
@@ -2213,7 +2448,7 @@ unsafe fn switch_to_next_domain(
                         has_waiting_or_busy = true;
                     }
                     DomainState::Runnable => {
-                        if DOMAINS[candidate].running_on_cpu != NO_RUNNING_CPU {
+                        if DOMAINS[candidate].running_on_cpu.load(Ordering::Acquire) != NO_RUNNING_CPU {
                             has_waiting_or_busy = true;
                         } else if let Some((next_idx, next_frame, next_cr3, next_q)) =
                             claim_domain_inner(candidate, my_cpu)
@@ -2236,11 +2471,14 @@ unsafe fn switch_to_next_domain(
                 break;
             }
 
-            // Event-driven idle sleep: release SCHED_LOCK so peer SMP cores & IRQs make progress.
+            // Event-driven idle sleep: release per-core queue lock before entering MWAIT/HLT.
             lock_guard.release_now();
             cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
-            if irq_pending_mask() == 0 && !smp::any_queue_nonempty() {
-                halt_until_irq();
+            if irq_pending_mask() == 0 && !any_per_core_queue_nonempty() {
+                if crate::arch::apic::tsc_deadline_active() {
+                    crate::arch::apic::arm_chronopulse_ms(16);
+                }
+                crate::arch::cpu::wait_for_irq_wake();
             }
             crate::arch::apic::process_local_tlb_shootdown();
             lock_guard.reacquire();

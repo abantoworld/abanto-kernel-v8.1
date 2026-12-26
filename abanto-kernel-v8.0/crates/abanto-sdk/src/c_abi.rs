@@ -1019,6 +1019,33 @@ pub extern "C" fn abanto_doorbell_push_fastpath(
     }
 }
 
+/// Consumer-side Ring-3 zero-syscall doorbell poll using bounded `PAUSE` (`spin_loop()`).
+/// Returns `1` if a descriptor was written to `out_desc`, `0` if empty after `max_spins`,
+/// or negative `SdkError`/`SyscallError`. Never executes privileged `monitor`/`mwait`.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_poll_pause(
+    ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
+    out_desc: *mut abanto_abi::doorbell::DoorbellDesc,
+    max_spins: u32,
+) -> i32 {
+    if ring_ptr.is_null() || out_desc.is_null() {
+        return SyscallError::InvalidPointer as i32;
+    }
+    let hdr = unsafe { &*ring_ptr };
+    if !hdr.is_valid() {
+        return SdkError::InvalidHeader as i32;
+    }
+    match hdr.try_pop_spin(max_spins) {
+        Some(desc) => {
+            unsafe {
+                core::ptr::write_unaligned(out_desc, desc);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// Pins the calling domain to a specific AP core ID for zero-syscall core-affinity IPC.
 #[no_mangle]
 pub extern "C" fn abanto_domain_pin_core(core_id: u64) -> isize {

@@ -292,6 +292,46 @@ pub unsafe fn xsave_restore(area: &XSaveArea) {
 
 static TIMER_IRQ_TICKS: AtomicU64 = AtomicU64::new(0);
 static IRQ_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
+static MWAIT_SUPPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MWAIT_BREAK_ECX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static MWAIT_C1_HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Detects Ring-0 `MONITOR`/`MWAIT` capability strictly via `CPUID.01H:ECX[3]` and `CPUID.05H`
+/// (requiring at least one C1 sub-state and checking break-on-interrupt support bit).
+pub fn detect_mwait_support() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let max_std = core::arch::x86_64::__cpuid(0).eax;
+        let (supported, break_ecx) = if max_std >= 5 {
+            let leaf1_ecx = core::arch::x86_64::__cpuid(1).ecx;
+            if (leaf1_ecx & (1 << 3)) != 0 {
+                let leaf5 = core::arch::x86_64::__cpuid(5);
+                let c1_substates = (leaf5.edx >> 4) & 0xF;
+                if leaf5.eax != 0 && c1_substates >= 1 {
+                    let ecx_val = if (leaf5.ecx & 0x03) == 0x03 { 1u32 } else { 0u32 };
+                    (true, ecx_val)
+                } else {
+                    (false, 0)
+                }
+            } else {
+                (false, 0)
+            }
+        } else {
+            (false, 0)
+        };
+        MWAIT_C1_HINT.store(0x00, Ordering::Release);
+        MWAIT_BREAK_ECX.store(break_ecx, Ordering::Release);
+        MWAIT_SUPPORTED.store(supported, Ordering::Release);
+        supported
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    false
+}
+
+#[inline(always)]
+pub fn mwait_active() -> bool {
+    MWAIT_SUPPORTED.load(Ordering::Acquire)
+}
 
 #[inline(always)]
 pub fn timer_irq_ticks() -> u64 {
@@ -338,6 +378,43 @@ pub unsafe fn halt_until_irq() {
     }
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     core::hint::spin_loop();
+}
+
+/// Low-latency Ring-0 idle wait using `MONITOR`/`MWAIT` on `IRQ_PENDING_MASK` when supported
+/// by CPUID `0x01:ECX[3]` and `0x05`, falling back cleanly to `sti; hlt; cli` otherwise.
+///
+/// # Safety
+/// Must be called strictly from Ring-0 with interrupts disabled (`IF=0`).
+#[inline(always)]
+pub unsafe fn wait_for_irq_wake() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        if MWAIT_SUPPORTED.load(Ordering::Acquire) {
+            let addr = core::ptr::addr_of!(IRQ_PENDING_MASK) as u64;
+            let hint = MWAIT_C1_HINT.load(Ordering::Acquire);
+            let ecx_break = MWAIT_BREAK_ECX.load(Ordering::Acquire);
+            core::arch::asm!(
+                "monitor",
+                in("rax") addr,
+                in("ecx") 0u32,
+                in("edx") 0u32,
+                options(nostack, preserves_flags)
+            );
+            if IRQ_PENDING_MASK.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            core::arch::asm!(
+                "sti",
+                "mwait",
+                "cli",
+                in("eax") hint,
+                in("ecx") ecx_break,
+                options(nomem, nostack)
+            );
+            return;
+        }
+    }
+    unsafe { halt_until_irq() };
 }
 
 /// Returns `true` if maskable hardware interrupts (`RFLAGS.IF`) are currently enabled.
@@ -616,6 +693,7 @@ pub fn init_gdt_tss_idt_and_syscall() {
         load_gdt_tss_and_syscall_msrs(gdt, bsp_local_ptr);
         crate::arch::idt::init_idt_gates();
         crate::mm::paging::init_pat_wc();
+        let _ = detect_mwait_support();
     }
 }
 

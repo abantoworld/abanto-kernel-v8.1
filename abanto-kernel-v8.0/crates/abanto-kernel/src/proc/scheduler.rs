@@ -16,12 +16,18 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
     let cpu = current_cpu();
     let cur_idx = cpu.current_domain_idx.load(Ordering::Acquire);
     if cur_idx == NO_DOMAIN_IDX || cur_idx == ADM_SANDBOX_CPU_IDX {
+        if crate::arch::apic::tsc_deadline_active() {
+            crate::arch::apic::arm_chronopulse_ms(2);
+        }
         return 0;
     }
 
     let prev = cpu.remaining_quantum.load(Ordering::Acquire);
     if prev > 1 {
         cpu.remaining_quantum.store(prev - 1, Ordering::Release);
+        if crate::arch::apic::tsc_deadline_active() {
+            crate::arch::apic::arm_chronopulse_ms(2);
+        }
         return 0;
     }
     cpu.remaining_quantum.store(0, Ordering::Release);
@@ -34,14 +40,18 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
             cpu.current_domain_idx
                 .store(next_idx as u32, Ordering::Release);
             cpu.remaining_quantum.store(next_quantum, Ordering::Release);
+            if crate::arch::apic::tsc_deadline_active() {
+                crate::arch::apic::arm_chronopulse_ms((next_quantum.max(1) as u64) * 2);
+            }
             *frame = next_frame;
             next_cr3
         }
         None => {
-            cpu.remaining_quantum.store(
-                crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS,
-                Ordering::Release,
-            );
+            let base_q = crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS;
+            cpu.remaining_quantum.store(base_q, Ordering::Release);
+            if crate::arch::apic::tsc_deadline_active() {
+                crate::arch::apic::arm_chronopulse_ms((base_q.max(1) as u64) * 2);
+            }
             0
         }
     }
@@ -50,9 +60,9 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
 /// Real SMP AP scheduler loop executed by every secondary core (`Core #1..#N`):
 /// 1. Processes any pending hardware IPI TLB shootdowns.
 /// 2. Wakes any `WaitingInput` domains if IRQ/IPC events arrived.
-/// 3. Pops from local lock-free ring queue, or steals from busiest peer core via atomic CAS.
-/// 4. Enters Ring-3 (`iretq`) with target `CR3` (preserving PCID bit-63) to execute domains in parallel.
-/// 5. Executes `sti; hlt` only when all queues are empty until the next LAPIC timer or IPI wake-up.
+/// 3. Pops from cache-line-aligned per-core runqueue (`PER_CORE_RUNQUEUES`), or steals from peer cores via atomic CAS.
+/// 4. Arms dynamic tickless `ChronoPulse` (`IA32_TSC_DEADLINE`) when supported and enters Ring-3 (`iretq`) with target `CR3`.
+/// 5. Enters `MONITOR`/`MWAIT` C1 sleep (with safe `sti; hlt` fallback) only when all queues are empty.
 pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
     let cpu = current_cpu();
     let my_id = cpu.cpu_id;
@@ -62,7 +72,9 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
         crate::arch::apic::process_local_tlb_shootdown();
         crate::proc::domain::poll_wakeup_events_for_smp(cpu_idx);
 
-        if let Some(dom_id) = pop_or_steal_domain(cpu_idx) {
+        if let Some(dom_id) = crate::proc::domain::pop_local_runqueue(cpu_idx)
+            .or_else(|| pop_or_steal_domain(cpu_idx))
+        {
             if let Some((dom_idx, frame, cr3_val, quantum)) =
                 crate::proc::domain::claim_domain_for_dispatch(dom_id, my_id)
             {
@@ -70,6 +82,9 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
                 cpu.current_domain_idx
                     .store(dom_idx as u32, Ordering::Release);
                 cpu.remaining_quantum.store(quantum, Ordering::Release);
+                if crate::arch::apic::tsc_deadline_active() {
+                    crate::arch::apic::arm_chronopulse_ms((quantum.max(1) as u64) * 2);
+                }
                 unsafe {
                     crate::proc::domain::restore_domain_xsave(dom_idx);
                     crate::arch::cpu::enter_ring3_trapframe(cr3_val, my_ptr, &frame);
@@ -80,8 +95,11 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
 
         crate::proc::epoch::epoch_quiescent_checkpoint();
         cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
+        if crate::arch::apic::tsc_deadline_active() {
+            crate::arch::apic::arm_chronopulse_ms(16);
+        }
         unsafe {
-            crate::arch::cpu::halt_until_irq();
+            crate::arch::cpu::wait_for_irq_wake();
         }
     }
 }

@@ -320,6 +320,17 @@ ptrdiff_t abanto_doorbell_ring(uint64_t doorbell_id, uint64_t batch_count);
  *         or negative error code.
  */
 int32_t abanto_doorbell_push_fastpath(const AbantoDoorbellRingHeader *ring_ptr, const AbantoDoorbellDesc *desc);
+
+/**
+ * @brief Consumer-side Ring-3 zero-syscall doorbell poll using bounded `PAUSE`.
+ * @return 1 if a descriptor was written to `out_desc`, 0 if empty after `max_spins`,
+ *         or negative error code. Never executes privileged `monitor`/`mwait`.
+ */
+int32_t abanto_doorbell_poll_pause(
+    const AbantoDoorbellRingHeader *ring_ptr,
+    AbantoDoorbellDesc *out_desc,
+    uint32_t max_spins
+);
 ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
 
 

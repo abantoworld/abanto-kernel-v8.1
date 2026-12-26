@@ -257,10 +257,11 @@ pub extern "C" fn _start() -> ! {
         lapic_2ms_ticks
     );
     kprintln!(
-        "[PULSE] ChronoPulse={} ARAT={} TSC-Deadline={}",
+        "[PULSE] ChronoPulse={} ARAT={} TSC-Deadline={} MWAIT={}",
         arch::apic::chronopulse_mode_name(),
         arch::apic::arat_active(),
-        arch::apic::tsc_deadline_active()
+        arch::apic::tsc_deadline_active(),
+        arch::cpu::mwait_active()
     );
 
     // Wake all SMP AP cores after APIC, NIC & memory structures are initialized

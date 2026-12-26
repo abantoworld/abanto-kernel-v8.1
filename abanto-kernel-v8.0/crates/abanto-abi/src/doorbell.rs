@@ -216,6 +216,27 @@ impl DoorbellRingHeader {
         Some(desc)
     }
 
+    /// Consumer side Ring-3 fastpath poll: checks the SPSC ring for up to `max_spins`
+    /// iterations using bounded `core::hint::spin_loop()` (`pause` on x86_64) before
+    /// returning `None`. Never executes privileged `monitor`/`mwait`, so Ring-3 never traps.
+    #[inline]
+    pub fn try_pop_spin(&self, max_spins: u32) -> Option<DoorbellDesc> {
+        if !self.is_valid() {
+            return None;
+        }
+        let mut spins = 0u32;
+        loop {
+            if let Some(desc) = self.try_pop() {
+                return Some(desc);
+            }
+            if spins >= max_spins {
+                return None;
+            }
+            spins = spins.wrapping_add(1);
+            core::hint::spin_loop();
+        }
+    }
+
     /// Returns true if the consumer has requested an async wake notification (`notify_armed != 0`).
     #[inline]
     pub fn needs_kick(&self) -> bool {
