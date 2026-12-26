@@ -5,6 +5,10 @@
 
 use crate::arch::cpu::{rdmsr, wrmsr};
 use crate::arch::serial::{inb, outb};
+use crate::hw::pcie::{
+    config_read16, config_read32, config_write16, config_write32, disable_pci_intx,
+    find_pci_capability, pci_bar_mmio_phys, pci_interrupt_line, PciDeviceInfo,
+};
 use crate::mm::frame::hhdm_offset;
 use crate::mm::paging::{
     flush_tlb_all, invlpg, invpcid_single_addr, invpcid_single_context, pcid_is_active, read_cr3,
@@ -13,8 +17,56 @@ use crate::mm::paging::{
 use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x20; // 32
+pub const IRQ_VEC_NVME: u8 = 0x30; // 48
+pub const IRQ_VEC_NIC: u8 = 0x31; // 49
+pub const IRQ_VEC_XHCI: u8 = 0x32; // 50
+pub const IRQ_VEC_SERIAL: u8 = 0x33; // 51
+pub const IRQ_VEC_DOORBELL: u8 = 0x34; // 52
+pub const IRQ_VEC_MSI_BASE: u8 = 0x30;
+pub const IRQ_VEC_MSI_END: u8 = 0x3F;
 pub const IPI_TLB_SHOOTDOWN_VECTOR: u8 = 0xF0; // 240
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF; // 255
+
+const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
+const PCI_CAP_ID_MSI: u8 = 0x05;
+const PCI_CAP_ID_MSIX: u8 = 0x11;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum IrqRouteMode {
+    Msix = 1,
+    Msi = 2,
+    LegacyIoapic = 3,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct PciIrqRoute {
+    pub mode: IrqRouteMode,
+    pub vector: u8,
+    pub target_core: u32,
+    pub lapic_id: u32,
+    pub legacy_irq: u8,
+    pub cap_offset: u8,
+}
+
+static HW_IRQ_SEQ: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+#[inline(always)]
+pub fn record_hw_irq(vector: u8) {
+    if (IRQ_VEC_MSI_BASE..=IRQ_VEC_MSI_END).contains(&vector) {
+        let idx = (vector - IRQ_VEC_MSI_BASE) as usize;
+        HW_IRQ_SEQ[idx].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[inline(always)]
+pub fn hw_irq_seq(vector: u8) -> u64 {
+    if (IRQ_VEC_MSI_BASE..=IRQ_VEC_MSI_END).contains(&vector) {
+        let idx = (vector - IRQ_VEC_MSI_BASE) as usize;
+        HW_IRQ_SEQ[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
@@ -357,3 +409,197 @@ pub fn broadcast_tlb_shootdown(target_cr3: u64, target_pcid: u16, target_vaddr: 
 pub fn shootdown_generation() -> u64 {
     SHOOTDOWN_SLOT.generation.load(Ordering::Acquire)
 }
+
+#[inline(always)]
+unsafe fn ioapic_read(base_virt: u64, reg: u32) -> u32 {
+    unsafe {
+        core::ptr::write_volatile(base_virt as *mut u32, reg);
+        core::ptr::read_volatile((base_virt + 0x10) as *const u32)
+    }
+}
+
+#[inline(always)]
+unsafe fn ioapic_write(base_virt: u64, reg: u32, val: u32) {
+    unsafe {
+        core::ptr::write_volatile(base_virt as *mut u32, reg);
+        core::ptr::write_volatile((base_virt + 0x10) as *mut u32, val);
+    }
+}
+
+/// Programs an I/O APIC redirection table entry (`irq_pin`) to deliver `vector`
+/// directly to `target_lapic_id` (xAPIC physical destination mode).
+pub fn program_ioapic_route(
+    irq_pin: u8,
+    vector: u8,
+    target_lapic_id: u32,
+    level_triggered: bool,
+) -> bool {
+    if irq_pin >= 24 {
+        return false;
+    }
+    let virt = hhdm_offset().saturating_add(IOAPIC_DEFAULT_PHYS);
+    let kspace = AddressSpace::kernel_active();
+    if kspace.translate(virt).is_none()
+        && kspace
+            .map_4k(
+                virt,
+                IOAPIC_DEFAULT_PHYS,
+                FLAG_PRESENT | FLAG_WRITABLE | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE,
+            )
+            .is_err()
+    {
+        return false;
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let ver = ioapic_read(virt, 0x01);
+        let max_redir = ((ver >> 16) & 0xFF) as u8;
+        if ver != 0xFFFF_FFFF && irq_pin > max_redir {
+            return false;
+        }
+        let reg_lo = 0x10u32 + (irq_pin as u32) * 2;
+        let reg_hi = reg_lo + 1;
+        // Write high destination dword before unmasking low dword
+        ioapic_write(virt, reg_hi, (target_lapic_id & 0xFF) << 24);
+        let mut lo = vector as u32; // Delivery Mode = 000 (Fixed), Dest Mode = 0 (Physical)
+        if level_triggered {
+            // Active-Low (bit 13) + Level-Triggered (bit 15) for PCI INTx lines
+            lo |= (1 << 13) | (1 << 15);
+        }
+        ioapic_write(virt, reg_lo, lo);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let _ = (vector, target_lapic_id, level_triggered);
+
+    true
+}
+
+#[inline]
+fn resolve_target_lapic(target_core: u32) -> (u32, u32) {
+    if let Some(cpu) = crate::arch::smp::cpu_local(target_core as usize) {
+        if cpu.online.load(Ordering::Acquire) {
+            return (cpu.cpu_id, cpu.lapic_id);
+        }
+    }
+    (0, current_lapic_id())
+}
+
+/// Configures per-core hardware interrupt routing for a PCIe device (`dev`):
+/// 1. Prefers PCIe **MSI-X** (Cap ID `0x11`), programming Entry 0 with LAPIC MMIO message address
+///    targeting `target_core`'s `lapic_id` and `vector`, and disabling legacy PCI INTx.
+/// 2. Falls back to PCI **MSI** (Cap ID `0x05`, 32-bit or 64-bit) if MSI-X is absent.
+/// 3. Falls back to **I/O APIC** routing on `PCI_INTERRUPT_LINE` for QEMU `-machine pc` legacy devices.
+pub fn route_pci_device_irq(
+    dev: &PciDeviceInfo,
+    vector: u8,
+    target_core: u32,
+) -> Option<PciIrqRoute> {
+    let (eff_core, lapic_id) = resolve_target_lapic(target_core);
+    let msg_addr_lo: u32 = 0xFEE0_0000 | ((lapic_id & 0xFF) << 12);
+    let msg_data: u32 = vector as u32;
+
+    // 1. Try MSI-X (Capability ID 0x11)
+    if let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSIX) {
+        let ctrl = config_read16(dev.bus, dev.device, dev.function, cap + 2);
+        let table_desc = config_read32(dev.bus, dev.device, dev.function, cap + 4);
+        let bir = (table_desc & 0x07) as u8;
+        let table_off = (table_desc & !0x07) as u64;
+        if let Some(bar_phys) = pci_bar_mmio_phys(dev, bir) {
+            let entry_phys = bar_phys.saturating_add(table_off);
+            let page_phys = entry_phys & !0xFFF;
+            let page_off = entry_phys & 0xFFF;
+            let page_virt = hhdm_offset().saturating_add(page_phys);
+            let kspace = AddressSpace::kernel_active();
+            let mapped = kspace.translate(page_virt).is_some()
+                || kspace
+                    .map_4k(
+                        page_virt,
+                        page_phys,
+                        FLAG_PRESENT | FLAG_WRITABLE | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE,
+                    )
+                    .is_ok();
+            if mapped {
+                // Mask all MSI-X vectors while programming Entry 0
+                config_write16(dev.bus, dev.device, dev.function, cap + 2, ctrl | (1 << 14));
+                #[cfg(all(target_arch = "x86_64", not(kani)))]
+                unsafe {
+                    let entry_va = page_virt + page_off;
+                    core::ptr::write_volatile(entry_va as *mut u32, msg_addr_lo);
+                    core::ptr::write_volatile((entry_va + 4) as *mut u32, 0);
+                    core::ptr::write_volatile((entry_va + 8) as *mut u32, msg_data);
+                    let vec_ctrl = core::ptr::read_volatile((entry_va + 12) as *const u32);
+                    core::ptr::write_volatile((entry_va + 12) as *mut u32, vec_ctrl & !1);
+                }
+                #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+                let _ = page_off;
+
+                disable_pci_intx(dev);
+                // Set MSI-X Enable (bit 15), clear Function Mask (bit 14)
+                let new_ctrl = (ctrl & !(1 << 14)) | (1 << 15);
+                config_write16(dev.bus, dev.device, dev.function, cap + 2, new_ctrl);
+                return Some(PciIrqRoute {
+                    mode: IrqRouteMode::Msix,
+                    vector,
+                    target_core: eff_core,
+                    lapic_id,
+                    legacy_irq: 0,
+                    cap_offset: cap,
+                });
+            }
+        }
+    }
+
+    // 2. Try MSI (Capability ID 0x05)
+    if let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSI) {
+        let ctrl = config_read16(dev.bus, dev.device, dev.function, cap + 2);
+        let is_64bit = (ctrl & (1 << 7)) != 0;
+        config_write32(dev.bus, dev.device, dev.function, cap + 4, msg_addr_lo);
+        if is_64bit {
+            config_write32(dev.bus, dev.device, dev.function, cap + 8, 0);
+            config_write16(
+                dev.bus,
+                dev.device,
+                dev.function,
+                cap + 12,
+                (msg_data & 0xFFFF) as u16,
+            );
+        } else {
+            config_write16(
+                dev.bus,
+                dev.device,
+                dev.function,
+                cap + 8,
+                (msg_data & 0xFFFF) as u16,
+            );
+        }
+        disable_pci_intx(dev);
+        // Enable MSI (bit 0), set Multiple Message Enable [6:4] = 000 (1 vector)
+        let new_ctrl = (ctrl & !(0x07 << 4)) | 0x01;
+        config_write16(dev.bus, dev.device, dev.function, cap + 2, new_ctrl);
+        return Some(PciIrqRoute {
+            mode: IrqRouteMode::Msi,
+            vector,
+            target_core: eff_core,
+            lapic_id,
+            legacy_irq: 0,
+            cap_offset: cap,
+        });
+    }
+
+    // 3. Fallback to I/O APIC legacy PCI INTx routing
+    let line = pci_interrupt_line(dev);
+    if line < 24 && program_ioapic_route(line, vector, lapic_id, true) {
+        return Some(PciIrqRoute {
+            mode: IrqRouteMode::LegacyIoapic,
+            vector,
+            target_core: eff_core,
+            lapic_id,
+            legacy_irq: line,
+            cap_offset: 0,
+        });
+    }
+
+    None
+}
+

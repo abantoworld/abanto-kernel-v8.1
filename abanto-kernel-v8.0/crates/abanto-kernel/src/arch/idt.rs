@@ -2,12 +2,14 @@
 //! Hardware IPI TLB Shootdown ISR (0xF0), and Fault Handlers (`#![no_std]`, zero-heap).
 
 use crate::arch::apic::{
-    is_lapic_in_service, lapic_eoi, process_local_tlb_shootdown, IPI_TLB_SHOOTDOWN_VECTOR,
-    LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR,
+    is_lapic_in_service, lapic_eoi, process_local_tlb_shootdown, record_hw_irq,
+    IPI_TLB_SHOOTDOWN_VECTOR, IRQ_VEC_DOORBELL, IRQ_VEC_MSI_BASE, IRQ_VEC_NIC, IRQ_VEC_NVME,
+    IRQ_VEC_SERIAL, IRQ_VEC_XHCI, LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR,
 };
 use crate::arch::cpu::{
     halt_forever, irq12_input_handler, irq1_input_handler, pic_master_irq_handler,
-    pic_slave_irq_handler, record_timer_tick, remap_and_mask_pic, TrapFrame, IRQ_BIT_TIMER,
+    pic_slave_irq_handler, record_timer_tick, remap_and_mask_pic, signal_irq_wake, TrapFrame,
+    IRQ_BIT_DOORBELL, IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET, IRQ_BIT_SERIAL, IRQ_BIT_TIMER,
     KERNEL_CS,
 };
 use core::mem::size_of;
@@ -63,6 +65,83 @@ struct IdtDescriptor {
     base: u64,
 }
 
+#[inline(always)]
+fn hw_irq_common_dispatch(vector: u8) {
+    record_hw_irq(vector);
+    match vector {
+        IRQ_VEC_NVME => {
+            crate::hw::nvme::on_nvme_irq();
+        }
+        IRQ_VEC_NIC => {
+            crate::hw::nic::on_nic_irq();
+        }
+        IRQ_VEC_XHCI => {
+            signal_irq_wake(IRQ_BIT_INPUT);
+        }
+        IRQ_VEC_SERIAL => {
+            crate::arch::serial::on_serial_irq();
+        }
+        IRQ_VEC_DOORBELL => {
+            signal_irq_wake(IRQ_BIT_DOORBELL);
+        }
+        _ => {
+            signal_irq_wake(IRQ_BIT_IO | IRQ_BIT_NET);
+        }
+    }
+
+    if is_lapic_in_service(vector) {
+        lapic_eoi();
+    } else if (32..48).contains(&vector) {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        unsafe {
+            if vector >= 40 {
+                crate::arch::serial::outb(0xA0, 0x20);
+            }
+            crate::arch::serial::outb(0x20, 0x20);
+        }
+    } else {
+        lapic_eoi();
+    }
+}
+
+macro_rules! def_hw_irq_stub {
+    ($name:ident, $vec:expr) => {
+        extern "x86-interrupt" fn $name(_frame: InterruptFrame) {
+            hw_irq_common_dispatch($vec);
+        }
+    };
+}
+
+def_hw_irq_stub!(hw_irq_30_handler, 0x30);
+def_hw_irq_stub!(hw_irq_31_handler, 0x31);
+def_hw_irq_stub!(hw_irq_32_handler, 0x32);
+def_hw_irq_stub!(hw_irq_33_handler, 0x33);
+def_hw_irq_stub!(hw_irq_34_handler, 0x34);
+def_hw_irq_stub!(hw_irq_35_handler, 0x35);
+def_hw_irq_stub!(hw_irq_36_handler, 0x36);
+def_hw_irq_stub!(hw_irq_37_handler, 0x37);
+def_hw_irq_stub!(hw_irq_38_handler, 0x38);
+def_hw_irq_stub!(hw_irq_39_handler, 0x39);
+def_hw_irq_stub!(hw_irq_3a_handler, 0x3A);
+def_hw_irq_stub!(hw_irq_3b_handler, 0x3B);
+def_hw_irq_stub!(hw_irq_3c_handler, 0x3C);
+def_hw_irq_stub!(hw_irq_3d_handler, 0x3D);
+def_hw_irq_stub!(hw_irq_3e_handler, 0x3E);
+def_hw_irq_stub!(hw_irq_3f_handler, 0x3F);
+
+extern "x86-interrupt" fn irq4_serial_handler(_frame: InterruptFrame) {
+    crate::arch::serial::on_serial_irq();
+    signal_irq_wake(IRQ_BIT_SERIAL);
+    if is_lapic_in_service(36) {
+        lapic_eoi();
+    } else {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        unsafe {
+            crate::arch::serial::outb(0x20, 0x20);
+        }
+    }
+}
+
 /// Loads the shared 256-entry IDT into the calling core's IDTR (`lidt`).
 #[inline]
 pub unsafe fn load_shared_idt() {
@@ -77,7 +156,8 @@ pub unsafe fn load_shared_idt() {
 }
 
 /// Populates all CPU exception gates, legacy PIC IRQ0..15 remapped gates,
-/// LAPIC timer preemption vector (`0x20`), and IPI TLB shootdown vector (`0xF0`).
+/// LAPIC timer preemption vector (`0x20`), PCIe MSI-X/MSI vectors (`0x30..=0x3F`),
+/// and IPI TLB shootdown vector (`0xF0`).
 pub unsafe fn init_idt_gates() {
     unsafe {
         IDT.entries[6].set_handler(ud_handler as *const () as u64, 0, false);
@@ -102,7 +182,31 @@ pub unsafe fn init_idt_gates() {
         IDT.entries[LAPIC_TIMER_VECTOR as usize]
             .set_handler(lapic_timer_isr_trampoline as *const () as u64, 0, false);
         IDT.entries[33].set_handler(irq1_input_handler as *const () as u64, 0, false);
+        IDT.entries[36].set_handler(irq4_serial_handler as *const () as u64, 0, false);
         IDT.entries[44].set_handler(irq12_input_handler as *const () as u64, 0, false);
+
+        // Vectors 0x30..=0x3F (48..=63): Per-Core PCIe MSI-X / MSI / IOAPIC Hardware IRQs
+        let msi_handlers: [u64; 16] = [
+            hw_irq_30_handler as *const () as u64,
+            hw_irq_31_handler as *const () as u64,
+            hw_irq_32_handler as *const () as u64,
+            hw_irq_33_handler as *const () as u64,
+            hw_irq_34_handler as *const () as u64,
+            hw_irq_35_handler as *const () as u64,
+            hw_irq_36_handler as *const () as u64,
+            hw_irq_37_handler as *const () as u64,
+            hw_irq_38_handler as *const () as u64,
+            hw_irq_39_handler as *const () as u64,
+            hw_irq_3a_handler as *const () as u64,
+            hw_irq_3b_handler as *const () as u64,
+            hw_irq_3c_handler as *const () as u64,
+            hw_irq_3d_handler as *const () as u64,
+            hw_irq_3e_handler as *const () as u64,
+            hw_irq_3f_handler as *const () as u64,
+        ];
+        for (off, &addr) in msi_handlers.iter().enumerate() {
+            IDT.entries[(IRQ_VEC_MSI_BASE as usize) + off].set_handler(addr, 0, false);
+        }
 
         // Vector 0xF0 (240): Hardware IPI TLB Shootdown
         IDT.entries[IPI_TLB_SHOOTDOWN_VECTOR as usize]

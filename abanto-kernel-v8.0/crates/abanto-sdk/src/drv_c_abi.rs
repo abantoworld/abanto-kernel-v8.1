@@ -277,6 +277,14 @@ pub extern "C" fn abanto_drv_alloc_static_dma(
         (st.dma_cap, st.dma_phys, st.dma_bytes)
     };
 
+    if dma_cap.base_vaddr != 0
+        && (!dma_cap.is_valid()
+            || dma_cap.kind != CapabilityKind::SharedMemoryPage
+            || dma_cap.kernel_seal == 0)
+    {
+        return SdkError::MissingCapability as i32;
+    }
+
     let cap_limit = if dma_cap.is_valid() && dma_cap.byte_len > 0 {
         (dma_cap.byte_len as usize).min(DRV_STATIC_DMA_BYTES)
     } else if ctx_dma_bytes > 0 {
@@ -322,10 +330,19 @@ pub extern "C" fn abanto_drv_alloc_static_dma(
         } else {
             pool.bytes.as_ptr() as u64
         };
-        (
-            va_base.saturating_add(aligned_offset as u64),
-            pa_base.saturating_add(aligned_offset as u64),
-        )
+        let Some(va_off) = va_base.checked_add(aligned_offset as u64) else {
+            return SdkError::BufferTooSmall as i32;
+        };
+        let Some(va_end) = va_off.checked_add(byte_len as u64) else {
+            return SdkError::BufferTooSmall as i32;
+        };
+        let Some(pa_off) = pa_base.checked_add(aligned_offset as u64) else {
+            return SdkError::BufferTooSmall as i32;
+        };
+        if va_end >= 0x0000_8000_0000_0000 {
+            return SyscallError::PermissionDenied as i32;
+        }
+        (va_off, pa_off)
     };
 
     unsafe {

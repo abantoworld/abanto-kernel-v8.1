@@ -890,3 +890,103 @@ pub extern "C" fn abanto_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) 
 pub extern "C" fn abanto_grant_revoke(grant_id: u64) -> i32 {
     abanto_abi::syscall::sys_grant_revoke(grant_id) as i32
 }
+
+/// Initializes a lock-free SPSC `DoorbellRingHeader` inside an aligned shared grant page.
+/// Returns `0` on success, or negative `SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_init(
+    ring_ptr: *mut abanto_abi::doorbell::DoorbellRingHeader,
+    doorbell_id: u64,
+    owner_domain: u32,
+    peer_domain: u32,
+) -> i32 {
+    if ring_ptr.is_null() {
+        return SyscallError::InvalidPointer as i32;
+    }
+    if ((ring_ptr as usize) & 63) != 0 {
+        return SyscallError::InvalidPointer as i32;
+    }
+    unsafe {
+        (*ring_ptr).init_in_place(doorbell_id, owner_domain, peer_domain);
+    }
+    0
+}
+
+/// Registers an async kernel doorbell channel backed by an existing zero-copy grant (`grant_id`).
+/// Returns `0` on success (writing `*out_doorbell_id`), or negative `SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_register(
+    grant_id: u64,
+    peer_domain: u64,
+    flags: u32,
+    out_doorbell_id: *mut u64,
+) -> i32 {
+    if grant_id == 0 {
+        return SyscallError::InvalidArgument as i32;
+    }
+    let rc = abanto_abi::syscall::sys_doorbell_register(grant_id, peer_domain, flags as u64);
+    if rc < 0 {
+        return rc as i32;
+    }
+    if !out_doorbell_id.is_null() {
+        unsafe {
+            core::ptr::write_unaligned(out_doorbell_id, rc as u64);
+        }
+    }
+    0
+}
+
+/// Pushes a single `DoorbellDesc` onto an SPSC doorbell ring without syscalls.
+/// Returns `0` on success, `-5` (`BufferTooSmall`) if full, or negative `SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_push(
+    ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
+    desc: *const abanto_abi::doorbell::DoorbellDesc,
+) -> i32 {
+    if ring_ptr.is_null() || desc.is_null() {
+        return SyscallError::InvalidPointer as i32;
+    }
+    let hdr = unsafe { &*ring_ptr };
+    if !hdr.is_valid() {
+        return SdkError::InvalidHeader as i32;
+    }
+    let entry = unsafe { core::ptr::read_unaligned(desc) };
+    match hdr.try_push(&entry) {
+        Ok(()) => 0,
+        Err(()) => SdkError::BufferTooSmall as i32,
+    }
+}
+
+/// Pops one `DoorbellDesc` from an SPSC doorbell ring without syscalls.
+/// Returns `1` if an entry was written to `out_desc`, `0` if empty, or negative `SdkError`/`SyscallError`.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_pop(
+    ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
+    out_desc: *mut abanto_abi::doorbell::DoorbellDesc,
+) -> i32 {
+    if ring_ptr.is_null() || out_desc.is_null() {
+        return SyscallError::InvalidPointer as i32;
+    }
+    let hdr = unsafe { &*ring_ptr };
+    if !hdr.is_valid() {
+        return SdkError::InvalidHeader as i32;
+    }
+    match hdr.try_pop() {
+        Some(desc) => {
+            unsafe {
+                core::ptr::write_unaligned(out_desc, desc);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Notifies the kernel / peer domain that `batch_count` descriptors are ready on `doorbell_id`.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_ring(doorbell_id: u64, batch_count: u64) -> isize {
+    if doorbell_id == 0 {
+        return SyscallError::InvalidArgument as isize;
+    }
+    abanto_abi::syscall::sys_doorbell_ring(doorbell_id, batch_count) as isize
+}

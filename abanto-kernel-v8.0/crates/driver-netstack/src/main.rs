@@ -20,15 +20,20 @@ mod pqc_tls13;
 mod tcp_bbr;
 
 use abanto_abi::capability::CapabilityKind;
+use abanto_abi::doorbell::{
+    DoorbellRingHeader, DB_OP_NET_BATCH, DB_OP_NET_POLL, DB_OP_NET_RX, DB_OP_NET_TX, DOORBELL_CAP,
+};
 use abanto_abi::module_lifecycle::DriverContext;
 use abanto_abi::net_ring::MAX_ETH_FRAME_BYTES;
 use abanto_abi::grant::{GRANT_PERM_READ, GRANT_PERM_RW};
 use abanto_abi::net_socket::{
-    NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_GRANT_VA,
-    CHROMIUM_BRIDGE_MAGIC, NET_MAX_SOCKETS, NET_REQ_FLAG_ZERO_COPY_GRANT,
+    NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_DOORBELL_VA,
+    ADM_NET_GRANT_VA, CHROMIUM_BRIDGE_MAGIC, NET_MAX_SOCKETS, NET_REQ_FLAG_DOORBELL_RING,
+    NET_REQ_FLAG_ZERO_COPY_GRANT,
 };
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_grant_map};
+use abanto_abi::syscall::{sys_console_write, sys_doorbell_ring, sys_exit, sys_grant_map};
 use abanto_abi::ABANTO_ABI_MAGIC;
+use core::mem::{align_of, size_of};
 use core::panic::PanicInfo;
 
 use crate::dhcp_dns::{
@@ -157,6 +162,9 @@ struct NetStackState {
     console_cap: u64,
     net_ring_va: u64,
     net_ring_cap: u64,
+    doorbell_va: u64,
+    doorbell_id: u64,
+    doorbell_grant_id: u64,
     mac: [u8; 6],
     local_ipv6: [u8; 16],
     ip_id: u16,
@@ -180,6 +188,9 @@ static mut NET_STATE: NetStackState = NetStackState {
     console_cap: 0,
     net_ring_va: 0,
     net_ring_cap: 0,
+    doorbell_va: 0,
+    doorbell_id: 0,
+    doorbell_grant_id: 0,
     mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
     local_ipv6: [
         0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x0A, 0x95, 0xFF, 0xFE, 0x9D, 0x68, 0x16,
@@ -1122,12 +1133,195 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
     0
 }
 
+fn transmit_socket_payload(st: &mut NetStackState, idx: usize, src: &[u8]) -> usize {
+    let len = src.len().min(ADM_NET_DATA_MAX);
+    if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use || len == 0 {
+        return 0;
+    }
+    if st.sockets[idx].tls_established {
+        send_tls13_app_data(st, idx, &src[..len])
+    } else if st.sockets[idx].proto == NetProto::Udp as u8 {
+        let (peer_ip, local_p, peer_p) = {
+            let s = &st.sockets[idx];
+            (s.peer_ip, s.local_port, s.peer_port)
+        };
+        let dst_mac = lookup_arp_mac(st, peer_ip);
+        let id = next_ip_id(st);
+        let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
+        let flen = build_udp_ipv4_frame(
+            tx,
+            dst_mac,
+            st.mac,
+            st.dhcp.local_ip,
+            peer_ip,
+            local_p,
+            peer_p,
+            id,
+            &src[..len.min(1400)],
+        );
+        if flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]) {
+            len.min(1400)
+        } else {
+            0
+        }
+    } else if st.sockets[idx].proto == NetProto::Http3Quic as u8 {
+        let id = next_ip_id(st);
+        let (peer_ip, local_p, peer_p) = {
+            let s = &st.sockets[idx];
+            (s.peer_ip, s.local_port, s.peer_port)
+        };
+        let mut qpkt = [0u8; 1400];
+        let qlen = build_quic_initial_packet(
+            &mut qpkt,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[9, 10, 11, 12],
+            &src[..len.min(1200)],
+        );
+        let dst_mac = lookup_arp_mac(st, peer_ip);
+        let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
+        let flen = build_udp_ipv4_frame(
+            tx,
+            dst_mac,
+            st.mac,
+            st.dhcp.local_ip,
+            peer_ip,
+            local_p,
+            peer_p,
+            id,
+            &qpkt[..qlen],
+        );
+        if flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]) {
+            len.min(1200)
+        } else {
+            0
+        }
+    } else {
+        let chunk = len.min(1400);
+        let (peer_ip, local_p, peer_p, sq, ak) = {
+            let s = &mut st.sockets[idx];
+            let q = s.seq_tx;
+            s.seq_tx = s.seq_tx.wrapping_add(chunk as u32);
+            s.last_tx_us = now_us();
+            (s.peer_ip, s.local_port, s.peer_port, q, s.ack_rx)
+        };
+        let dst_mac = lookup_arp_mac(st, peer_ip);
+        let id = next_ip_id(st);
+        let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
+        let flen = build_tcp_ipv4_frame(
+            tx,
+            dst_mac,
+            st.mac,
+            st.dhcp.local_ip,
+            peer_ip,
+            local_p,
+            peer_p,
+            sq,
+            ak,
+            TCP_FLAG_PSH | TCP_FLAG_ACK,
+            TCP_WINDOW_DEFAULT,
+            id,
+            &src[..chunk],
+        );
+        if flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]) {
+            chunk
+        } else {
+            0
+        }
+    }
+}
+
+/// Drains batched TX/Poll descriptors from the bound lock-free SPSC doorbell ring
+/// mapped at `ADM_NET_DOORBELL_VA` without per-packet syscall traps.
+fn drain_doorbell_ring(st: &mut NetStackState) -> usize {
+    if st.doorbell_va == 0 {
+        return 0;
+    }
+    let db_bounds = CheriBounds::new(
+        ADM_NET_DOORBELL_VA,
+        size_of::<DoorbellRingHeader>() as u64,
+        CHERI_PERM_RW,
+        align_of::<DoorbellRingHeader>() as u64,
+    );
+    if !st.firewall.check_region(
+        db_bounds,
+        st.doorbell_va,
+        size_of::<DoorbellRingHeader>() as u64,
+        CHERI_PERM_RW,
+    ) {
+        return 0;
+    }
+    let hdr = unsafe { &*(st.doorbell_va as *const DoorbellRingHeader) };
+    if !hdr.is_valid() {
+        return 0;
+    }
+
+    let mut processed = 0usize;
+    while processed < DOORBELL_CAP {
+        let Some(desc) = hdr.try_pop() else {
+            break;
+        };
+        processed += 1;
+        match desc.op {
+            DB_OP_NET_TX | DB_OP_NET_BATCH => {
+                let idx = desc.sock_fd as usize;
+                let off = desc.offset as usize;
+                let len = (desc.len as usize).min(ADM_NET_DATA_MAX);
+                if idx < NET_MAX_SOCKETS
+                    && st.sockets[idx].in_use
+                    && desc.data_grant_id != 0
+                    && len > 0
+                {
+                    let mapped = sys_grant_map(desc.data_grant_id, ADM_NET_GRANT_VA, GRANT_PERM_READ);
+                    if mapped > 0 {
+                        let avail = (mapped as usize).min(ADM_NET_DATA_MAX);
+                        if let Some(end) = off.checked_add(len) {
+                            if end <= avail {
+                                let gb = CheriBounds::new(
+                                    ADM_NET_GRANT_VA,
+                                    avail as u64,
+                                    CHERI_PERM_READ,
+                                    1,
+                                );
+                                let ptr = ADM_NET_GRANT_VA.saturating_add(off as u64);
+                                if st.firewall.check_region(gb, ptr, len as u64, CHERI_PERM_READ) {
+                                    let slice = unsafe {
+                                        core::slice::from_raw_parts(ptr as *const u8, len)
+                                    };
+                                    let _ = transmit_socket_payload(st, idx, slice);
+                                }
+                            }
+                        }
+                    }
+                }
+                if desc.op == DB_OP_NET_BATCH {
+                    let _ = pump_rx_frames(st);
+                }
+            }
+            DB_OP_NET_POLL | DB_OP_NET_RX => {
+                let _ = pump_rx_frames(st);
+            }
+            _ => {}
+        }
+    }
+
+    if processed > 0 {
+        hdr.bump_irq_seq();
+        if st.doorbell_id != 0 && hdr.needs_kick() {
+            let _ = sys_doorbell_ring(st.doorbell_id, processed as u64);
+        }
+    }
+    processed
+}
+
 #[no_mangle]
 #[link_section = ".text.module_unload"]
 pub extern "C" fn module_unload(ctx: *mut DriverContext) -> i64 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NET_STATE) };
     let ccap = st.console_cap;
     st.initialized = false;
+    st.doorbell_va = 0;
+    st.doorbell_id = 0;
+    st.doorbell_grant_id = 0;
     let mut i = 0usize;
     while i < NET_MAX_SOCKETS {
         zero_socket_secrets(i, &mut st.sockets[i]);
@@ -1151,12 +1345,13 @@ pub extern "C" fn adm_poll_cycle(_ctx: *mut DriverContext) -> i64 {
     if !st.initialized {
         return -2;
     }
+    let db_count = drain_doorbell_ring(st);
     let rx_count = pump_rx_frames(st);
     // Renew DHCPv4 lease automatically when T1 expires.
     if st.dhcp.is_bound() && st.dhcp.renew_at_us != 0 && now_us() >= st.dhcp.renew_at_us {
         send_dhcp_discover(st);
     }
-    rx_count as i64
+    (rx_count + db_count) as i64
 }
 
 #[no_mangle]
@@ -1186,6 +1381,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     let req = unsafe { &mut *req_ptr };
     let now = now_us();
     pump_rx_frames(st);
+    let _ = drain_doorbell_ring(st);
 
     // Zero-Trust PQC capability firewall & strict TLS 1.3 gate.
     if !st.firewall.check_tls_policy(req.tls_version) {
@@ -1212,6 +1408,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             || x == NetSocketOp::Poll as u32
             || x == NetSocketOp::Close as u32
             || x == NetSocketOp::Netstat as u32
+            || x == NetSocketOp::BindDoorbell as u32
     ) && !st.firewall.authorize(app_id, need_right, check_port, now)
     {
         req.status_code = -1;
@@ -1223,7 +1420,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     // Optional zero-copy capability grant mapping (`.aep` <-> `netstack.adm`).
     // When `NET_REQ_FLAG_ZERO_COPY_GRANT` is set, `req.data_ptr` carries the `grant_id`,
     // which we map directly into `ADM_NET_GRANT_VA` without a 16 KiB bounce copy.
-    let active_grant_id: u64 = if (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0 && req.data_ptr != 0 {
+    let active_grant_id: u64 = if req.op != NetSocketOp::BindDoorbell as u32
+        && (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0
+        && req.data_ptr != 0
+    {
         req.data_ptr
     } else {
         0
@@ -1426,96 +1626,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                 0
             } else {
                 let src = unsafe { core::slice::from_raw_parts(req.data_ptr as *const u8, len) };
-                let sent = if st.sockets[idx].tls_established {
-                    send_tls13_app_data(st, idx, src)
-                } else if st.sockets[idx].proto == NetProto::Udp as u8 {
-                    let (peer_ip, local_p, peer_p) = {
-                        let s = &st.sockets[idx];
-                        (s.peer_ip, s.local_port, s.peer_port)
-                    };
-                    let dst_mac = lookup_arp_mac(st, peer_ip);
-                    let id = next_ip_id(st);
-                    let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
-                    let flen = build_udp_ipv4_frame(
-                        tx,
-                        dst_mac,
-                        st.mac,
-                        st.dhcp.local_ip,
-                        peer_ip,
-                        local_p,
-                        peer_p,
-                        id,
-                        &src[..len.min(1400)],
-                    );
-                    if flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]) {
-                        len.min(1400)
-                    } else {
-                        0
-                    }
-                } else if st.sockets[idx].proto == NetProto::Http3Quic as u8 {
-                    let id = next_ip_id(st);
-                    let (peer_ip, local_p, peer_p) = {
-                        let s = &st.sockets[idx];
-                        (s.peer_ip, s.local_port, s.peer_port)
-                    };
-                    let mut qpkt = [0u8; 1400];
-                    let qlen = build_quic_initial_packet(
-                        &mut qpkt,
-                        &[1, 2, 3, 4, 5, 6, 7, 8],
-                        &[9, 10, 11, 12],
-                        &src[..len.min(1200)],
-                    );
-                    let dst_mac = lookup_arp_mac(st, peer_ip);
-                    let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
-                    let flen = build_udp_ipv4_frame(
-                        tx,
-                        dst_mac,
-                        st.mac,
-                        st.dhcp.local_ip,
-                        peer_ip,
-                        local_p,
-                        peer_p,
-                        id,
-                        &qpkt[..qlen],
-                    );
-                    if flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]) {
-                        len.min(1200)
-                    } else {
-                        0
-                    }
-                } else {
-                    let chunk = len.min(1400);
-                    let (peer_ip, local_p, peer_p, sq, ak) = {
-                        let s = &mut st.sockets[idx];
-                        let q = s.seq_tx;
-                        s.seq_tx = s.seq_tx.wrapping_add(chunk as u32);
-                        s.last_tx_us = now_us();
-                        (s.peer_ip, s.local_port, s.peer_port, q, s.ack_rx)
-                    };
-                    let dst_mac = lookup_arp_mac(st, peer_ip);
-                    let id = next_ip_id(st);
-                    let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
-                    let flen = build_tcp_ipv4_frame(
-                        tx,
-                        dst_mac,
-                        st.mac,
-                        st.dhcp.local_ip,
-                        peer_ip,
-                        local_p,
-                        peer_p,
-                        sq,
-                        ak,
-                        TCP_FLAG_PSH | TCP_FLAG_ACK,
-                        TCP_WINDOW_DEFAULT,
-                        id,
-                        &src[..chunk],
-                    );
-                    if flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]) {
-                        chunk
-                    } else {
-                        0
-                    }
-                };
+                let sent = transmit_socket_payload(st, idx, src);
                 req.bytes_transferred = sent as u32;
                 req.status_code = 0;
                 sent as i64
@@ -1858,6 +1969,59 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                     req.status_code = 0;
                     req.set_summary(b"Chromium Bridge CRB1 frame validated");
                     len as i64
+                }
+            }
+        }
+
+        x if x == NetSocketOp::BindDoorbell as u32 => {
+            let db_grant_id = req.data_ptr;
+            if db_grant_id == 0 || (req.flags & NET_REQ_FLAG_DOORBELL_RING) == 0 {
+                req.status_code = -4;
+                -4
+            } else {
+                let mapped = sys_grant_map(db_grant_id, ADM_NET_DOORBELL_VA, GRANT_PERM_RW);
+                if mapped < (size_of::<DoorbellRingHeader>() as i64) {
+                    req.status_code = -14;
+                    req.set_summary(b"Denied: Async doorbell grant map failed");
+                    -14
+                } else {
+                    let db_bounds = CheriBounds::new(
+                        ADM_NET_DOORBELL_VA,
+                        mapped as u64,
+                        CHERI_PERM_RW,
+                        align_of::<DoorbellRingHeader>() as u64,
+                    );
+                    if !st.firewall.check_region(
+                        db_bounds,
+                        ADM_NET_DOORBELL_VA,
+                        size_of::<DoorbellRingHeader>() as u64,
+                        CHERI_PERM_RW,
+                    ) {
+                        req.status_code = -14;
+                        -14
+                    } else {
+                        let hdr = unsafe { &*(ADM_NET_DOORBELL_VA as *const DoorbellRingHeader) };
+                        if !hdr.is_valid() {
+                            req.status_code = -9;
+                            req.set_summary(b"Invalid DoorbellRingHeader magic");
+                            -9
+                        } else {
+                            st.doorbell_va = ADM_NET_DOORBELL_VA;
+                            st.doorbell_id = if hdr.doorbell_id != 0 {
+                                hdr.doorbell_id
+                            } else if req.sock_fd > 0 {
+                                req.sock_fd as u64
+                            } else {
+                                0
+                            };
+                            st.doorbell_grant_id = db_grant_id;
+                            let drained = drain_doorbell_ring(st);
+                            req.bytes_transferred = drained as u32;
+                            req.status_code = 0;
+                            req.set_summary(b"Async SPSC Doorbell Ring bound at ADM_NET_DOORBELL_VA");
+                            0
+                        }
+                    }
                 }
             }
         }

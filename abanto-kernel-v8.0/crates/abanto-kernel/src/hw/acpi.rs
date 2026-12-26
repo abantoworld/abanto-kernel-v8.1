@@ -80,6 +80,8 @@ pub struct AcpiDiscovery {
     pub ecam_count: usize,
     pub ecam_regions: [EcamRegion; 8],
     pub pm_info: AcpiPmInfo,
+    pub dmar_phys: u64,
+    pub ivrs_phys: u64,
 }
 
 fn verify_checksum(ptr: *const u8, len: usize) -> bool {
@@ -123,6 +125,8 @@ pub fn discover_acpi(rsdp_ptr: *const u8) -> Option<AcpiDiscovery> {
             end_bus: 0,
         }; 8],
         pm_info: AcpiPmInfo::DEFAULT,
+        dmar_phys: 0,
+        ivrs_phys: 0,
     };
 
     if v1.revision >= 2 {
@@ -255,6 +259,10 @@ fn inspect_sdt(sdt_phys: u64, hhdm: u64, out: &mut AcpiDiscovery) {
                 }
             }
         }
+    } else if &hdr.signature == b"DMAR" {
+        out.dmar_phys = sdt_phys;
+    } else if &hdr.signature == b"IVRS" {
+        out.ivrs_phys = sdt_phys;
     }
 }
 

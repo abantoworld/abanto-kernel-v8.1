@@ -5,6 +5,7 @@
 
 pub mod asutra_ring;
 pub mod capability;
+pub mod doorbell;
 pub mod gdi;
 pub mod grant;
 pub mod handoff;

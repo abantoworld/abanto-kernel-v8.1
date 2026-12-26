@@ -281,3 +281,96 @@ pub fn enable_pci_bus_master_mmio(dev: &PciDeviceInfo) {
     let updated = cmd | (1 << 0) | (1 << 1) | (1 << 2); // IO + Memory + Bus Master
     config_write32(ecam, dev.bus, dev.device, dev.function, 0x04, updated);
 }
+
+#[inline]
+pub fn config_read8(ecam_base: Option<u64>, bus: u8, dev: u8, func: u8, offset: u16) -> u8 {
+    let dword = config_read32(ecam_base, bus, dev, func, offset & !0x3);
+    ((dword >> ((offset & 0x3) * 8)) & 0xFF) as u8
+}
+
+#[inline]
+pub fn config_read16(ecam_base: Option<u64>, bus: u8, dev: u8, func: u8, offset: u16) -> u16 {
+    let dword = config_read32(ecam_base, bus, dev, func, offset & !0x3);
+    ((dword >> ((offset & 0x2) * 8)) & 0xFFFF) as u16
+}
+
+#[inline]
+pub fn config_write16(ecam_base: Option<u64>, bus: u8, dev: u8, func: u8, offset: u16, val: u16) {
+    let aligned = offset & !0x3;
+    let shift = (offset & 0x2) * 8;
+    let cur = config_read32(ecam_base, bus, dev, func, aligned);
+    let mask = !(0xFFFFu32 << shift);
+    let next = (cur & mask) | ((val as u32) << shift);
+    config_write32(ecam_base, bus, dev, func, aligned, next);
+}
+
+/// Returns the MMIO physical base address for any BAR index `0..=5`, or `None` if IO/empty.
+pub fn pci_bar_mmio_phys(dev: &PciDeviceInfo, bar_idx: u8) -> Option<u64> {
+    if bar_idx >= 6 || (dev.header_type & 0x7F) != 0 {
+        return None;
+    }
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    let offset = 0x10u16 + (bar_idx as u16) * 4;
+    let (addr, is_io, _) = decode_bar(ecam, dev.bus, dev.device, dev.function, offset);
+    if is_io || addr == 0 {
+        None
+    } else {
+        Some(addr)
+    }
+}
+
+/// Walks the PCI Capability List safely (max 48 hops) to locate `target_cap_id`
+/// (`0x11` = MSI-X, `0x05` = MSI, `0x10` = PCIe). Returns its config-space byte offset.
+pub fn find_pci_capability(dev: &PciDeviceInfo, target_cap_id: u8) -> Option<u8> {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    let status = (config_read32(ecam, dev.bus, dev.device, dev.function, 0x04) >> 16) as u16;
+    if (status & (1 << 4)) == 0 {
+        return None;
+    }
+    let mut ptr = config_read8(ecam, dev.bus, dev.device, dev.function, 0x34) & !0x3;
+    let mut hops = 0usize;
+    while ptr >= 0x40 && hops < 48 {
+        hops += 1;
+        let cap_id = config_read8(ecam, dev.bus, dev.device, dev.function, ptr as u16);
+        if cap_id == target_cap_id {
+            return Some(ptr);
+        }
+        let next = config_read8(ecam, dev.bus, dev.device, dev.function, ptr as u16 + 1) & !0x3;
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+    }
+    None
+}
+
+/// Sets Command.InterruptDisable (bit 10) when MSI/MSI-X is enabled to silence legacy INTx.
+pub fn disable_pci_intx(dev: &PciDeviceInfo) {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    let cmd = config_read32(ecam, dev.bus, dev.device, dev.function, 0x04);
+    config_write32(ecam, dev.bus, dev.device, dev.function, 0x04, cmd | (1 << 10));
+}
+
+/// Reads the PCI Interrupt Line (`0x3C`) for legacy IOAPIC/PIC fallback routing.
+#[inline]
+pub fn pci_interrupt_line(dev: &PciDeviceInfo) -> u8 {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    config_read8(ecam, dev.bus, dev.device, dev.function, 0x3C)
+}
+

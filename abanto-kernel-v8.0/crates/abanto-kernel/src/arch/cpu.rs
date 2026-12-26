@@ -5,6 +5,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const IRQ_BIT_TIMER: u64 = 1 << 0;
 pub const IRQ_BIT_INPUT: u64 = 1 << 1;
+pub const IRQ_BIT_IO: u64 = 1 << 2;
+pub const IRQ_BIT_NET: u64 = 1 << 3;
+pub const IRQ_BIT_SERIAL: u64 = 1 << 4;
+pub const IRQ_BIT_DOORBELL: u64 = 1 << 5;
 
 pub const IA32_GS_BASE: u32 = 0xC000_0101;
 pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
@@ -57,6 +61,19 @@ pub unsafe fn halt_until_irq() {
     }
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     core::hint::spin_loop();
+}
+
+/// Returns `true` if maskable hardware interrupts (`RFLAGS.IF`) are currently enabled.
+#[inline(always)]
+pub fn interrupts_enabled() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let rf: u64;
+        core::arch::asm!("pushfq; pop {}", out(reg) rf, options(nomem, preserves_flags));
+        (rf & 0x200) != 0
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    false
 }
 
 pub const KERNEL_CS: u16 = 0x08;

@@ -29,6 +29,12 @@ pub use pqc_aep::{
     AEP_PQC_VERSION,
 };
 pub use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
+pub use abanto_abi::doorbell::{
+    DoorbellDesc, DoorbellRingHeader, DoorbellRingPage, DB_FLAG_BATCH_TAIL, DB_FLAG_IRQ_WAKE,
+    DB_FLAG_WAIT_COMPLETION, DB_FLAG_ZERO_COPY_GRANT, DB_OP_NET_BATCH, DB_OP_NET_POLL,
+    DB_OP_NET_RX, DB_OP_NET_TX, DB_OP_NOP, DOORBELL_CAP, DOORBELL_MAGIC, DOORBELL_SYS_REGISTER,
+    DOORBELL_SYS_RING,
+};
 pub use abanto_abi::gdi::{GdiOp, GdiRect, GdiRequest, GdiStatus};
 pub use abanto_abi::grant::{
     GrantCreateRequest, ZeroCopyGrantDesc, GRANT_FLAG_2M_HUGE, GRANT_FLAG_BORROWED,
@@ -43,9 +49,9 @@ pub use abanto_abi::module_lifecycle::{
     POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
 };
 pub use abanto_abi::syscall::{
-    sys_console_write, sys_exit, sys_gdi_dispatch, sys_gpu_submit, sys_grant_create, sys_grant_map,
-    sys_grant_revoke, sys_ipc_recv, sys_ipc_send, sys_power_control, sys_vfs_dispatch,
-    SyscallError,
+    sys_console_write, sys_doorbell_register, sys_doorbell_ring, sys_exit, sys_gdi_dispatch,
+    sys_gpu_submit, sys_grant_create, sys_grant_map, sys_grant_revoke, sys_ipc_recv, sys_ipc_send,
+    sys_power_control, sys_vfs_dispatch, SyscallError,
 };
 pub use abanto_abi::ABANTO_ABI_MAGIC;
 

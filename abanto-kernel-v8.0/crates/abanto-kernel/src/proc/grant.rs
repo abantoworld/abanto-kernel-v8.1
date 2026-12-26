@@ -306,6 +306,17 @@ impl GrantTable {
         false
     }
 
+    /// Returns `(phys_frame0, byte_len, peer_domain)` if `grant_id` is owned by `owner_domain`.
+    pub fn get_owner_grant_info(&self, grant_id: u64, owner_domain: u64) -> Option<(u64, u64, u64)> {
+        let idx = self.find_index(grant_id)?;
+        let g = &self.entries[idx];
+        if g.active && g.owner_domain == owner_domain && g.page_count > 0 {
+            Some((g.frames[0], g.byte_len, g.peer_domain))
+        } else {
+            None
+        }
+    }
+
     /// Revokes an active grant owned by `caller_domain`, unmapping peer PTEs/PDEs
     /// and issuing targeted `INVPCID` (`invlpg` fallback).
     pub fn revoke(&mut self, caller_domain: u64, grant_id: u64) -> Result<(), SyscallError> {

@@ -4,6 +4,7 @@ pub mod pqc_seal;
 pub mod abanto_bin;
 pub mod adm_mgr;
 pub mod domain;
+pub mod doorbell;
 pub mod gdi_mgr;
 pub mod grant;
 pub mod scheduler;
@@ -233,6 +234,71 @@ pub fn grant_validate_owner(grant_id: u64, owner_domain: u64) -> bool {
 }
 
 #[inline]
+pub fn grant_owner_info(grant_id: u64, owner_domain: u64) -> Option<(u64, u64, u64)> {
+    GRANT_TABLE.with_lock(|t| t.get_owner_grant_info(grant_id, owner_domain))
+}
+
+#[inline]
 pub fn grant_revoke_all_for_domain(domain_id: u64) -> usize {
     GRANT_TABLE.with_lock(|t| t.revoke_all_for_domain(domain_id))
 }
+
+pub struct DoorbellTableCell {
+    lock: AtomicBool,
+    inner: UnsafeCell<doorbell::DoorbellTable>,
+}
+
+// SAFETY: Access to `DoorbellTable` is serialized via `AtomicBool` spinlock.
+unsafe impl Sync for DoorbellTableCell {}
+
+impl DoorbellTableCell {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            inner: UnsafeCell::new(doorbell::DoorbellTable::new()),
+        }
+    }
+
+    #[inline]
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut doorbell::DoorbellTable) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::arch::apic::process_local_tlb_shootdown();
+            core::hint::spin_loop();
+        }
+        let res = unsafe { f(&mut *self.inner.get()) };
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+}
+
+pub static DOORBELL_TABLE: DoorbellTableCell = DoorbellTableCell::new();
+
+#[inline]
+pub fn doorbell_register(
+    owner_domain: u64,
+    grant_id: u64,
+    peer_domain: u64,
+    flags: u32,
+) -> Result<u64, abanto_abi::syscall::SyscallError> {
+    DOORBELL_TABLE.with_lock(|d| d.register(owner_domain, grant_id, peer_domain, flags))
+}
+
+#[inline]
+pub fn doorbell_ring(
+    caller_domain: u64,
+    is_adm_sandbox: bool,
+    doorbell_id: u64,
+    batch_count: u64,
+) -> Result<u64, abanto_abi::syscall::SyscallError> {
+    DOORBELL_TABLE.with_lock(|d| d.ring(caller_domain, is_adm_sandbox, doorbell_id, batch_count))
+}
+
+#[inline]
+pub fn doorbell_revoke_for_domain(domain_id: u64) -> usize {
+    DOORBELL_TABLE.with_lock(|d| d.revoke_for_domain(domain_id))
+}
+

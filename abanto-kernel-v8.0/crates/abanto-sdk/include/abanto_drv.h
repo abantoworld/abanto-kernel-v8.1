@@ -296,6 +296,84 @@ ptrdiff_t abanto_grant_map(uint64_t grant_id, uint64_t peer_va, uint32_t req_per
 
 int32_t abanto_grant_revoke(uint64_t grant_id);
 
+/* =========================================================================
+ * Lock-Free Async Doorbell Ring IPC API (`.aep` <-> `.adm`, Zero-Heap)
+ * ========================================================================= */
+
+#define ABANTO_SYS_DOORBELL_REGISTER   UINT64_C(30)
+#define ABANTO_SYS_DOORBELL_RING       UINT64_C(31)
+#define ABANTO_ADM_NET_DOORBELL_VA     UINT64_C(0x0000006C00000000)
+#define ABANTO_DOORBELL_MAGIC          ((uint32_t)0x44425238u)
+#define ABANTO_DOORBELL_CAP            ((size_t)64)
+
+#define ABANTO_DB_OP_NOP               ((uint32_t)0)
+#define ABANTO_DB_OP_NET_TX            ((uint32_t)1)
+#define ABANTO_DB_OP_NET_RX            ((uint32_t)2)
+#define ABANTO_DB_OP_NET_POLL          ((uint32_t)3)
+#define ABANTO_DB_OP_NET_BATCH         ((uint32_t)4)
+
+#define ABANTO_DB_FLAG_WAIT_COMPLETION ((uint32_t)(1u << 0))
+#define ABANTO_DB_FLAG_ZERO_COPY_GRANT ((uint32_t)(1u << 1))
+#define ABANTO_DB_FLAG_BATCH_TAIL      ((uint32_t)(1u << 2))
+#define ABANTO_DB_FLAG_IRQ_WAKE        ((uint32_t)(1u << 3))
+
+typedef struct __attribute__((aligned(64))) AbantoDoorbellDesc {
+    uint32_t op;
+    uint32_t flags;
+    int32_t  sock_fd;
+    int32_t  status;
+    uint64_t data_grant_id;
+    uint32_t offset;
+    uint32_t len;
+    uint32_t bytes_done;
+    uint32_t aux32;
+    uint64_t tag;
+    uint64_t aux0;
+    uint64_t aux1;
+} AbantoDoorbellDesc;
+
+typedef struct __attribute__((aligned(64))) AbantoDoorbellRingHeader {
+    uint32_t           magic;
+    uint32_t           capacity;
+    uint64_t           doorbell_id;
+    uint32_t           owner_domain;
+    uint32_t           peer_domain;
+    uint32_t           head;
+    uint32_t           tail;
+    uint32_t           notify_armed;
+    uint32_t           irq_seq;
+    uint64_t           submitted_batches;
+    uint64_t           completed_batches;
+    uint64_t           dropped;
+    AbantoDoorbellDesc slots[ABANTO_DOORBELL_CAP];
+} AbantoDoorbellRingHeader;
+
+int32_t abanto_doorbell_init(
+    AbantoDoorbellRingHeader *ring_ptr,
+    uint64_t doorbell_id,
+    uint32_t owner_domain,
+    uint32_t peer_domain
+);
+
+int32_t abanto_doorbell_register(
+    uint64_t grant_id,
+    uint64_t peer_domain,
+    uint32_t flags,
+    uint64_t *out_doorbell_id
+);
+
+int32_t abanto_doorbell_push(
+    const AbantoDoorbellRingHeader *ring_ptr,
+    const AbantoDoorbellDesc *desc
+);
+
+int32_t abanto_doorbell_pop(
+    const AbantoDoorbellRingHeader *ring_ptr,
+    AbantoDoorbellDesc *out_desc
+);
+
+ptrdiff_t abanto_doorbell_ring(uint64_t doorbell_id, uint64_t batch_count);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -98,6 +98,18 @@ pub extern "C" fn _start() -> ! {
         kprintln!("[ACPI] No RSDP found; falling back to legacy PCI Type-1 scan.");
     }
 
+    let iommu_st = hw::iommu::init_iommu(acpi_info.as_ref());
+    kprintln!(
+        "[IOMMU] mode={:?} units={} hw_xlate={} cheri_bounds={} width={}b dmar={:#x} ivrs={:#x}",
+        iommu_st.kind,
+        iommu_st.hw_units,
+        iommu_st.translation_active,
+        iommu_st.cheri_bounds_active,
+        iommu_st.host_addr_width,
+        iommu_st.dmar_phys,
+        iommu_st.ivrs_phys
+    );
+
     let pci = hw::pcie::scan_pcie_bus(acpi_info.as_ref());
     kprintln!(
         "[PCIe] Enumerated {} functions (NVMe={}, GPU={}, xHCI={}, NIC={})",
@@ -151,6 +163,8 @@ pub extern "C" fn _start() -> ! {
     let mut nvme_bound = false;
     let mut xhci_bound = false;
     let mut nic_bound = false;
+    let mut nvme_pci_idx: Option<usize> = None;
+    let mut nic_pci_idx: Option<usize> = None;
     for i in 0..pci.count {
         let dev = &pci.devices[i];
         kprintln!(
@@ -176,6 +190,7 @@ pub extern "C" fn _start() -> ! {
                     );
                     hw::nvme::register_primary_nvme(ctrl);
                     nvme_bound = true;
+                    nvme_pci_idx = Some(i);
                 }
                 Err(e) => kprintln!("[NVMe] Init skipped/error: {}", e),
             }
@@ -206,6 +221,7 @@ pub extern "C" fn _start() -> ! {
                     );
                     hw::nic::register_primary_nic(ctrl);
                     nic_bound = true;
+                    nic_pci_idx = Some(i);
                 }
                 Err(e) => kprintln!("[NIC] Init skipped/error: {}", e),
             }
@@ -224,6 +240,49 @@ pub extern "C" fn _start() -> ! {
     // Wake all SMP AP cores after APIC, NIC & memory structures are initialized
     hw_header.online_cpu_count = arch::smp::init_smp_cores();
     kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
+
+    // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores
+    if let Some(idx) = nvme_pci_idx {
+        if let Some(route) =
+            arch::apic::route_pci_device_irq(&pci.devices[idx], arch::apic::IRQ_VEC_NVME, 0)
+        {
+            hw::nvme::arm_nvme_irq(route.vector);
+            kprintln!(
+                "[IRQ/MSI-X] NVMe bound mode={:?} vec={:#x} core={} lapic={} irq={}",
+                route.mode,
+                route.vector,
+                route.target_core,
+                route.lapic_id,
+                route.legacy_irq
+            );
+        }
+    }
+    if let Some(idx) = nic_pci_idx {
+        let nic_core = u32::from(hw_header.online_cpu_count > 1);
+        if let Some(route) = arch::apic::route_pci_device_irq(
+            &pci.devices[idx],
+            arch::apic::IRQ_VEC_NIC,
+            nic_core,
+        ) {
+            hw::nic::arm_nic_irq(route.vector);
+            kprintln!(
+                "[IRQ/MSI-X] NIC bound mode={:?} vec={:#x} core={} lapic={} irq={}",
+                route.mode,
+                route.vector,
+                route.target_core,
+                route.lapic_id,
+                route.legacy_irq
+            );
+        }
+    }
+    let bsp_lapic = arch::apic::current_lapic_id();
+    let _ = arch::apic::program_ioapic_route(4, arch::apic::IRQ_VEC_SERIAL, bsp_lapic, false);
+    arch::serial::arm_serial_irq();
+    kprintln!(
+        "[IRQ/MSI-X] COM1 Serial -> vec={:#x} | Lock-Free Doorbell -> vec={:#x}",
+        arch::apic::IRQ_VEC_SERIAL,
+        arch::apic::IRQ_VEC_DOORBELL
+    );
 
     proc::adm_mgr::register_pci_inventory(&pci);
     proc::adm_mgr::register_gpu_ring(gpu_ring);

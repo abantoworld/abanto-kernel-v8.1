@@ -910,6 +910,14 @@ fn prepare_adm_driver_sandbox(
     }
 
     let sandbox_dom_id = 1000u64 + (slot_idx as u64);
+    if let Err(msg) = crate::hw::iommu::iommu_register_domain_dma(
+        sandbox_dom_id,
+        dma_phys,
+        (dma_pages * PAGE_SIZE_4K) as u64,
+    ) {
+        space.free_user_address_space();
+        return Err(msg);
+    }
     crate::proc::shield_register_domain(sandbox_dom_id);
     let mut ctx = DriverContext::EMPTY;
     ctx.abi_magic = ABANTO_ABI_MAGIC;
@@ -2105,7 +2113,10 @@ pub fn prepare_net_dispatch(
             .space
             .translate(ADM_NET_REQ_VA)
             .ok_or("Missing ADM_NET_REQ_VA page")?;
-        let use_zero_copy = (req.flags & abanto_abi::net_socket::NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
+        let use_zero_copy = (req.flags
+            & (abanto_abi::net_socket::NET_REQ_FLAG_ZERO_COPY_GRANT
+                | abanto_abi::net_socket::NET_REQ_FLAG_DOORBELL_RING))
+            != 0;
         let mut staged_req = *req;
         if use_zero_copy {
             // Preserve the caller's `grant_id` inside `data_ptr`; `netstack.adm` maps it directly.
@@ -2176,10 +2187,11 @@ pub fn finish_net_dispatch(
             .translate(ADM_NET_REQ_VA)
             .ok_or("Missing ADM_NET_REQ_VA page")?;
         let mut res_req = core::ptr::read_volatile((hhdm + req_phys) as *const NetSocketRequest);
+        let is_doorbell = (res_req.flags & abanto_abi::net_socket::NET_REQ_FLAG_DOORBELL_RING) != 0;
         let use_zero_copy = (res_req.flags & abanto_abi::net_socket::NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
-        if use_zero_copy {
+        if use_zero_copy || is_doorbell {
             let gid = res_req.data_ptr;
-            if gid != 0 {
+            if gid != 0 && !is_doorbell {
                 crate::proc::grant_unmap_peer(gid);
             }
             let avail = (res_req.bytes_transferred as usize).min(ADM_NET_DATA_MAX);
@@ -2367,6 +2379,10 @@ pub fn finish_unload(slot_idx: usize, remove_persisted: bool) {
         let id = slot.slot_id;
         let irq = slot.irq_line;
         *slot = AdmRegistrySlot::EMPTY;
+        let sandbox_dom_id = 1000u64 + (slot_idx as u64);
+        let _ = crate::proc::doorbell_revoke_for_domain(sandbox_dom_id);
+        let _ = crate::proc::grant_revoke_all_for_domain(sandbox_dom_id);
+        let _ = crate::hw::iommu::iommu_revoke_domain_dma(sandbox_dom_id);
         sp.free_user_address_space();
         if remove_persisted && nlen > 0 {
             remove_catalog_persisted_package(kind, &nbuf[..nlen]);

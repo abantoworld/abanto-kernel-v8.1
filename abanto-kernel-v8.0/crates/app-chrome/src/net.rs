@@ -7,16 +7,21 @@
 //! - HTTP 301/302/303/307/308 redirect following (bounded, relative + absolute URLs)
 //! - In-place `Transfer-Encoding: chunked` decoder inside static `[u8; 262144]` buffer
 
+use abanto_abi::doorbell::{
+    DoorbellDesc, DoorbellRingHeader, DoorbellRingPage, DB_FLAG_IRQ_WAKE, DB_OP_NET_BATCH,
+    DB_OP_NET_POLL, DB_OP_NET_TX,
+};
 use abanto_abi::grant::{
     GrantCreateRequest, GRANT_FLAG_NONE, GRANT_PEER_ANY_ADM, GRANT_PERM_RW,
 };
 use abanto_abi::net_socket::{
     NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX,
-    NET_REQ_FLAG_ZERO_COPY_GRANT,
+    NET_REQ_FLAG_DOORBELL_RING, NET_REQ_FLAG_ZERO_COPY_GRANT,
 };
 use abanto_abi::syscall::{
-    sys_grant_create, sys_grant_revoke, sys_net_close, sys_net_connect, sys_net_poll,
-    sys_net_recv, sys_net_send, sys_net_socket_open, sys_net_tls_handshake,
+    sys_doorbell_register, sys_doorbell_ring, sys_grant_create, sys_grant_revoke, sys_net_close,
+    sys_net_connect, sys_net_poll, sys_net_recv, sys_net_send, sys_net_socket_open,
+    sys_net_tls_handshake,
 };
 
 pub const HTTP_RESP_BUF_SIZE: usize = 262_144;
@@ -40,6 +45,55 @@ struct PageAlignedNetIoBuf {
 static mut NET_IO_BUF: PageAlignedNetIoBuf = PageAlignedNetIoBuf {
     bytes: [0u8; ADM_NET_DATA_MAX],
 };
+
+/// Fixed 8 KiB page-aligned SPSC async doorbell ring shared with `netstack.adm`.
+static mut NET_DOORBELL_RING: DoorbellRingPage = DoorbellRingPage::ZERO;
+static mut NET_DOORBELL_IDS: (u64, u64) = (0, 0);
+
+fn ensure_net_doorbell(net_sock_cap: u64) -> (u64, u64) {
+    let cur = unsafe { *core::ptr::addr_of!(NET_DOORBELL_IDS) };
+    if cur.0 != 0 && cur.1 != 0 {
+        return cur;
+    }
+    let page = unsafe { &mut *core::ptr::addr_of_mut!(NET_DOORBELL_RING) };
+    let hdr_ptr = page.as_header_ptr();
+    unsafe {
+        (*hdr_ptr).init_in_place(0, 0, GRANT_PEER_ANY_ADM as u32);
+    }
+    let mut db_grant_req = GrantCreateRequest::new(
+        page.bytes.as_ptr() as u64,
+        page.bytes.len() as u64,
+        GRANT_PEER_ANY_ADM,
+        GRANT_PERM_RW,
+        GRANT_FLAG_NONE,
+    );
+    if sys_grant_create(&mut db_grant_req) <= 0 || db_grant_req.out_grant_id == 0 {
+        return (0, 0);
+    }
+    let db_grant_id = db_grant_req.out_grant_id;
+    let db_rc = sys_doorbell_register(db_grant_id, GRANT_PEER_ANY_ADM, DB_FLAG_IRQ_WAKE as u64);
+    if db_rc <= 0 {
+        let _ = sys_grant_revoke(db_grant_id);
+        return (0, 0);
+    }
+    let db_id = db_rc as u64;
+    unsafe {
+        (*hdr_ptr).doorbell_id = db_id;
+    }
+    let mut bind_req = NetSocketRequest::new(NetSocketOp::BindDoorbell);
+    bind_req.flags |= NET_REQ_FLAG_DOORBELL_RING;
+    bind_req.data_ptr = db_grant_id;
+    bind_req.data_cap = core::mem::size_of::<DoorbellRingHeader>() as u32;
+    bind_req.sock_fd = (db_id & 0x7FFF_FFFF) as i32;
+    if sys_net_poll(net_sock_cap, &mut bind_req) < 0 {
+        let _ = sys_grant_revoke(db_grant_id);
+        return (0, 0);
+    }
+    unsafe {
+        *core::ptr::addr_of_mut!(NET_DOORBELL_IDS) = (db_grant_id, db_id);
+    }
+    (db_grant_id, db_id)
+}
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum UrlScheme {
@@ -617,7 +671,8 @@ pub fn fetch_live_url(
             rtt_us = tls_req.rtt_us.max(rtt_us);
         }
 
-        // 5. Build and transmit HTTP/1.1 GET using a zero-copy capability grant when supported.
+        // 5. Build and transmit HTTP/1.1 GET using Zero-Copy Grant + Lock-Free Async Doorbell Ring.
+        let (_db_grant_id, db_id) = ensure_net_doorbell(net_sock_cap);
         let io_buf = unsafe { &mut (*core::ptr::addr_of_mut!(NET_IO_BUF)).bytes };
         let req_len = if alpn == 2 && current.tls && (current.path_bytes() == b"/.well-known/h2-probe") {
             build_http2_startup_frames(io_buf)
@@ -637,42 +692,96 @@ pub fn fetch_live_url(
             0
         };
 
-        let mut send_req = NetSocketRequest::new(NetSocketOp::Send);
-        send_req.sock_fd = sock_fd;
-        send_req.port = current.port;
-        send_req.tls_version = if current.tls { 13 } else { 0 };
-        send_req.alpn_proto = alpn;
-        if grant_id != 0 {
-            send_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
-            send_req.data_ptr = grant_id;
-        } else {
-            send_req.data_ptr = io_buf.as_ptr() as u64;
-        }
-        send_req.data_len = req_len as u32;
-        if sys_net_send(net_sock_cap, &mut send_req) < 0 {
-            if grant_id != 0 {
-                let _ = sys_grant_revoke(grant_id);
+        let mut transmitted_via_doorbell = false;
+        if db_id != 0 && grant_id != 0 {
+            let db_hdr = unsafe {
+                &*((*core::ptr::addr_of_mut!(NET_DOORBELL_RING)).as_header_ptr()
+                    as *const DoorbellRingHeader)
+            };
+            let tx_desc = DoorbellDesc::net_batch(
+                DB_OP_NET_TX,
+                sock_fd,
+                grant_id,
+                0,
+                req_len as u32,
+                sock_fd as u64,
+            );
+            let poll_desc = DoorbellDesc::net_batch(DB_OP_NET_POLL, sock_fd, 0, 0, 0, 1);
+            if db_hdr.try_push(&tx_desc).is_ok() {
+                let mut batch = 1u64;
+                if db_hdr.try_push(&poll_desc).is_ok() {
+                    batch += 1;
+                }
+                let _ = sys_doorbell_ring(db_id, batch);
+                let mut kick_poll = NetSocketRequest::new(NetSocketOp::Poll);
+                kick_poll.sock_fd = sock_fd;
+                kick_poll.flags |= NET_REQ_FLAG_DOORBELL_RING;
+                let _ = sys_net_poll(net_sock_cap, &mut kick_poll);
+                if db_hdr.is_empty() {
+                    transmitted_via_doorbell = true;
+                }
             }
-            let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
-            close_req.sock_fd = sock_fd;
-            let _ = sys_net_close(net_sock_cap, &mut close_req);
-            return Err(FetchError::SendFailed);
         }
 
-        // 6. Receive loop into static 256 KiB `HTTP_RESP_BUF`.
+        if !transmitted_via_doorbell {
+            let mut send_req = NetSocketRequest::new(NetSocketOp::Send);
+            send_req.sock_fd = sock_fd;
+            send_req.port = current.port;
+            send_req.tls_version = if current.tls { 13 } else { 0 };
+            send_req.alpn_proto = alpn;
+            if grant_id != 0 {
+                send_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
+                send_req.data_ptr = grant_id;
+            } else {
+                send_req.data_ptr = io_buf.as_ptr() as u64;
+            }
+            send_req.data_len = req_len as u32;
+            if sys_net_send(net_sock_cap, &mut send_req) < 0 {
+                if grant_id != 0 {
+                    let _ = sys_grant_revoke(grant_id);
+                }
+                let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
+                close_req.sock_fd = sock_fd;
+                let _ = sys_net_close(net_sock_cap, &mut close_req);
+                return Err(FetchError::SendFailed);
+            }
+        }
+
+        // 6. Receive loop into static 256 KiB `HTTP_RESP_BUF` (doorbell-batched poll + zero-copy recv).
         let resp = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_RESP_BUF) };
         let mut total_rx = 0usize;
         let mut idle_polls = 0usize;
         let mut parsed_head: Option<HttpResponseHead> = None;
 
         while total_rx < HTTP_RESP_BUF_SIZE && idle_polls < MAX_RECV_POLLS {
-            let mut poll_req = NetSocketRequest::new(NetSocketOp::Poll);
-            poll_req.sock_fd = sock_fd;
-            let _ = sys_net_poll(net_sock_cap, &mut poll_req);
+            if db_id != 0 {
+                let db_hdr = unsafe {
+                    &*((*core::ptr::addr_of_mut!(NET_DOORBELL_RING)).as_header_ptr()
+                        as *const DoorbellRingHeader)
+                };
+                let batch_desc = DoorbellDesc::net_batch(
+                    DB_OP_NET_BATCH,
+                    sock_fd,
+                    0,
+                    0,
+                    0,
+                    (idle_polls as u64).wrapping_add(1),
+                );
+                if db_hdr.try_push(&batch_desc).is_ok() {
+                    let _ = sys_doorbell_ring(db_id, 1);
+                }
+            } else {
+                let mut poll_req = NetSocketRequest::new(NetSocketOp::Poll);
+                poll_req.sock_fd = sock_fd;
+                let _ = sys_net_poll(net_sock_cap, &mut poll_req);
+            }
 
             let want = (HTTP_RESP_BUF_SIZE - total_rx).min(ADM_NET_DATA_MAX);
             let mut recv_req = NetSocketRequest::new(NetSocketOp::Recv);
             recv_req.sock_fd = sock_fd;
+            if db_id != 0 {
+                recv_req.flags |= NET_REQ_FLAG_DOORBELL_RING;
+            }
             if grant_id != 0 {
                 recv_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
                 recv_req.data_ptr = grant_id;

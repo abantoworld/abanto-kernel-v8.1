@@ -46,12 +46,18 @@ pub enum SyscallNumber {
     GrantMap = 28,
     /// Revokes a zero-copy grant owned by the caller, unmapping peer PTEs and flushing TLB/INVPCID.
     GrantRevoke = 29,
+    /// Registers a zero-copy grant-backed lock-free SPSC doorbell ring with a peer domain.
+    DoorbellRegister = 30,
+    /// Rings an async doorbell channel to wake the peer domain after enqueuing batched descriptors.
+    DoorbellRing = 31,
     ExitDomain = 60,
 }
 
 pub const SYS_GRANT_CREATE: u64 = SyscallNumber::GrantCreate as u64;
 pub const SYS_GRANT_MAP: u64 = SyscallNumber::GrantMap as u64;
 pub const SYS_GRANT_REVOKE: u64 = SyscallNumber::GrantRevoke as u64;
+pub const SYS_DOORBELL_REGISTER: u64 = SyscallNumber::DoorbellRegister as u64;
+pub const SYS_DOORBELL_RING: u64 = SyscallNumber::DoorbellRing as u64;
 
 #[repr(i64)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -102,6 +108,8 @@ impl SyscallNumber {
             27 => Some(Self::GrantCreate),
             28 => Some(Self::GrantMap),
             29 => Some(Self::GrantRevoke),
+            30 => Some(Self::DoorbellRegister),
+            31 => Some(Self::DoorbellRing),
             60 => Some(Self::ExitDomain),
             _ => None,
         }
@@ -612,6 +620,41 @@ pub fn sys_grant_revoke(grant_id: u64) -> i64 {
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     {
         let _ = grant_id;
+        0
+    }
+}
+
+/// Registers an async SPSC doorbell ring backed by an existing zero-copy grant (`grant_id`)
+/// connecting the caller with `peer_domain`. Returns positive `doorbell_id` on success.
+#[inline(always)]
+pub fn sys_doorbell_register(grant_id: u64, peer_domain: u64, flags: u64) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(
+            SyscallNumber::DoorbellRegister,
+            grant_id,
+            peer_domain,
+            flags,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (grant_id, peer_domain, flags);
+        0
+    }
+}
+
+/// Signals an async doorbell channel (`doorbell_id`) so the peer wakes and drains batched descriptors.
+/// Returns pending/woken count (`>= 0`) on success, or negative `SyscallError`.
+#[inline(always)]
+pub fn sys_doorbell_ring(doorbell_id: u64, batch_count: u64) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(SyscallNumber::DoorbellRing, doorbell_id, batch_count, 0)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (doorbell_id, batch_count);
         0
     }
 }

@@ -2,7 +2,8 @@
 
 use crate::arch::cpu::{
     enter_ring3_trapframe, halt_forever, halt_until_irq, irq_pending_mask, take_irq_pending,
-    timer_irq_ticks, TrapFrame, IRQ_BIT_INPUT, IRQ_BIT_TIMER, USER_CS, USER_DS,
+    timer_irq_ticks, TrapFrame, IRQ_BIT_DOORBELL, IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET,
+    IRQ_BIT_TIMER, USER_CS, USER_DS,
 };
 use crate::arch::serial::write_bytes;
 use crate::arch::smp::{self, ADM_SANDBOX_CPU_IDX, NO_DOMAIN_IDX};
@@ -1363,7 +1364,10 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const NetSocketRequest);
                 wait_and_claim_adm_sandbox(&mut lock_guard);
                 let dom_ref = &DOMAINS[cur_idx];
-                let use_zero_copy = (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0;
+                let use_zero_copy = (req.flags
+                    & (NET_REQ_FLAG_ZERO_COPY_GRANT
+                        | abanto_abi::net_socket::NET_REQ_FLAG_DOORBELL_RING))
+                    != 0;
                 let data_user_va = req.data_ptr;
                 let data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
                 let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_NET_DATA_SCRATCH);
@@ -1581,6 +1585,24 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 }
                 0
             }
+            SyscallNumber::DoorbellRegister => {
+                match crate::proc::doorbell_register(dom.id, arg0, arg1, arg2 as u32) {
+                    Ok(db_id) => frame.rax = db_id,
+                    Err(e) => frame.rax = e as i64 as u64,
+                }
+                0
+            }
+            SyscallNumber::DoorbellRing => {
+                let is_adm = cur_idx == ADM_SANDBOX_SENTINEL;
+                match crate::proc::doorbell_ring(dom.id, is_adm, arg0, arg1) {
+                    Ok(seq) => {
+                        wake_waiting_domains();
+                        frame.rax = seq;
+                    }
+                    Err(e) => frame.rax = e as i64 as u64,
+                }
+                0
+            }
             SyscallNumber::QueryClock => {
                 frame.rax = KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks());
                 0
@@ -1594,7 +1616,9 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 if matches!(DOMAINS[cur_idx].role, ProcessRole::AsutraGui)
                     && polled_inputs == 0
                     && mailbox_empty
-                    && (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) == 0
+                    && (irq_pending_mask()
+                        & (IRQ_BIT_INPUT | IRQ_BIT_TIMER | IRQ_BIT_IO | IRQ_BIT_NET | IRQ_BIT_DOORBELL))
+                        == 0
                 {
                     DOMAINS[cur_idx].state = DomainState::WaitingInput;
                 }
@@ -1924,7 +1948,9 @@ unsafe fn claim_domain_inner(
             dom.quantum_ticks = 0;
             dom.state = DomainState::Quarantined;
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+            let _ = crate::proc::doorbell_revoke_for_domain(dom_id);
             let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
+            let _ = crate::hw::iommu::iommu_revoke_domain_dma(dom_id);
             crate::kprintln!(
                 "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
                 dom_id
@@ -1942,7 +1968,7 @@ unsafe fn claim_domain_inner(
     }
 }
 
-/// Polls deferred input/timer wakeups on an AP core without blocking if `SCHED_LOCK` is busy.
+/// Polls deferred input/timer/MSI-X/doorbell wakeups on an AP core without blocking if `SCHED_LOCK` is busy.
 pub fn poll_wakeup_events_for_smp(_cpu_idx: usize) {
     if SCHED_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -1954,7 +1980,7 @@ pub fn poll_wakeup_events_for_smp(_cpu_idx: usize) {
     if take_irq_pending(IRQ_BIT_INPUT) {
         let _ = xhci::poll_all_input_sources();
     }
-    let _ = take_irq_pending(IRQ_BIT_TIMER);
+    let _ = take_irq_pending(IRQ_BIT_TIMER | IRQ_BIT_IO | IRQ_BIT_NET | IRQ_BIT_DOORBELL);
     unsafe {
         wake_waiting_domains();
     }
@@ -2044,7 +2070,9 @@ unsafe fn switch_to_next_domain(
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(DOMAINS[cur_idx].id);
+            let _ = crate::proc::doorbell_revoke_for_domain(DOMAINS[cur_idx].id);
             let _ = crate::proc::grant_revoke_all_for_domain(DOMAINS[cur_idx].id);
+            let _ = crate::hw::iommu::iommu_revoke_domain_dma(DOMAINS[cur_idx].id);
         } else if DOMAINS[cur_idx].state == DomainState::Runnable {
             let _ = smp::enqueue_on_core(my_cpu as usize, prev_dom_id);
         }
@@ -2052,7 +2080,10 @@ unsafe fn switch_to_next_domain(
         cpu.current_domain.store(0, Ordering::Release);
         cpu.current_domain_idx.store(NO_DOMAIN_IDX, Ordering::Release);
 
-        if (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) != 0 {
+        if (irq_pending_mask()
+            & (IRQ_BIT_INPUT | IRQ_BIT_TIMER | IRQ_BIT_IO | IRQ_BIT_NET | IRQ_BIT_DOORBELL))
+            != 0
+        {
             wake_waiting_domains();
         }
 
@@ -2118,7 +2149,7 @@ unsafe fn switch_to_next_domain(
             if take_irq_pending(IRQ_BIT_INPUT) {
                 let _ = xhci::poll_all_input_sources();
             }
-            let _ = take_irq_pending(IRQ_BIT_TIMER);
+            let _ = take_irq_pending(IRQ_BIT_TIMER | IRQ_BIT_IO | IRQ_BIT_NET | IRQ_BIT_DOORBELL);
             wake_waiting_domains();
         }
 

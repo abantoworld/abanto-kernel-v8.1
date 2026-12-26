@@ -2,7 +2,7 @@
 
 use crate::hw::pcie::{enable_pci_bus_master_mmio, PciDeviceInfo};
 use crate::mm::frame::{alloc_frame, hhdm_offset};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 const NVME_REG_CAP: usize = 0x00;
 const NVME_REG_VS: usize = 0x08;
@@ -78,6 +78,28 @@ pub struct NvmeController {
 }
 
 static mut PRIMARY_NVME: Option<NvmeController> = None;
+static NVME_IRQ_SEQ: AtomicU64 = AtomicU64::new(0);
+static NVME_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
+static NVME_IRQ_VECTOR: AtomicU8 = AtomicU8::new(crate::arch::apic::IRQ_VEC_NVME);
+
+/// Marks NVMe MSI-X/MSI interrupt routing as active so I/O waits sleep on `halt_until_irq()`.
+pub fn arm_nvme_irq(vector: u8) {
+    NVME_IRQ_VECTOR.store(vector, Ordering::Release);
+    NVME_IRQ_ARMED.store(true, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn nvme_irq_seq() -> u64 {
+    NVME_IRQ_SEQ.load(Ordering::Acquire)
+}
+
+/// Hardware ISR hook invoked on `IRQ_VEC_NVME` (`0x30`) to bump atomic completion flags
+/// and wake any Ring-3 domains awaiting block I/O.
+#[inline]
+pub fn on_nvme_irq() {
+    NVME_IRQ_SEQ.fetch_add(1, Ordering::AcqRel);
+    crate::arch::cpu::signal_irq_wake(crate::arch::cpu::IRQ_BIT_IO);
+}
 
 impl NvmeController {
     #[inline]
@@ -243,6 +265,54 @@ impl NvmeController {
         Ok(ctrl)
     }
 
+    unsafe fn wait_cqe(
+        &self,
+        cq_virt: *const NvmeCqEntry,
+        cq_head: &mut u16,
+        cq_phase: &mut u16,
+        qid: u16,
+    ) -> Result<u32, &'static str> {
+        // Fast check + bounded initial window before sleeping on hardware MSI-X / LAPIC interrupt
+        for spin in 0..2_000_000u32 {
+            let cqe = unsafe { core::ptr::read_volatile(cq_virt.add(*cq_head as usize)) };
+            let phase = ((cqe.cid_status >> 16) & 1) as u16;
+            if phase == *cq_phase {
+                let status = (cqe.cid_status >> 17) & 0x7FFF;
+                *cq_head = (*cq_head + 1) % QUEUE_DEPTH;
+                if *cq_head == 0 {
+                    *cq_phase ^= 1;
+                }
+                unsafe { self.ring_cq_doorbell(qid, *cq_head) };
+                if status != 0 {
+                    return Err(if qid == 0 {
+                        "NVMe admin command failed"
+                    } else {
+                        "NVMe I/O command error"
+                    });
+                }
+                return Ok(cqe.dw0);
+            }
+
+            if spin >= 64
+                && NVME_IRQ_ARMED.load(Ordering::Acquire)
+                && crate::arch::apic::apic_is_initialized()
+                && !crate::arch::cpu::interrupts_enabled()
+            {
+                unsafe { crate::arch::cpu::halt_until_irq() };
+                if spin >= 4096 {
+                    break;
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        Err(if qid == 0 {
+            "NVMe admin completion timeout"
+        } else {
+            "NVMe I/O completion timeout"
+        })
+    }
+
     fn submit_admin_sync(&mut self, mut cmd: NvmeSqEntry) -> Result<u32, &'static str> {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
@@ -252,30 +322,17 @@ impl NvmeController {
         let sq_virt = (hhdm + self.admin_sq_phys) as *mut NvmeSqEntry;
         let cq_virt = (hhdm + self.admin_cq_phys) as *const NvmeCqEntry;
 
-        unsafe {
+        let mut head = self.admin_cq_head;
+        let mut phase = self.admin_cq_phase;
+        let res = unsafe {
             core::ptr::write_volatile(sq_virt.add(self.admin_sq_tail as usize), cmd);
             self.admin_sq_tail = (self.admin_sq_tail + 1) % QUEUE_DEPTH;
             self.ring_sq_doorbell(0, self.admin_sq_tail);
-
-            for _ in 0..5_000_000 {
-                let cqe = core::ptr::read_volatile(cq_virt.add(self.admin_cq_head as usize));
-                let phase = ((cqe.cid_status >> 16) & 1) as u16;
-                if phase == self.admin_cq_phase {
-                    let status = (cqe.cid_status >> 17) & 0x7FFF;
-                    self.admin_cq_head = (self.admin_cq_head + 1) % QUEUE_DEPTH;
-                    if self.admin_cq_head == 0 {
-                        self.admin_cq_phase ^= 1;
-                    }
-                    self.ring_cq_doorbell(0, self.admin_cq_head);
-                    if status != 0 {
-                        return Err("NVMe admin command failed");
-                    }
-                    return Ok(cqe.dw0);
-                }
-                core::hint::spin_loop();
-            }
-        }
-        Err("NVMe admin completion timeout")
+            self.wait_cqe(cq_virt, &mut head, &mut phase, 0)
+        };
+        self.admin_cq_head = head;
+        self.admin_cq_phase = phase;
+        res
     }
 
     fn submit_io_sync(&mut self, opcode: u32, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {
@@ -297,30 +354,17 @@ impl NvmeController {
         let sq_virt = (hhdm + self.io_sq_phys) as *mut NvmeSqEntry;
         let cq_virt = (hhdm + self.io_cq_phys) as *const NvmeCqEntry;
 
-        unsafe {
+        let mut head = self.io_cq_head;
+        let mut phase = self.io_cq_phase;
+        let res = unsafe {
             core::ptr::write_volatile(sq_virt.add(self.io_sq_tail as usize), cmd);
             self.io_sq_tail = (self.io_sq_tail + 1) % QUEUE_DEPTH;
             self.ring_sq_doorbell(1, self.io_sq_tail);
-
-            for _ in 0..5_000_000 {
-                let cqe = core::ptr::read_volatile(cq_virt.add(self.io_cq_head as usize));
-                let phase = ((cqe.cid_status >> 16) & 1) as u16;
-                if phase == self.io_cq_phase {
-                    let status = (cqe.cid_status >> 17) & 0x7FFF;
-                    self.io_cq_head = (self.io_cq_head + 1) % QUEUE_DEPTH;
-                    if self.io_cq_head == 0 {
-                        self.io_cq_phase ^= 1;
-                    }
-                    self.ring_cq_doorbell(1, self.io_cq_head);
-                    if status != 0 {
-                        return Err("NVMe I/O command error");
-                    }
-                    return Ok(());
-                }
-                core::hint::spin_loop();
-            }
-        }
-        Err("NVMe I/O completion timeout")
+            self.wait_cqe(cq_virt, &mut head, &mut phase, 1)
+        };
+        self.io_cq_head = head;
+        self.io_cq_phase = phase;
+        res.map(|_| ())
     }
 
     pub fn read_lba_dma(&mut self, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {

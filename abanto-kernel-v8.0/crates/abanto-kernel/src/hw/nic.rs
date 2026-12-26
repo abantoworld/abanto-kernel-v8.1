@@ -8,7 +8,7 @@ use crate::hw::pcie::{enable_pci_bus_master_mmio, PciDeviceInfo};
 use crate::mm::frame::{alloc_contiguous_frames, alloc_frame, hhdm_offset};
 use abanto_abi::net_ring::{AsutraNetRing, NicDriverKind, MAX_ETH_FRAME_BYTES};
 use core::mem::size_of;
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 const NIC_DESC_COUNT: usize = 16;
 
@@ -126,6 +126,9 @@ pub struct NicController {
 }
 
 static NIC_LOCK: AtomicBool = AtomicBool::new(false);
+static NIC_IRQ_SEQ: AtomicU64 = AtomicU64::new(0);
+static NIC_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
+static NIC_RX_READY: AtomicBool = AtomicBool::new(false);
 static mut PRIMARY_NIC: Option<NicController> = None;
 static mut NET_RING_PHYS: u64 = 0;
 static mut NET_RING_PAGES: usize = 0;
@@ -668,6 +671,65 @@ pub fn register_primary_nic(ctrl: NicController) {
     }
 }
 
+/// Arms interrupt delivery on the bound PCIe NIC (e1000e IMS / RTL8169 IMR / VirtIO IRQ).
+pub fn arm_nic_irq() {
+    unsafe {
+        if let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NIC)).as_ref() {
+            match ctrl.backend {
+                NicBackend::IntelE1000e { mmio_virt, .. } => {
+                    let _ = mmio_r32(mmio_virt, 0x00C0); // Clear pending ICR
+                    mmio_w32(mmio_virt, 0x00D0, (1 << 7) | (1 << 2) | (1 << 0)); // RXT0 | LSC | TXDW
+                }
+                NicBackend::RealtekRtl8169 { mmio_virt, .. } => {
+                    core::ptr::write_volatile((mmio_virt + 0x3E) as *mut u16, 0xFFFF);
+                    core::ptr::write_volatile((mmio_virt + 0x3C) as *mut u16, 0x0005); // ROK | TOK
+                }
+                NicBackend::VirtioNet { io_base, .. } => {
+                    let _ = inb(io_base + 0x13); // Ack ISR status
+                }
+            }
+            NIC_IRQ_ARMED.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[inline(always)]
+pub fn nic_irq_seq() -> u64 {
+    NIC_IRQ_SEQ.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn nic_rx_pending() -> bool {
+    NIC_RX_READY.load(Ordering::Acquire)
+}
+
+/// Hardware ISR handler invoked from `IRQ_VEC_NIC` (`0x31`): clears controller ISR/ICR
+/// without blocking on `NIC_LOCK`, bumps atomic sequence, and wakes waiting domains.
+#[inline]
+pub fn on_nic_irq() {
+    unsafe {
+        if let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NIC)).as_ref() {
+            match ctrl.backend {
+                NicBackend::IntelE1000e { mmio_virt, .. } => {
+                    let _ = mmio_r32(mmio_virt, 0x00C0); // Read clears ICR
+                }
+                NicBackend::RealtekRtl8169 { mmio_virt, .. } => {
+                    let isr = core::ptr::read_volatile((mmio_virt + 0x3E) as *const u16);
+                    if isr != 0 {
+                        core::ptr::write_volatile((mmio_virt + 0x3E) as *mut u16, isr);
+                    }
+                }
+                NicBackend::VirtioNet { io_base, .. } => {
+                    let _ = inb(io_base + 0x13); // Read clears VirtIO ISR
+                }
+            }
+        }
+    }
+    NIC_IRQ_SEQ.fetch_add(1, Ordering::AcqRel);
+    NIC_RX_READY.store(true, Ordering::Release);
+    crate::arch::cpu::signal_irq_wake(crate::arch::cpu::IRQ_BIT_NET);
+}
+
 /// Flushes pending TX frames from `AsutraNetRing` to PCIe NIC DMA and polls RX frames.
 pub fn kick_and_poll_nic() -> usize {
     if NIC_LOCK
@@ -677,6 +739,7 @@ pub fn kick_and_poll_nic() -> usize {
         return 0;
     }
 
+    NIC_RX_READY.store(false, Ordering::Release);
     let mut total = 0usize;
     unsafe {
         if NET_RING_PHYS != 0 {
