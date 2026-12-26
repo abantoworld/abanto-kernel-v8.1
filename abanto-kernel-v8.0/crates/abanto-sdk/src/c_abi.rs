@@ -922,7 +922,7 @@ pub extern "C" fn abanto_doorbell_register(
     out_doorbell_id: *mut u64,
 ) -> i32 {
     if grant_id == 0 {
-        return SyscallError::InvalidArgument as i32;
+        return SyscallError::InvalidCapability as i32;
     }
     let rc = abanto_abi::syscall::sys_doorbell_register(grant_id, peer_domain, flags as u64);
     if rc < 0 {
@@ -986,7 +986,7 @@ pub extern "C" fn abanto_doorbell_pop(
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_ring(doorbell_id: u64, batch_count: u64) -> isize {
     if doorbell_id == 0 {
-        return SyscallError::InvalidArgument as isize;
+        return SyscallError::InvalidCapability as isize;
     }
     abanto_abi::syscall::sys_doorbell_ring(doorbell_id, batch_count) as isize
 }
