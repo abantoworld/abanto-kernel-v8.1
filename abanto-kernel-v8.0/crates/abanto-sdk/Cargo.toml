@@ -7,6 +7,7 @@ license.workspace = true
 [lib]
 name = "abanto_sdk"
 path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
 test = false
 bench = false
 

@@ -2890,6 +2890,7 @@ fn export_sdk_kit(root: &Path) {
     println!("[xtask] Building freestanding zero-heap `libabanto_sdk.a`...");
     let status = Command::new("cargo")
         .current_dir(root)
+        .env("CARGO_BUILD_PIPELINING", "false")
         .args([
             "rustc",
             "-p",
