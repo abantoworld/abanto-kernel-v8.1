@@ -7,13 +7,9 @@ license.workspace = true
 [lib]
 name = "abanto_sdk"
 path = "src/lib.rs"
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 test = false
 bench = false
-
-[features]
-default = []
-staticlib-panic = []
 
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }

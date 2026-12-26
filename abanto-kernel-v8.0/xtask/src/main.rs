@@ -2894,13 +2894,11 @@ fn export_sdk_kit(root: &Path) {
         .args([
             "rustc",
             "-p",
-            "abanto-sdk",
+            "abanto-sdk-staticlib",
             "--lib",
             "--release",
             "--target",
             "x86_64-unknown-none",
-            "--features",
-            "staticlib-panic",
             "-Z",
             "build-std=core,compiler_builtins",
             "-Z",
@@ -2909,8 +2907,8 @@ fn export_sdk_kit(root: &Path) {
             "--crate-type=staticlib",
         ])
         .status()
-        .expect("spawn cargo rustc -p abanto-sdk staticlib");
-    assert!(status.success(), "cargo rustc -p abanto-sdk staticlib failed");
+        .expect("spawn cargo rustc -p abanto-sdk-staticlib staticlib");
+    assert!(status.success(), "cargo rustc -p abanto-sdk-staticlib staticlib failed");
 
     let sdk_lib_src = root.join("target/x86_64-unknown-none/release/libabanto_sdk.a");
     let sdk_lib_dst = lib_dir.join("libabanto_sdk.a");

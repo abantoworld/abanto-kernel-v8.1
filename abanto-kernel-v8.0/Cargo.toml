@@ -24,6 +24,7 @@ members = [
     "crates/driver-disk-setup",
     "crates/app-setup",
     "crates/abanto-forge",
+    "crates/abanto-sdk-staticlib",
 ]
 
 [workspace.package]
