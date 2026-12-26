@@ -16,12 +16,23 @@ pub fn tick_osk_anim() -> bool {
 }
 
 pub fn tick_window_animations(wm: &mut WindowManager) -> bool {
-    let mut dirty = tick_osk_anim();
+    let mut dirty = false;
+    if tick_osk_anim() {
+        dirty = true;
+        for i in 0..wm.z_count {
+            let slot = wm.z_order[i];
+            let w_ref = win_ref(slot);
+            if w_ref.active && !w_ref.minimized && w_ref.kind == WindowKind::Keyboard {
+                wm.damage.mark_dirty(WindowManager::padded_shadow_rect(w_ref.rect));
+            }
+        }
+    }
     for i in 0..wm.z_count {
         let slot = wm.z_order[i];
         let w_ref = win_mut(slot);
         if w_ref.active && !w_ref.minimized && w_ref.kind == WindowKind::VideoPlayer && w_ref.app_playing {
             w_ref.app_tick = w_ref.app_tick.wrapping_add(1);
+            wm.damage.mark_dirty(WindowManager::padded_shadow_rect(w_ref.rect));
             dirty = true;
         }
         if w_ref.active && !w_ref.minimized && w_ref.kind == WindowKind::Chrome {
@@ -31,6 +42,7 @@ pub fn tick_window_animations(wm: &mut WindowManager) -> bool {
                 let at = cs.active_tab;
                 if cs.tabs[at].bridge_mode {
                     cs.bridge_frames = cs.bridge_frames.wrapping_add(1);
+                    wm.damage.mark_dirty(WindowManager::padded_shadow_rect(w_ref.rect));
                     dirty = true;
                 }
             }

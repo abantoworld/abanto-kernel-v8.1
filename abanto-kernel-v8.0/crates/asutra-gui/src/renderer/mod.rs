@@ -5,14 +5,15 @@ pub mod chrome_view;
 
 use abanto_abi::asutra_ring::AsutraGpuCommand;
 
-use crate::compositor::{GpuCanvas, WINDOW_SURFACE_CACHE};
+use crate::compositor::{clip_window_rect, GpuCanvas, WINDOW_SURFACE_CACHE};
 use crate::core::{GuiVfsClient, LineFmt};
 use crate::font8x8::{clip_text_fit, format_clock_fps, measure_text_px};
-use crate::layout::{DockTarget, Rect, DOCK_H, DOCK_ITEMS, MAX_DOCK_ITEMS, TITLE_H, TOPBAR_H};
+use crate::layout::{DockTarget, Rect, DOCK_ITEMS, MAX_DOCK_ITEMS, TITLE_H, TOPBAR_H};
 use crate::personalize::{personalize_ref, render_personalize_body};
 use crate::surface_grant::surface_grants_ref;
 use crate::window::{
-    win_ref, IconAction, LayoutMode, SnapMode, Window, WindowKind, WindowManager, MAX_WINDOWS,
+    win_ref, IconAction, LayoutMode, SnapMode, Window, WindowKind, WindowManager, MAX_GUI_DAMAGE,
+    MAX_WINDOWS,
 };
 use crate::xml_ui::XmlTheme;
 
@@ -42,7 +43,7 @@ fn draw_wallpaper_full(canvas: &GpuCanvas, w: i32, h: i32, theme: &XmlTheme, gla
 }
 
 fn draw_wallpaper_clipped(clip_c: &GpuCanvas, w: i32, h: i32, clip_r: Rect, theme: &XmlTheme) {
-    // Opaque flat fill of exact union_rect only (never sends full-screen ClearScanout)
+    // Opaque flat fill of exact damaged rect only (never sends full-screen ClearScanout)
     clip_c.panel_gradient_clipped(0, 0, w, h, theme.wallpaper_bot, theme.wallpaper_bot, 255);
     clip_c.panel_gradient_clipped(0, 0, w, h / 2, theme.wallpaper_top, theme.wallpaper_bot, 255);
     clip_c.panel_gradient_clipped(
@@ -66,8 +67,8 @@ fn draw_wallpaper_clipped(clip_c: &GpuCanvas, w: i32, h: i32, clip_r: Rect, them
     }
 }
 
-/// Composes the desktop scene (damaged drag-union or full frame) + cursor into the off-screen `shadow_buffer`
-/// (`GpuCanvas` / `ScanoutTarget::backbuf_virt`) without presenting to visible VRAM yet.
+/// Composes the desktop scene (bounded damaged rects or full frame) + cursor into the off-screen
+/// `shadow_buffer` (`GpuCanvas` / `ScanoutTarget::backbuf_virt`) without presenting to visible VRAM yet.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_frame(
     canvas: &GpuCanvas,
@@ -88,37 +89,96 @@ pub fn compose_frame(
     let glass_on = ps.glass_enabled;
     let corner_r = ps.corner_radius;
 
-    let drag_union = if wm.dragging_win.is_some()
-        && !wm.damage.is_full_dirty()
-        && wm.drag_payload.active == 0
-        && !wm.overview_open
-    {
-        wm.drag_union_dirty
-    } else {
-        None
-    };
-
-    let clipped_canvas;
-    let dc: &GpuCanvas = if let Some(union_r) = drag_union {
-        clipped_canvas = canvas.with_clip(union_r);
-        draw_wallpaper_clipped(&clipped_canvas, w, h, union_r, theme);
-        &clipped_canvas
-    } else {
-        draw_wallpaper_full(canvas, w, h, theme, glass_on);
-        canvas
-    };
-
     let top_hit = if wm.context_menu_open || wm.start_menu_open || wm.overview_open {
         None
     } else {
         wm.hit_test_window(cx, cy)
     };
 
+    let mut dmg_rects = [Rect::ZERO; MAX_GUI_DAMAGE];
+    let (dmg_count, full_dirty) = wm.damage.snapshot_into(&mut dmg_rects);
+
+    if full_dirty || dmg_count == 0 {
+        draw_wallpaper_full(canvas, w, h, theme, glass_on);
+        render_scene_region(
+            canvas,
+            wm,
+            volume,
+            theme,
+            glass_on,
+            corner_r,
+            top_hit,
+            None,
+            cx,
+            cy,
+            left_down,
+            clock_ticks,
+            frame_idx,
+            fps,
+        );
+    } else {
+        for idx in 0..dmg_count {
+            let raw_r = dmg_rects[idx];
+            if let Some(c) = clip_window_rect(raw_r.x, raw_r.y, raw_r.w, raw_r.h, w, h) {
+                let clamped_r = Rect {
+                    x: c.clip_x0,
+                    y: c.clip_y0,
+                    w: c.copy_w,
+                    h: c.copy_h,
+                };
+                let clipped_canvas = canvas.with_clip(clamped_r);
+                draw_wallpaper_clipped(&clipped_canvas, w, h, clamped_r, theme);
+                render_scene_region(
+                    &clipped_canvas,
+                    wm,
+                    volume,
+                    theme,
+                    glass_on,
+                    corner_r,
+                    top_hit,
+                    Some(clamped_r),
+                    cx,
+                    cy,
+                    left_down,
+                    clock_ticks,
+                    frame_idx,
+                    fps,
+                );
+            }
+        }
+    }
+
+    canvas.push(AsutraGpuCommand::draw_cursor_shaped(
+        cx,
+        cy,
+        if left_down { theme.accent } else { 0xFFF8_FAFC },
+        0xFF0F_172A,
+        cursor_shape,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scene_region(
+    dc: &GpuCanvas,
+    wm: &WindowManager,
+    volume: &GuiVfsClient,
+    theme: &XmlTheme,
+    glass_on: bool,
+    corner_r: u8,
+    top_hit: Option<usize>,
+    clip_opt: Option<Rect>,
+    cx: i32,
+    cy: i32,
+    left_down: bool,
+    clock_ticks: u64,
+    frame_idx: u64,
+    fps: u32,
+) {
     if !wm.overview_open {
         for (i, icon) in wm.icons.iter().enumerate() {
             let ir = icon.rect();
-            if let Some(union_r) = drag_union {
-                if !ir.intersects(union_r) {
+            if let Some(clip_r) = clip_opt {
+                if !ir.intersects(clip_r) {
                     continue;
                 }
             }
@@ -181,11 +241,6 @@ pub fn compose_frame(
                 continue;
             }
             let r = win.rect;
-            if let Some(union_r) = drag_union {
-                if !r.intersects(union_r) {
-                    continue;
-                }
-            }
             let is_focus = focused == Some(slot);
             let hover_btns = top_hit == Some(slot);
             let is_dragging = wm.dragging_win == Some(slot);
@@ -199,6 +254,17 @@ pub fn compose_frame(
             } else {
                 r.h
             };
+            let padded = WindowManager::padded_shadow_rect(Rect {
+                x: r.x,
+                y: r.y,
+                w: eff_w,
+                h: eff_h,
+            });
+            if let Some(clip_r) = clip_opt {
+                if !padded.intersects(clip_r) {
+                    continue;
+                }
+            }
 
             // Windows 11 multi-layer soft drop shadow beneath active non-maximized windows
             if !win.maximized {
@@ -229,7 +295,7 @@ pub fn compose_frame(
             }
 
             let mut blitted_cached = false;
-            if is_dragging || drag_union.is_some() {
+            if is_dragging {
                 let cache = unsafe { &mut *::core::ptr::addr_of_mut!(WINDOW_SURFACE_CACHE) };
                 if let Some(cached) = cache.find(win.id) {
                     if cached.surface_w == eff_w && cached.surface_h == eff_h && cached.is_focus == is_focus {
@@ -272,51 +338,52 @@ pub fn compose_frame(
 
     if wm.snap_preview != SnapMode::None {
         let preview = wm.snap_preview_rect(wm.snap_preview);
-        dc.panel(
-            preview.x + 4,
-            preview.y + 4,
-            (preview.w - 8).max(16),
-            (preview.h - 8).max(16),
-            theme.accent,
-            theme.window_border,
-            if glass_on { 2 } else { 0 },
-            corner_r,
-            88,
-        );
+        if clip_opt.map(|c| preview.intersects(c)).unwrap_or(true) {
+            dc.panel(
+                preview.x + 4,
+                preview.y + 4,
+                (preview.w - 8).max(16),
+                (preview.h - 8).max(16),
+                theme.accent,
+                theme.window_border,
+                if glass_on { 2 } else { 0 },
+                corner_r,
+                88,
+            );
+        }
     }
 
     let tb_rect = wm.topbar_rect();
-    if drag_union.map(|u| tb_rect.intersects(u)).unwrap_or(true) {
+    if clip_opt.map(|c| tb_rect.intersects(c)).unwrap_or(true) {
         render_topbar(dc, wm, volume, focused, clock_ticks, fps, cx, cy, theme, glass_on);
     }
 
-    let dock_area = Rect {
-        x: 0,
-        y: h - DOCK_H - 18,
-        w,
-        h: DOCK_H + 18,
-    };
-    if drag_union.map(|u| dock_area.intersects(u)).unwrap_or(true) {
+    let dock_area = wm.dock_damage_rect();
+    if clip_opt.map(|c| dock_area.intersects(c)).unwrap_or(true) {
         render_floating_dock(dc, wm, cx, cy, theme, glass_on, corner_r);
     }
 
     if wm.start_menu_open
-        && drag_union
-            .map(|u| wm.start_menu_rect().intersects(u))
+        && clip_opt
+            .map(|c| wm.start_menu_rect().intersects(c))
             .unwrap_or(true)
     {
         render_start_menu(dc, wm, theme, corner_r);
     }
 
     if wm.context_menu_open
-        && drag_union
-            .map(|u| wm.context_menu_rect().intersects(u))
+        && clip_opt
+            .map(|c| wm.context_menu_rect().intersects(c))
             .unwrap_or(true)
     {
         render_context_menu(dc, wm, cx, cy, theme, corner_r);
     }
 
-    if wm.drag_payload.active != 0 {
+    if wm.drag_payload.active != 0
+        && clip_opt
+            .map(|c| wm.drag_payload.ghost_rect.intersects(c))
+            .unwrap_or(true)
+    {
         let gr = wm.drag_payload.ghost_rect;
         let has_target = wm.drag_payload.target_app_id != 0;
         let fill = if has_target { 0xFF0E_7490 } else { 0xFF1E_3A5F };
@@ -324,14 +391,6 @@ pub fn compose_frame(
         dc.panel(gr.x, gr.y, gr.w, gr.h, fill, border, 0, 6, 196);
         dc.text_fit(gr.x + 8, gr.y + 11, gr.w - 16, 0xFFF8_FAFC, 1, wm.drag_payload.label_bytes());
     }
-
-    canvas.push(AsutraGpuCommand::draw_cursor_shaped(
-        cx,
-        cy,
-        if left_down { theme.accent } else { 0xFFF8_FAFC },
-        0xFF0F_172A,
-        cursor_shape,
-    ));
 }
 
 #[allow(clippy::too_many_arguments)]

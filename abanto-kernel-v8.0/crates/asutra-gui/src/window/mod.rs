@@ -1293,7 +1293,7 @@ impl WindowManager {
         self.start_menu_open = false;
         self.overview_open = false;
         self.show_desktop_active = false;
-        self.damage.mark_dirty(win_ref(slot).rect);
+        self.damage.mark_dirty(Self::padded_shadow_rect(win_ref(slot).rect));
         if self.layout_mode == LayoutMode::AutoTile {
             self.apply_auto_tile();
         }
@@ -1320,7 +1320,7 @@ impl WindowManager {
         unsafe {
             (*::core::ptr::addr_of_mut!(crate::compositor::WINDOW_SURFACE_CACHE)).invalidate(old_id);
         }
-        self.damage.mark_dirty(old_rect);
+        self.damage.mark_dirty(Self::padded_shadow_rect(old_rect));
         if let Some(pos) = (0..self.z_count).find(|&i| self.z_order[i] == slot) {
             for j in pos..self.z_count - 1 {
                 self.z_order[j] = self.z_order[j + 1];
@@ -1355,7 +1355,10 @@ impl WindowManager {
             w.snap = SnapMode::Top;
         }
         let new_rect = w.rect;
-        self.damage.mark_pair_dirty(old_rect, new_rect);
+        self.damage.mark_pair_dirty(
+            Self::padded_shadow_rect(old_rect),
+            Self::padded_shadow_rect(new_rect),
+        );
     }
 
     pub fn apply_snap(&mut self, slot: usize, mode: SnapMode) {
@@ -1395,7 +1398,10 @@ impl WindowManager {
             SnapMode::None => {}
         }
         let new_rect = w.rect;
-        self.damage.mark_pair_dirty(old_rect, new_rect);
+        self.damage.mark_pair_dirty(
+            Self::padded_shadow_rect(old_rect),
+            Self::padded_shadow_rect(new_rect),
+        );
     }
 
     #[inline]
@@ -1609,8 +1615,41 @@ impl WindowManager {
     }
 
     #[inline]
+    pub fn padded_shadow_rect(r: Rect) -> Rect {
+        Rect {
+            x: r.x - 6,
+            y: r.y - 2,
+            w: r.w + 12,
+            h: r.h + 12,
+        }
+    }
+
+    #[inline]
+    pub fn topbar_clock_rect(&self) -> Rect {
+        let kb = self.topbar_kb_btn_rect();
+        let x0 = (kb.x + kb.w + 4).max(0);
+        Rect {
+            x: x0,
+            y: 0,
+            w: (self.screen_w - x0).max(64),
+            h: TOPBAR_H,
+        }
+    }
+
+    #[inline]
     pub fn dock_rect(&self) -> Rect {
         dock_container_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn dock_damage_rect(&self) -> Rect {
+        let d = self.dock_rect();
+        Rect {
+            x: (d.x - 40).max(0),
+            y: (d.y - 28).max(TOPBAR_H),
+            w: (d.w + 80).min(self.screen_w),
+            h: d.h + 36,
+        }
     }
 
     #[inline]

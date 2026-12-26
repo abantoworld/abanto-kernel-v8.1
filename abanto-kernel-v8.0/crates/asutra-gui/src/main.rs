@@ -44,13 +44,15 @@ use crate::compositor::{
 };
 use crate::core::GuiVfsClient;
 use crate::input::{
-    compute_cursor_shape, compute_hover_target, drain_and_coalesce_input, process_input_frame,
-    process_pointer_pulse,
+    compute_cursor_shape, compute_hover_target, drain_and_coalesce_input, hover_target_rect,
+    process_input_frame, process_pointer_pulse,
 };
+use crate::layout::Rect;
+use crate::personalize::personalize_ref;
 use crate::renderer::compose_frame;
 use crate::surface_grant::surface_grants_mut;
 use crate::widgets::refresh_adm_state;
-use crate::window::{WindowKind, WindowManager};
+use crate::window::{win_ref, WindowKind, WindowManager};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -188,11 +190,10 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut chrono_pulse = ChronoPulse::new(120);
 
     loop {
-        let mut scene_dirty = force_full_redraw;
         if force_full_redraw {
             wm.damage.mark_full();
+            force_full_redraw = false;
         }
-        force_full_redraw = false;
 
         if let Some(ipc) = ipc_cap {
             if sys_ipc_recv(ipc, &mut ipc_buf) > 0 {
@@ -200,7 +201,6 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 surface_grants_mut().sync_active_aep(&mut gdi);
                 let _ = volume.refresh_status();
                 wm.damage.mark_full();
-                scene_dirty = true;
             }
         }
         // Throttle periodic ADM/VFS status refresh so it doesn't stall input/rendering
@@ -240,10 +240,6 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
 
         let clock_ticks = sys_query_clock();
 
-        let was_other_drag = wm.dragging_icon.is_some()
-            || wm.resizing_win.is_some()
-            || wm.drag_payload.active != 0;
-
         let key_ui_changed = process_input_frame(
             wm,
             &batch.events[..batch.event_count],
@@ -277,38 +273,63 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         );
 
         let input_ui_changed = key_ui_changed || pointer_ui_changed;
+        if input_ui_changed && !wm.damage.is_dirty() {
+            if let Some(slot) = wm.focused_window() {
+                wm.damage.mark_dirty(WindowManager::padded_shadow_rect(win_ref(slot).rect));
+            }
+        }
 
         let cursor_shape = compute_cursor_shape(wm, cx, cy);
         let hover_target = compute_hover_target(wm, cx, cy);
         let cursor_shape_changed = cursor_shape != prev_cursor_shape;
         let hover_changed = hover_target != prev_hover_target;
 
-        // During WindowDragging, only re-compose when the window actually moved (dead-zone passed)
-        // or a button/snap state changed; ignore micro-moves while clamped/stationary.
-        if input_ui_changed
-            || buttons_changed
-            || wm.damage.is_dirty()
-            || (wm.dragging_win.is_none() && hover_changed)
-            || (left_down && cursor_moved && was_other_drag)
-        {
-            scene_dirty = true;
+        if wm.dragging_win.is_none() && hover_changed {
+            if let Some(r) = hover_target_rect(wm, prev_hover_target) {
+                wm.damage.mark_dirty(r);
+            }
+            if let Some(r) = hover_target_rect(wm, hover_target) {
+                wm.damage.mark_dirty(r);
+            }
         }
 
-        if wm.dragging_win.is_none() && tick_window_animations(wm) {
-            scene_dirty = true;
+        if wm.dragging_win.is_none() {
+            let _ = tick_window_animations(wm);
         }
 
-        // Defer 1Hz taskbar clock redraw while dragging to avoid mid-drag full-screen clears
-        let clock_sec = clock_ticks / 100;
-        if wm.dragging_win.is_none() && clock_sec != prev_clock_sec {
+        // Scoped 1Hz TopBar clock/FPS damage: mark ONLY topbar_clock_rect (never full screen)
+        let clock_sec = clock_ticks / 120;
+        if wm.dragging_win.is_none() && !wm.overview_open && clock_sec != prev_clock_sec {
             prev_clock_sec = clock_sec;
-            scene_dirty = true;
+            wm.damage.mark_dirty(wm.topbar_clock_rect());
+        }
+
+        // Strict dirty-only rendering: zero scene redraws when idle
+        let scene_dirty = wm.damage.is_dirty();
+        if scene_dirty && !wm.damage.is_full_dirty() && !gdi.has_hw_cursor() {
+            // Preserve clean background pixels under the software cursor before partial DrawSpatialPanel/DrawText resets cursor_saved
+            if prev_cx >= 0 && prev_cy >= 0 {
+                wm.damage.mark_dirty(Rect {
+                    x: prev_cx,
+                    y: prev_cy,
+                    w: 14,
+                    h: 18,
+                });
+            }
+            if cx != prev_cx || cy != prev_cy {
+                wm.damage.mark_dirty(Rect {
+                    x: cx,
+                    y: cy,
+                    w: 14,
+                    h: 18,
+                });
+            }
         }
 
         let mut dirty_gdi_rect = None;
         let mut shadow_dirty = false;
         if scene_dirty {
-            // 2. Render scene into off-screen shadow_buffer first (no immediate VRAM flip)
+            // 2. Render damaged regions into off-screen shadow_buffer first (no immediate VRAM flip)
             chrono_pulse.record_frame(clock_ticks);
             compose_frame(
                 &canvas,
@@ -325,12 +346,17 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             let _ = sys_gpu_submit(ring_cap.handle);
             dirty_gdi_rect = prepare_gdi_shadow_pass(&mut gdi, wm, true);
             shadow_dirty = true;
-        } else if (cursor_moved || cursor_shape_changed) && !gdi.has_hw_cursor() {
+        } else if (cursor_moved || cursor_shape_changed || buttons_changed) && !gdi.has_hw_cursor() {
             // GOP software cursor fast path into shadow_buffer before VSync flip
+            let cursor_fill = if left_down {
+                personalize_ref().theme.accent
+            } else {
+                0xFFF8_FAFC
+            };
             canvas.push(AsutraGpuCommand::draw_cursor_shaped(
                 cx,
                 cy,
-                if left_down { 0xFF38_BDF8 } else { 0xFFF8_FAFC },
+                cursor_fill,
                 0xFF0F_172A,
                 cursor_shape,
             ));
@@ -338,8 +364,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             shadow_dirty = true;
         }
 
-        let poll_gdi_events = scene_dirty || (loop_idx % 60 == 0);
-        if shadow_dirty || cursor_moved || cursor_shape_changed || poll_gdi_events {
+        if shadow_dirty || (gdi.has_hw_cursor() && cursor_moved) {
             // 3. Wait for VSync before blitting damaged region / full frame to visible VRAM
             if shadow_dirty {
                 let _ = frame_pacer.wait_for_vsync(&mut gdi);
@@ -353,13 +378,15 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 frame_idx,
                 shadow_dirty,
                 cursor_moved || cursor_shape_changed,
-                poll_gdi_events,
+                scene_dirty,
             );
             if scene_dirty {
                 wm.damage.clear();
                 wm.drag_union_dirty = None;
                 frame_idx = frame_idx.wrapping_add(1);
             }
+        } else if loop_idx % 60 == 0 && gdi.is_available() {
+            gdi.subscribe_events();
         }
 
         prev_cx = cx;

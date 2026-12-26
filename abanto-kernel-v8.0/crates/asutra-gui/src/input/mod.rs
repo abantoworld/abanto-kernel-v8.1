@@ -304,6 +304,9 @@ pub fn process_input_frame(
                     WindowKind::Chrome => handle_chrome_key(fw, act, net_sock_cap),
                     _ => {}
                 }
+                if win_ref(fw).active {
+                    wm.damage.mark_dirty(WindowManager::padded_shadow_rect(win_ref(fw).rect));
+                }
             } else if act == KeyAction::Enter {
                 if let Some(ic_idx) = wm.selected_icon {
                     let action = wm.icons[ic_idx].action;
@@ -317,6 +320,9 @@ pub fn process_input_frame(
                     WindowKind::Terminal => handle_terminal_scroll(hit, ev.wheel),
                     WindowKind::Explorer => handle_explorer_scroll(hit, ev.wheel),
                     _ => {}
+                }
+                if win_ref(hit).active {
+                    wm.damage.mark_dirty(WindowManager::padded_shadow_rect(win_ref(hit).rect));
                 }
             }
         }
@@ -349,27 +355,47 @@ pub fn process_pointer_pulse(
     let h = wm.screen_h;
     let mut ui_changed = left_pressed || left_released || right_pressed || middle_pressed;
     if right_pressed {
+        if wm.context_menu_open {
+            wm.damage.mark_dirty(wm.context_menu_rect());
+        }
+        if wm.start_menu_open {
+            wm.damage.mark_dirty(wm.start_menu_rect());
+        }
         wm.start_menu_open = false;
-        wm.overview_open = false;
+        if wm.overview_open {
+            wm.overview_open = false;
+            wm.damage.mark_full();
+        }
         if cy >= TOPBAR_H && cy < h - DOCK_H {
             wm.context_menu_open = true;
             wm.context_menu_x = cx;
             wm.context_menu_y = cy;
+            wm.damage.mark_dirty(wm.context_menu_rect());
         } else {
             wm.context_menu_open = false;
         }
     }
 
     if middle_pressed {
-        wm.context_menu_open = false;
+        if wm.context_menu_open {
+            wm.damage.mark_dirty(wm.context_menu_rect());
+            wm.context_menu_open = false;
+        }
         if let Some(slot) = wm.hit_test_window(cx, cy) {
-            if win_ref(slot).rect.title_bar().contains(cx, cy) {
+            let r = win_ref(slot).rect;
+            if r.title_bar().contains(cx, cy) {
                 win_mut(slot).minimized = true;
+                wm.damage.mark_dirty(WindowManager::padded_shadow_rect(r));
+                wm.damage.mark_dirty(wm.topbar_rect());
+                wm.damage.mark_dirty(wm.dock_damage_rect());
             }
         }
     }
 
     if left_pressed {
+        if wm.context_menu_open {
+            wm.damage.mark_dirty(wm.context_menu_rect());
+        }
         if wm.context_menu_open && wm.context_menu_rect().contains(cx, cy) {
             handle_context_menu_click(wm, cx, cy, volume, mod_cap, net_sock_cap);
             wm.context_menu_open = false;
@@ -377,18 +403,28 @@ pub fn process_pointer_pulse(
             wm.context_menu_open = false;
             if cy < TOPBAR_H {
                 handle_topbar_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
+                wm.damage.mark_dirty(wm.topbar_rect());
             } else if cy >= h - DOCK_H {
                 handle_dock_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
+                wm.damage.mark_dirty(wm.dock_damage_rect());
             } else if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
+                wm.damage.mark_dirty(wm.start_menu_rect());
                 handle_start_menu_click(wm, cx, cy, volume, mod_cap, power_cap, net_sock_cap);
             } else if wm.overview_open {
                 handle_overview_click(wm, cx, cy);
             } else {
-                wm.start_menu_open = false;
+                if wm.start_menu_open {
+                    wm.damage.mark_dirty(wm.start_menu_rect());
+                    wm.start_menu_open = false;
+                }
                 if let Some(slot) = wm.hit_test_window(cx, cy) {
                     if !win_ref(slot).no_focus_steal {
+                        if let Some(old_ic) = wm.selected_icon {
+                            wm.damage.mark_dirty(wm.icons[old_ic].rect());
+                        }
                         wm.selected_icon = None;
                         wm.bring_to_front(slot);
+                        wm.damage.mark_dirty(wm.topbar_rect());
                     }
                     handle_window_press(
                         wm,
@@ -401,8 +437,17 @@ pub fn process_pointer_pulse(
                         net_sock_cap,
                         input_cap,
                     );
+                    if win_ref(slot).active {
+                        wm.damage.mark_dirty(WindowManager::padded_shadow_rect(win_ref(slot).rect));
+                    }
                 } else {
+                    if let Some(old_ic) = wm.selected_icon {
+                        wm.damage.mark_dirty(wm.icons[old_ic].rect());
+                    }
                     handle_desktop_icon_press(wm, cx, cy);
+                    if let Some(new_ic) = wm.selected_icon {
+                        wm.damage.mark_dirty(wm.icons[new_ic].rect());
+                    }
                 }
             }
         }
@@ -477,7 +522,7 @@ pub fn process_pointer_pulse(
                 w_mut.rect.x = new_x;
                 w_mut.rect.y = new_y;
                 let new_rect = w_mut.rect;
-                let u = old_rect.union(new_rect);
+                let u = WindowManager::padded_shadow_rect(old_rect.union(new_rect));
                 wm.drag_union_dirty = Some(match wm.drag_union_dirty {
                     Some(prev) => prev.union(u),
                     None => u,
@@ -518,13 +563,16 @@ pub fn process_pointer_pulse(
             if matches!(wm.resize_edge, ResizeEdge::Right | ResizeEdge::Corner) {
                 w_mut.rect.w = (orig.w + dx).clamp(MIN_WIN_W, (wa.w - orig.x).max(MIN_WIN_W));
             }
-                if matches!(wm.resize_edge, ResizeEdge::Bottom | ResizeEdge::Corner) {
-                    w_mut.rect.h = (orig.h + dy).clamp(MIN_WIN_H, (wa.y + wa.h - orig.y).max(MIN_WIN_H));
-                }
-                let new_rect = w_mut.rect;
-                wm.damage.mark_pair_dirty(old_rect, new_rect);
+            if matches!(wm.resize_edge, ResizeEdge::Bottom | ResizeEdge::Corner) {
+                w_mut.rect.h = (orig.h + dy).clamp(MIN_WIN_H, (wa.y + wa.h - orig.y).max(MIN_WIN_H));
             }
+            let new_rect = w_mut.rect;
+            wm.damage.mark_pair_dirty(
+                WindowManager::padded_shadow_rect(old_rect),
+                WindowManager::padded_shadow_rect(new_rect),
+            );
         }
+    }
 
     if left_released {
         if let Some(ic_idx) = wm.dragging_icon {
@@ -567,8 +615,11 @@ pub fn process_pointer_pulse(
         }
         if let Some(slot) = wm.dragging_win {
             if wm.snap_preview != SnapMode::None {
+                let preview_r = wm.snap_preview_rect(wm.snap_preview);
                 wm.apply_snap(slot, wm.snap_preview);
-                wm.damage.mark_full();
+                wm.damage.mark_dirty(preview_r);
+            } else if win_ref(slot).active {
+                wm.damage.mark_dirty(WindowManager::padded_shadow_rect(win_ref(slot).rect));
             }
             wm.dragging_win = None;
             wm.drag_locked_w = 0;
@@ -637,12 +688,15 @@ fn open_or_focus_dock_target(
     }
     let focused = wm.focused_window();
     if let Some(existing) = wm.find_window_by_dock_target(tgt) {
+        let old_rect = win_ref(existing).rect;
         if focused == Some(existing) && !win_ref(existing).minimized {
             win_mut(existing).minimized = true;
         } else {
             wm.bring_to_front(existing);
         }
-        wm.damage.mark_full();
+        wm.damage.mark_dirty(WindowManager::padded_shadow_rect(old_rect));
+        wm.damage.mark_dirty(wm.topbar_rect());
+        wm.damage.mark_dirty(wm.dock_damage_rect());
         return;
     }
     let act = match tgt {
@@ -703,15 +757,23 @@ fn handle_dock_press(
                 wm.damage.mark_full();
             } else if tgt == DockTarget::StartMenu {
                 wm.start_menu_open = !wm.start_menu_open;
-                wm.overview_open = false;
-                wm.damage.mark_full();
+                if wm.overview_open {
+                    wm.overview_open = false;
+                    wm.damage.mark_full();
+                } else {
+                    wm.damage.mark_dirty(wm.start_menu_rect());
+                    wm.damage.mark_dirty(wm.dock_damage_rect());
+                }
             } else {
                 open_or_focus_dock_target(wm, tgt, volume, mod_cap, net_sock_cap);
             }
             return;
         }
     }
-    wm.start_menu_open = false;
+    if wm.start_menu_open {
+        wm.damage.mark_dirty(wm.start_menu_rect());
+        wm.start_menu_open = false;
+    }
 }
 
 fn handle_overview_click(wm: &mut WindowManager, cx: i32, cy: i32) {
@@ -1133,5 +1195,56 @@ pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
         }
     }
     0
+}
+
+/// Maps any `compute_hover_target` ID back to a tightly scoped `Rect` for dirty-only redraws.
+pub fn hover_target_rect(wm: &WindowManager, target: u32) -> Option<Rect> {
+    if target == 0 {
+        return None;
+    }
+    let kind = target & 0xF000;
+    match kind {
+        0x1000 => Some(wm.context_menu_rect()),
+        0x2000 => {
+            let slot = ((target >> 4) & 0xFF) as usize;
+            if slot < MAX_WINDOWS && win_ref(slot).active {
+                Some(win_ref(slot).rect.title_bar())
+            } else {
+                None
+            }
+        }
+        0x3000 => {
+            let idx = (target & 0x0FFF) as usize;
+            if idx < wm.icons.len() {
+                Some(wm.icons[idx].rect())
+            } else {
+                None
+            }
+        }
+        0x4000 => match target {
+            0x4001 => Some(wm.topbar_overview_btn_rect()),
+            0x4002 => Some(wm.topbar_layout_btn_rect()),
+            0x4003 => Some(wm.topbar_personalize_btn_rect()),
+            0x4004 => Some(wm.topbar_kb_btn_rect()),
+            _ => Some(wm.topbar_rect()),
+        },
+        0x5000 => Some(wm.dock_damage_rect()),
+        0x6000 => {
+            let mut total = 0usize;
+            for i in 0..wm.z_count {
+                if win_ref(wm.z_order[i]).active {
+                    total += 1;
+                }
+            }
+            let idx = ((target & 0x0FFF) >> 1) as usize;
+            if idx < total {
+                Some(WindowManager::padded_shadow_rect(wm.overview_card_rect(idx, total)))
+            } else {
+                None
+            }
+        }
+        0x7000 => wm.focused_window().map(|s| win_ref(s).rect),
+        _ => None,
+    }
 }
 
