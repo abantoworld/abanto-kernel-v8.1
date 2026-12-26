@@ -5,6 +5,8 @@ use abanto_abi::module_lifecycle::PKG_KIND_AEP;
 use crate::compositor::GpuCanvas;
 use crate::core::{GuiVfsClient, LineFmt};
 use crate::layout::{Rect, TITLE_H};
+use crate::personalize::personalize_ref;
+use crate::surface_grant::composite_aep_surface_badge;
 use crate::widgets::{
     active_list_ref, catalog_list_ref, filter_matches, format_active_row, format_catalog_row,
 };
@@ -393,7 +395,7 @@ pub fn render_firefox_body(canvas: &GpuCanvas, win: &Window, volume: &GuiVfsClie
     canvas.text_fit(body.x + 16, addr_y + 7, body.w - 32, 0xFF93_C5FD, 1, url);
 
     let page_y = addr_y + 30;
-    canvas.panel(body.x + 8, page_y, body.w - 16, (body.h - 90).max(80), 0xFF0D_1628, 0xFF33_4155, 0, 6, 245);
+    canvas.panel(body.x + 8, page_y, body.w - 16, (body.h - 106).max(70), 0xFF0D_1628, 0xFF33_4155, 0, 6, 245);
     match win.app_page {
         1 => {
             canvas.text(body.x + 20, page_y + 16, 0xFF34_D399, 1, b"FIREFOX AEP8 SANDBOX STORAGE");
@@ -421,6 +423,7 @@ pub fn render_firefox_body(canvas: &GpuCanvas, win: &Window, volume: &GuiVfsClie
             canvas.text(body.x + 20, page_y + 70, 0xFF34_D399, 1, b"Zero-HW Sandbox: Heap + AFS AppData + AsutraRing");
         }
     }
+    composite_aep_surface_badge(canvas, win, body, personalize_ref().theme.accent);
     canvas.text_fit(body.x + 12, body.y + body.h - 18, body.w - 24, 0xFF38_BDF8, 1, win.status_bytes());
 }
 
@@ -498,5 +501,6 @@ pub fn render_external_aep_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
         1,
         b"Isolation: Zero-HW Ring-3 AEP8 (No MMIO/DMA/IRQ)",
     );
-    canvas.text_fit(body.x + 16, body.y + body.h - 20, body.w - 32, 0xFF38_BDF8, 1, win.status_bytes());
+    composite_aep_surface_badge(canvas, win, body, personalize_ref().theme.accent);
+    canvas.text_fit(body.x + 16, body.y + body.h - 18, body.w - 32, 0xFF38_BDF8, 1, win.status_bytes());
 }

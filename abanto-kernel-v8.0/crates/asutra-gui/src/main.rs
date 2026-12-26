@@ -14,11 +14,15 @@ mod animation;
 mod api;
 mod compositor;
 mod core;
+mod font8x8;
 mod input;
 mod layout;
+mod personalize;
 mod renderer;
+mod surface_grant;
 mod widgets;
 mod window;
+mod xml_ui;
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
 use abanto_abi::capability::{CapabilityKind, CapabilityToken};
@@ -35,7 +39,8 @@ use crate::animation::tick_window_animations;
 use crate::api::GdiClient;
 use crate::compositor::{
     build_flat_fill_shader, build_glass_sdf_shader, build_header_sdf_shader,
-    build_soft_glass_shader, prepare_gdi_shadow_pass, present_to_vram, FramePacer, GpuCanvas,
+    build_soft_glass_shader, prepare_gdi_shadow_pass, present_to_vram, ChronoPulse, FramePacer,
+    GpuCanvas,
 };
 use crate::core::GuiVfsClient;
 use crate::input::{
@@ -43,6 +48,7 @@ use crate::input::{
     process_pointer_pulse,
 };
 use crate::renderer::compose_frame;
+use crate::surface_grant::surface_grants_mut;
 use crate::widgets::refresh_adm_state;
 use crate::window::{WindowKind, WindowManager};
 
@@ -158,6 +164,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut volume = GuiVfsClient::new(fs_cap);
     let _ = volume.refresh_status();
     refresh_adm_state(mod_cap);
+    surface_grants_mut().sync_active_aep(&mut gdi);
 
     // Open initial APM Center window cleanly on desktop startup
     let _ = wm.spawn_window(WindowKind::ApmCenter, None, None);
@@ -178,6 +185,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut ipc_buf = [0u8; 64];
     let canvas = GpuCanvas::new(gpu_ring, ring_cap.handle, w, h);
     let mut frame_pacer = FramePacer::new(1);
+    let mut chrono_pulse = ChronoPulse::new(120);
 
     loop {
         let mut scene_dirty = force_full_redraw;
@@ -189,6 +197,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         if let Some(ipc) = ipc_cap {
             if sys_ipc_recv(ipc, &mut ipc_buf) > 0 {
                 refresh_adm_state(mod_cap);
+                surface_grants_mut().sync_active_aep(&mut gdi);
                 let _ = volume.refresh_status();
                 wm.damage.mark_full();
                 scene_dirty = true;
@@ -197,6 +206,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         // Throttle periodic ADM/VFS status refresh so it doesn't stall input/rendering
         if loop_idx > 0 && (loop_idx % 1000 == 0) {
             refresh_adm_state(mod_cap);
+            surface_grants_mut().sync_active_aep(&mut gdi);
             let _ = volume.refresh_status();
         }
 
@@ -299,6 +309,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         let mut shadow_dirty = false;
         if scene_dirty {
             // 2. Render scene into off-screen shadow_buffer first (no immediate VRAM flip)
+            chrono_pulse.record_frame(clock_ticks);
             compose_frame(
                 &canvas,
                 wm,
@@ -309,6 +320,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 cursor_shape,
                 clock_ticks,
                 frame_idx,
+                chrono_pulse.current_fps,
             );
             let _ = sys_gpu_submit(ring_cap.handle);
             dirty_gdi_rect = prepare_gdi_shadow_pass(&mut gdi, wm, true);

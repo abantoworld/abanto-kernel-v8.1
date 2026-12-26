@@ -9,7 +9,8 @@ use abanto_abi::gdi::{GdiRect, GDI_PRESENT_VSYNC};
 use abanto_abi::syscall::{sys_gpu_submit, sys_query_clock, sys_yield};
 
 use crate::api::GdiClient;
-use crate::layout::{Rect, TASKBAR_H};
+use crate::layout::{dock_container_rect, Rect, TOPBAR_H};
+use crate::personalize::personalize_ref;
 use crate::window::{win_ref, WindowManager, MAX_GUI_DAMAGE};
 
 /// Frosted Glass + Rounded SDF + Vertical Gradient + 1px Rim Border shader bytecode.
@@ -851,12 +852,13 @@ pub fn commit_gdi_compositor_pass(
                 h: dh,
             };
 
+            let theme = &personalize_ref().theme;
             gdi.begin_batch();
             if full_dirty {
-                gdi.push_clear(0xFF09_1D3A);
+                gdi.push_clear(theme.wallpaper_bot);
             } else {
                 // Atomic partial update: never trigger full-surface Clear on drag frames
-                gdi.push_fill_rect(dx0, dy0, dw, dh, 0xFF09_1D3A, 255);
+                gdi.push_fill_rect(dx0, dy0, dw, dh, theme.wallpaper_bot, 255);
             }
 
             let sky = Rect {
@@ -871,7 +873,7 @@ pub fn commit_gdi_compositor_pass(
                 let sx1 = (sky.x + sky.w).min(dx0 + dw);
                 let sy1 = (sky.y + sky.h).min(dy0 + dh);
                 if sx1 > sx0 && sy1 > sy0 {
-                    gdi.push_fill_rect(sx0, sy0, sx1 - sx0, sy1 - sy0, 0xFF0D_2E5C, 255);
+                    gdi.push_fill_rect(sx0, sy0, sx1 - sx0, sy1 - sy0, theme.wallpaper_top, 255);
                 }
             }
 
@@ -884,28 +886,41 @@ pub fn commit_gdi_compositor_pass(
                         win.rect.y,
                         win.rect.w,
                         win.rect.h,
-                        0xFF0E_213E,
-                        0xFF7D_D3FC,
-                        232,
+                        theme.window_bg,
+                        theme.window_border,
+                        theme.glass_alpha,
                     );
                 }
             }
 
-            let tb = Rect {
+            let topbar = Rect {
                 x: 0,
-                y: wm.screen_h - TASKBAR_H,
+                y: 0,
                 w: wm.screen_w,
-                h: TASKBAR_H,
+                h: TOPBAR_H,
             };
-            if tb.intersects(dirty_bounds) {
+            if topbar.intersects(dirty_bounds) {
                 gdi.push_border_rect(
-                    tb.x,
-                    tb.y,
-                    tb.w,
-                    tb.h,
-                    0xFF0C_223E,
-                    0xFF60_A5FA,
-                    234,
+                    topbar.x,
+                    topbar.y,
+                    topbar.w,
+                    topbar.h,
+                    theme.topbar_bg,
+                    theme.window_border_idle,
+                    236,
+                );
+            }
+
+            let dock = dock_container_rect(wm.screen_w, wm.screen_h);
+            if dock.intersects(dirty_bounds) {
+                gdi.push_border_rect(
+                    dock.x,
+                    dock.y,
+                    dock.w,
+                    dock.h,
+                    theme.dock_bg,
+                    theme.accent,
+                    236,
                 );
             }
 
@@ -955,6 +970,39 @@ impl FramePacer {
         }
         self.last_present_tick = now;
         now
+    }
+}
+
+/// Live `ChronoPulse` FPS counter for 60Hz VSync pacing telemetry (`#![no_std]`, zero heap).
+pub struct ChronoPulse {
+    ticks_per_sec: u64,
+    window_start_tick: u64,
+    frames_in_window: u32,
+    pub current_fps: u32,
+}
+
+impl ChronoPulse {
+    pub const fn new(ticks_per_sec: u64) -> Self {
+        Self {
+            ticks_per_sec: if ticks_per_sec == 0 { 120 } else { ticks_per_sec },
+            window_start_tick: 0,
+            frames_in_window: 0,
+            current_fps: 60,
+        }
+    }
+
+    pub fn record_frame(&mut self, clock_ticks: u64) {
+        if self.window_start_tick == 0 {
+            self.window_start_tick = clock_ticks;
+        }
+        self.frames_in_window = self.frames_in_window.saturating_add(1);
+        let elapsed = clock_ticks.saturating_sub(self.window_start_tick);
+        if elapsed >= self.ticks_per_sec {
+            let scaled = ((self.frames_in_window as u64) * self.ticks_per_sec) / elapsed.max(1);
+            self.current_fps = scaled.clamp(1, 240) as u32;
+            self.window_start_tick = clock_ticks;
+            self.frames_in_window = 0;
+        }
     }
 }
 
@@ -1037,11 +1085,12 @@ pub fn prepare_gdi_shadow_pass(
             h: dh,
         };
 
+        let theme = &personalize_ref().theme;
         gdi.begin_batch();
         if full_dirty {
-            gdi.push_clear(0xFF09_1D3A);
+            gdi.push_clear(theme.wallpaper_bot);
         } else {
-            gdi.push_fill_rect(dx0, dy0, dw, dh, 0xFF09_1D3A, 255);
+            gdi.push_fill_rect(dx0, dy0, dw, dh, theme.wallpaper_bot, 255);
         }
 
         let sky = Rect {
@@ -1056,7 +1105,7 @@ pub fn prepare_gdi_shadow_pass(
             let sx1 = (sky.x + sky.w).min(dx0 + dw);
             let sy1 = (sky.y + sky.h).min(dy0 + dh);
             if sx1 > sx0 && sy1 > sy0 {
-                gdi.push_fill_rect(sx0, sy0, sx1 - sx0, sy1 - sy0, 0xFF0D_2E5C, 255);
+                gdi.push_fill_rect(sx0, sy0, sx1 - sx0, sy1 - sy0, theme.wallpaper_top, 255);
             }
         }
 
@@ -1069,28 +1118,41 @@ pub fn prepare_gdi_shadow_pass(
                     win.rect.y,
                     win.rect.w,
                     win.rect.h,
-                    0xFF0E_213E,
-                    0xFF7D_D3FC,
-                    232,
+                    theme.window_bg,
+                    theme.window_border,
+                    theme.glass_alpha,
                 );
             }
         }
 
-        let tb = Rect {
+        let topbar = Rect {
             x: 0,
-            y: wm.screen_h - TASKBAR_H,
+            y: 0,
             w: wm.screen_w,
-            h: TASKBAR_H,
+            h: TOPBAR_H,
         };
-        if tb.intersects(dirty_bounds) {
+        if topbar.intersects(dirty_bounds) {
             gdi.push_border_rect(
-                tb.x,
-                tb.y,
-                tb.w,
-                tb.h,
-                0xFF0C_223E,
-                0xFF60_A5FA,
-                234,
+                topbar.x,
+                topbar.y,
+                topbar.w,
+                topbar.h,
+                theme.topbar_bg,
+                theme.window_border_idle,
+                236,
+            );
+        }
+
+        let dock = dock_container_rect(wm.screen_w, wm.screen_h);
+        if dock.intersects(dirty_bounds) {
+            gdi.push_border_rect(
+                dock.x,
+                dock.y,
+                dock.w,
+                dock.h,
+                theme.dock_bg,
+                theme.accent,
+                236,
             );
         }
 

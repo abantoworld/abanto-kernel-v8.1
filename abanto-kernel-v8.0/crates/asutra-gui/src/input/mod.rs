@@ -12,12 +12,16 @@ use abanto_abi::module_lifecycle::{
 use core::sync::atomic::Ordering;
 
 use crate::core::GuiVfsClient;
-use crate::layout::{Rect, MIN_WIN_H, MIN_WIN_W, TASKBAR_H, TITLE_H};
+use crate::layout::{
+    DockTarget, Rect, DOCK_H, DOCK_ITEMS, MAX_DOCK_ITEMS, MIN_WIN_H, MIN_WIN_W, TITLE_H,
+    TOPBAR_H,
+};
+use crate::personalize::handle_personalize_click;
 use crate::widgets::{
     dispatch_power_action, handle_aep_window_click, handle_apm_click, handle_chrome_click,
     handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_osk_click,
-    handle_terminal_key, handle_terminal_scroll, launch_chrome_window, launch_explorer_at,
-    launch_icon_action, refresh_adm_state,
+    handle_terminal_key, handle_terminal_scroll, launch_explorer_at, launch_icon_action,
+    refresh_adm_state,
 };
 use crate::window::{
     win_mut, win_ref, IconAction, InteractionState, LayoutMode, ResizeEdge, SnapMode, WindowKind,
@@ -278,9 +282,11 @@ pub fn process_input_frame(
         if ev.kind == InputEventKind::KeyPress as u16 {
             ui_changed = true;
             let act = decode_key_event(ev);
-            if act == KeyAction::Escape && (wm.context_menu_open || wm.start_menu_open) {
+            if act == KeyAction::Escape && (wm.context_menu_open || wm.start_menu_open || wm.overview_open) {
                 wm.context_menu_open = false;
                 wm.start_menu_open = false;
+                wm.overview_open = false;
+                wm.damage.mark_full();
                 continue;
             }
             if let Some(fw) = wm.focused_window() {
@@ -344,7 +350,8 @@ pub fn process_pointer_pulse(
     let mut ui_changed = left_pressed || left_released || right_pressed || middle_pressed;
     if right_pressed {
         wm.start_menu_open = false;
-        if cy < h - TASKBAR_H {
+        wm.overview_open = false;
+        if cy >= TOPBAR_H && cy < h - DOCK_H {
             wm.context_menu_open = true;
             wm.context_menu_x = cx;
             wm.context_menu_y = cy;
@@ -368,10 +375,14 @@ pub fn process_pointer_pulse(
             wm.context_menu_open = false;
         } else {
             wm.context_menu_open = false;
-            if cy >= h - TASKBAR_H {
-                handle_taskbar_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
+            if cy < TOPBAR_H {
+                handle_topbar_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
+            } else if cy >= h - DOCK_H {
+                handle_dock_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
             } else if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
                 handle_start_menu_click(wm, cx, cy, volume, mod_cap, power_cap, net_sock_cap);
+            } else if wm.overview_open {
+                handle_overview_click(wm, cx, cy);
             } else {
                 wm.start_menu_open = false;
                 if let Some(slot) = wm.hit_test_window(cx, cy) {
@@ -403,9 +414,10 @@ pub fn process_pointer_pulse(
                 && ((cx - wm.icon_press_cx).abs() > 4 || (cy - wm.icon_press_cy).abs() > 4)
             {
                 wm.icon_moved = true;
+                let wa = wm.work_area();
                 let ghost = Rect {
                     x: (cx - 12).clamp(0, (wm.screen_w - 116).max(0)),
-                    y: (cy - 12).clamp(0, (wm.screen_h - TASKBAR_H - 36).max(0)),
+                    y: (cy - 12).clamp(wa.y, (wa.y + wa.h - 36).max(wa.y)),
                     w: 116,
                     h: 32,
                 };
@@ -421,7 +433,7 @@ pub fn process_pointer_pulse(
                 let wa = wm.work_area();
                 let old_ghost = wm.drag_payload.ghost_rect;
                 let gx = (cx + 10).clamp(4, (wa.w - old_ghost.w - 4).max(4));
-                let gy = (cy + 8).clamp(4, (wa.h - old_ghost.h - 4).max(4));
+                let gy = (cy + 8).clamp(wa.y + 4, (wa.y + wa.h - old_ghost.h - 4).max(wa.y + 4));
                 let target_id = wm.hit_test_window(cx, cy).map(|s| win_ref(s).id).unwrap_or(0);
                 wm.drag_payload.update_ghost(gx, gy, target_id);
                 wm.damage.mark_pair_dirty(old_ghost, wm.drag_payload.ghost_rect);
@@ -454,7 +466,7 @@ pub fn process_pointer_pulse(
             let min_x = -(ww - 48).max(0);
             let max_x = (wa.w - 48).max(min_x);
             let new_x = (cx - wm.win_drag_off_x).clamp(min_x, max_x);
-            let new_y = (cy - wm.win_drag_off_y).clamp(0, (wa.h - 32).max(0));
+            let new_y = (cy - wm.win_drag_off_y).clamp(wa.y, (wa.y + wa.h - 32).max(wa.y));
             // 1px movement dead-zone using coalesced pointer delta: skip redundant damage & redraws
             if (total_dx != 0 || total_dy != 0 || left_pressed)
                 && (new_x != old_rect.x
@@ -474,7 +486,7 @@ pub fn process_pointer_pulse(
                 ui_changed = true;
             }
 
-            let next_snap = if cy <= 4 {
+            let next_snap = if cy <= wa.y + 4 {
                 SnapMode::Top
             } else if cx <= 8 {
                 SnapMode::Left
@@ -506,13 +518,13 @@ pub fn process_pointer_pulse(
             if matches!(wm.resize_edge, ResizeEdge::Right | ResizeEdge::Corner) {
                 w_mut.rect.w = (orig.w + dx).clamp(MIN_WIN_W, (wa.w - orig.x).max(MIN_WIN_W));
             }
-            if matches!(wm.resize_edge, ResizeEdge::Bottom | ResizeEdge::Corner) {
-                w_mut.rect.h = (orig.h + dy).clamp(MIN_WIN_H, (wa.h - orig.y).max(MIN_WIN_H));
+                if matches!(wm.resize_edge, ResizeEdge::Bottom | ResizeEdge::Corner) {
+                    w_mut.rect.h = (orig.h + dy).clamp(MIN_WIN_H, (wa.y + wa.h - orig.y).max(MIN_WIN_H));
+                }
+                let new_rect = w_mut.rect;
+                wm.damage.mark_pair_dirty(old_rect, new_rect);
             }
-            let new_rect = w_mut.rect;
-            wm.damage.mark_pair_dirty(old_rect, new_rect);
         }
-    }
 
     if left_released {
         if let Some(ic_idx) = wm.dragging_icon {
@@ -544,7 +556,7 @@ pub fn process_pointer_pulse(
                     let wa = wm.work_area();
                     let old_icon = wm.icons[ic_idx].rect();
                     wm.icons[ic_idx].x = (cx - wm.icon_drag_off_x).clamp(4, (wa.w - 88).max(4));
-                    wm.icons[ic_idx].y = (cy - wm.icon_drag_off_y).clamp(4, (wa.h - 76).max(4));
+                    wm.icons[ic_idx].y = (cy - wm.icon_drag_off_y).clamp(wa.y + 4, (wa.y + wa.h - 76).max(wa.y + 4));
                     let new_icon = wm.icons[ic_idx].rect();
                     wm.damage.mark_pair_dirty(old_icon, new_icon);
                     wm.damage.mark_dirty(ghost_rect);
@@ -598,7 +610,55 @@ pub fn sample_pointer_state(
     }
 }
 
-fn handle_taskbar_press(
+fn open_or_focus_dock_target(
+    wm: &mut WindowManager,
+    tgt: DockTarget,
+    volume: &mut GuiVfsClient,
+    mod_cap: Option<u64>,
+    net_sock_cap: Option<u64>,
+) {
+    wm.start_menu_open = false;
+    wm.overview_open = false;
+    match tgt {
+        DockTarget::Overview => {
+            wm.overview_open = true;
+            wm.damage.mark_full();
+            return;
+        }
+        DockTarget::StartMenu => {
+            wm.start_menu_open = true;
+            return;
+        }
+        DockTarget::Keyboard => {
+            launch_icon_action(wm, IconAction::Keyboard, volume, mod_cap, net_sock_cap);
+            return;
+        }
+        _ => {}
+    }
+    let focused = wm.focused_window();
+    if let Some(existing) = wm.find_window_by_dock_target(tgt) {
+        if focused == Some(existing) && !win_ref(existing).minimized {
+            win_mut(existing).minimized = true;
+        } else {
+            wm.bring_to_front(existing);
+        }
+        wm.damage.mark_full();
+        return;
+    }
+    let act = match tgt {
+        DockTarget::Explorer => IconAction::Explorer,
+        DockTarget::Terminal => IconAction::Terminal,
+        DockTarget::ApmCenter => IconAction::ApmCenter,
+        DockTarget::Chrome => IconAction::Chrome,
+        DockTarget::Firefox => IconAction::Firefox,
+        DockTarget::VideoPlayer => IconAction::VideoPlayer,
+        DockTarget::Personalize => IconAction::Personalize,
+        DockTarget::Overview | DockTarget::StartMenu | DockTarget::Keyboard => return,
+    };
+    launch_icon_action(wm, act, volume, mod_cap, net_sock_cap);
+}
+
+fn handle_topbar_press(
     wm: &mut WindowManager,
     cx: i32,
     cy: i32,
@@ -606,52 +666,85 @@ fn handle_taskbar_press(
     mod_cap: Option<u64>,
     net_sock_cap: Option<u64>,
 ) {
-    if wm.taskbar_start_orb_rect().contains(cx, cy) {
-        wm.start_menu_open = !wm.start_menu_open;
-        return;
-    }
-    if wm.taskbar_chrome_dock_rect().contains(cx, cy) {
+    if wm.topbar_overview_btn_rect().contains(cx, cy) {
+        wm.overview_open = !wm.overview_open;
         wm.start_menu_open = false;
-        launch_chrome_window(wm, b"https://abanto.local/", volume, mod_cap, net_sock_cap);
+        wm.damage.mark_full();
         return;
     }
-    if wm.taskbar_kb_rect().contains(cx, cy) {
+    if wm.topbar_layout_btn_rect().contains(cx, cy) {
+        wm.toggle_layout_mode();
+        return;
+    }
+    if wm.topbar_personalize_btn_rect().contains(cx, cy) {
+        open_or_focus_dock_target(wm, DockTarget::Personalize, volume, mod_cap, net_sock_cap);
+        return;
+    }
+    if wm.topbar_kb_btn_rect().contains(cx, cy) {
         wm.start_menu_open = false;
         launch_icon_action(wm, IconAction::Keyboard, volume, mod_cap, net_sock_cap);
-        return;
     }
-    if wm.taskbar_show_desktop_rect().contains(cx, cy) {
-        wm.toggle_show_desktop();
-        return;
-    }
+}
 
-    let focused = wm.focused_window();
-    let mut total = 0usize;
-    for i in 0..wm.z_count {
-        if win_ref(wm.z_order[i]).active {
-            total += 1;
-        }
-    }
-
-    let mut vis_i = 0usize;
-    for slot in 0..MAX_WINDOWS {
-        let win = win_ref(slot);
-        if !win.active {
-            continue;
-        }
-        let br = wm.taskbar_button_rect(vis_i, total);
-        vis_i += 1;
-        if br.contains(cx, cy) {
-            wm.start_menu_open = false;
-            if focused == Some(slot) && !win.minimized {
-                win_mut(slot).minimized = true;
+fn handle_dock_press(
+    wm: &mut WindowManager,
+    cx: i32,
+    cy: i32,
+    volume: &mut GuiVfsClient,
+    mod_cap: Option<u64>,
+    net_sock_cap: Option<u64>,
+) {
+    for i in 0..MAX_DOCK_ITEMS {
+        if wm.dock_slot_rect(i).contains(cx, cy) {
+            let tgt = DOCK_ITEMS[i].target;
+            if tgt == DockTarget::Overview {
+                wm.overview_open = !wm.overview_open;
+                wm.start_menu_open = false;
+                wm.damage.mark_full();
+            } else if tgt == DockTarget::StartMenu {
+                wm.start_menu_open = !wm.start_menu_open;
+                wm.overview_open = false;
+                wm.damage.mark_full();
             } else {
-                wm.bring_to_front(slot);
+                open_or_focus_dock_target(wm, tgt, volume, mod_cap, net_sock_cap);
             }
             return;
         }
     }
     wm.start_menu_open = false;
+}
+
+fn handle_overview_click(wm: &mut WindowManager, cx: i32, cy: i32) {
+    let mut active_slots = [0usize; MAX_WINDOWS];
+    let mut total = 0usize;
+    for i in (0..wm.z_count).rev() {
+        let slot = wm.z_order[i];
+        if win_ref(slot).active {
+            active_slots[total] = slot;
+            total += 1;
+        }
+    }
+    for idx in 0..total {
+        let slot = active_slots[idx];
+        let card = wm.overview_card_rect(idx, total);
+        if WindowManager::overview_card_close_rect(card).contains(cx, cy) {
+            wm.close_window(slot);
+            if total <= 1 {
+                wm.overview_open = false;
+            }
+            wm.damage.mark_full();
+            return;
+        }
+        if card.contains(cx, cy) {
+            win_mut(slot).minimized = false;
+            wm.bring_to_front(slot);
+            wm.overview_open = false;
+            wm.damage.mark_full();
+            return;
+        }
+    }
+    wm.overview_open = false;
+    wm.damage.mark_full();
 }
 
 fn handle_start_menu_click(
@@ -673,7 +766,7 @@ fn handle_start_menu_click(
         IconAction::Keyboard,
         IconAction::Firefox,
         IconAction::VideoPlayer,
-        IconAction::DeviceManager,
+        IconAction::Personalize,
     ];
     for (i, &act) in actions.iter().enumerate() {
         let ay = sm.y + 40 + (i as i32) * 42;
@@ -812,6 +905,7 @@ fn handle_window_press(
         WindowKind::Firefox | WindowKind::VideoPlayer => {
             handle_aep_window_click(slot, cx, cy, volume)
         }
+        WindowKind::Personalize => handle_personalize_click(slot, wm, cx, cy),
         _ => {}
     }
 }
@@ -856,11 +950,15 @@ fn handle_context_menu_click(
             launch_icon_action(wm, IconAction::ApmCenter, volume, mod_cap, net_sock_cap);
         }
         3 => {
-            let _ = volume.refresh_status();
-            refresh_adm_state(mod_cap);
+            launch_icon_action(wm, IconAction::Personalize, volume, mod_cap, net_sock_cap);
         }
         4 => {
-            wm.start_menu_open = !wm.start_menu_open;
+            wm.overview_open = !wm.overview_open;
+            wm.damage.mark_full();
+        }
+        5 => {
+            let _ = volume.refresh_status();
+            refresh_adm_state(mod_cap);
         }
         _ => {}
     }
@@ -883,34 +981,40 @@ pub fn compute_cursor_shape(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
     if wm.context_menu_open && wm.context_menu_rect().contains(cx, cy) {
         return 1;
     }
-    if cy >= wm.screen_h - TASKBAR_H {
-        if wm.taskbar_start_orb_rect().contains(cx, cy)
-            || wm.taskbar_chrome_dock_rect().contains(cx, cy)
-            || wm.taskbar_kb_rect().contains(cx, cy)
-            || wm.taskbar_show_desktop_rect().contains(cx, cy)
+    if cy < TOPBAR_H {
+        if wm.topbar_overview_btn_rect().contains(cx, cy)
+            || wm.topbar_layout_btn_rect().contains(cx, cy)
+            || wm.topbar_personalize_btn_rect().contains(cx, cy)
+            || wm.topbar_kb_btn_rect().contains(cx, cy)
         {
             return 1;
         }
+        return 0;
+    }
+    if cy >= wm.screen_h - DOCK_H {
+        for i in 0..MAX_DOCK_ITEMS {
+            if wm.dock_slot_rect(i).contains(cx, cy) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
+        return 1;
+    }
+    if wm.overview_open {
         let mut total = 0usize;
         for i in 0..wm.z_count {
             if win_ref(wm.z_order[i]).active {
                 total += 1;
             }
         }
-        let mut vis_i = 0usize;
-        for slot in 0..MAX_WINDOWS {
-            if !win_ref(slot).active {
-                continue;
-            }
-            if wm.taskbar_button_rect(vis_i, total).contains(cx, cy) {
+        for idx in 0..total {
+            if wm.overview_card_rect(idx, total).contains(cx, cy) {
                 return 1;
             }
-            vis_i += 1;
         }
         return 0;
-    }
-    if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
-        return 1;
     }
     if let Some(slot) = wm.hit_test_window(cx, cy) {
         let w = win_ref(slot);
@@ -948,7 +1052,7 @@ pub fn compute_cursor_shape(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
     0
 }
 
-/// Returns a compact unique ID for the hovered icon, window button, or context menu row (`0` if none).
+/// Returns a compact unique ID for the hovered UI target (`0` if none).
 pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
     if wm.context_menu_open {
         let cm = wm.context_menu_rect();
@@ -956,15 +1060,57 @@ pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
             let rel_y = cy - (cm.y + 8);
             if rel_y >= 0 {
                 let row = rel_y / 24;
-                if row < 5 {
+                if row < 6 {
                     return 0x1000 | (row as u32);
                 }
             }
             return 0x10FF;
         }
     }
+    if cy < TOPBAR_H {
+        if wm.topbar_overview_btn_rect().contains(cx, cy) {
+            return 0x4001;
+        }
+        if wm.topbar_layout_btn_rect().contains(cx, cy) {
+            return 0x4002;
+        }
+        if wm.topbar_personalize_btn_rect().contains(cx, cy) {
+            return 0x4003;
+        }
+        if wm.topbar_kb_btn_rect().contains(cx, cy) {
+            return 0x4004;
+        }
+        return 0;
+    }
+    if cy >= wm.screen_h - DOCK_H {
+        for i in 0..MAX_DOCK_ITEMS {
+            if wm.dock_slot_rect(i).contains(cx, cy) {
+                return 0x5000 | (i as u32);
+            }
+        }
+        return 0;
+    }
+    if wm.overview_open {
+        let mut total = 0usize;
+        for i in 0..wm.z_count {
+            if win_ref(wm.z_order[i]).active {
+                total += 1;
+            }
+        }
+        for idx in 0..total {
+            let card = wm.overview_card_rect(idx, total);
+            if WindowManager::overview_card_close_rect(card).contains(cx, cy) {
+                return 0x6000 | ((idx as u32) << 1) | 1;
+            }
+            if card.contains(cx, cy) {
+                return 0x6000 | ((idx as u32) << 1);
+            }
+        }
+        return 0;
+    }
     if let Some(slot) = wm.hit_test_window(cx, cy) {
-        let r = win_ref(slot).rect;
+        let w = win_ref(slot);
+        let r = w.rect;
         if r.btn_min().contains(cx, cy) {
             return 0x2000 | ((slot as u32) << 4) | 1;
         }
@@ -973,6 +1119,11 @@ pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
         }
         if r.btn_close().contains(cx, cy) {
             return 0x2000 | ((slot as u32) << 4) | 3;
+        }
+        if w.kind == WindowKind::Personalize && cy >= r.y + TITLE_H {
+            let qx = ((cx - r.x).max(0) / 14) as u32;
+            let qy = ((cy - r.y).max(0) / 10) as u32;
+            return 0x7000 | ((qy & 0x3F) << 6) | (qx & 0x3F);
         }
         return 0;
     }

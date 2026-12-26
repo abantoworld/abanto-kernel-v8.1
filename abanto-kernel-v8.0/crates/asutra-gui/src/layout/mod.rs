@@ -1,9 +1,77 @@
 //! Geometric Layout Primitives & Responsive Widget Coordinates (`#![no_std]`)
 
-pub const TASKBAR_H: i32 = 42;
+pub const TOPBAR_H: i32 = 30;
+pub const DOCK_H: i32 = 56;
+pub const TASKBAR_H: i32 = DOCK_H;
 pub const TITLE_H: i32 = 30;
 pub const MIN_WIN_W: i32 = 300;
 pub const MIN_WIN_H: i32 = 200;
+pub const MAX_DOCK_ITEMS: usize = 10;
+pub const CORNER_RADIUS_DEFAULT: u8 = 10;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum DockTarget {
+    Overview,
+    StartMenu,
+    Explorer,
+    Terminal,
+    ApmCenter,
+    Chrome,
+    Firefox,
+    VideoPlayer,
+    Keyboard,
+    Personalize,
+}
+
+#[derive(Copy, Clone)]
+pub struct DockItem {
+    pub target: DockTarget,
+    pub badge: &'static [u8],
+    pub label: &'static [u8],
+    pub fill: u32,
+    pub accent: u32,
+}
+
+pub const DOCK_ITEMS: [DockItem; MAX_DOCK_ITEMS] = [
+    DockItem { target: DockTarget::Overview, badge: b"ACT", label: b"Overview", fill: 0xFF1E_40AF, accent: 0xFF38_BDF8 },
+    DockItem { target: DockTarget::StartMenu, badge: b"APP", label: b"Apps", fill: 0xFF03_69A1, accent: 0xFF7D_D3FC },
+    DockItem { target: DockTarget::Explorer, badge: b"FS", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
+    DockItem { target: DockTarget::Terminal, badge: b">_", label: b"Term", fill: 0xFF0F_172A, accent: 0xFF38_BDF8 },
+    DockItem { target: DockTarget::ApmCenter, badge: b"APM", label: b"APM", fill: 0xFF06_5F46, accent: 0xFF34_D399 },
+    DockItem { target: DockTarget::Chrome, badge: b"CHR", label: b"Chrome", fill: 0xFF1D_4ED8, accent: 0xFFFA_CC15 },
+    DockItem { target: DockTarget::Firefox, badge: b"FF", label: b"Firefox", fill: 0xFF9A_3412, accent: 0xFFFB_923C },
+    DockItem { target: DockTarget::VideoPlayer, badge: b"VID", label: b"Video", fill: 0xFF5B_21B6, accent: 0xFFA7_8BFA },
+    DockItem { target: DockTarget::Keyboard, badge: b"KB", label: b"Keys", fill: 0xFF1E_293B, accent: 0xFF93_C5FD },
+    DockItem { target: DockTarget::Personalize, badge: b"CFG", label: b"Themes", fill: 0xFF0F_766E, accent: 0xFF2D_D4BF },
+];
+
+#[inline]
+pub fn dock_container_rect(screen_w: i32, screen_h: i32) -> Rect {
+    let slot_step = 44i32;
+    let pad = 16i32;
+    let dock_w = ((MAX_DOCK_ITEMS as i32) * slot_step + pad).min((screen_w - 24).max(280));
+    Rect {
+        x: ((screen_w - dock_w) / 2).max(12),
+        y: screen_h - DOCK_H + 4,
+        w: dock_w,
+        h: DOCK_H - 8,
+    }
+}
+
+#[inline]
+pub fn dock_item_rect(screen_w: i32, screen_h: i32, idx: usize) -> Rect {
+    let cont = dock_container_rect(screen_w, screen_h);
+    let inner_w = (cont.w - 16).max(100);
+    let step = (inner_w / (MAX_DOCK_ITEMS as i32)).max(24);
+    let icon_w = (step - 6).clamp(20, 38);
+    let x_pad = (cont.w - step * (MAX_DOCK_ITEMS as i32)) / 2;
+    Rect {
+        x: cont.x + x_pad + (idx as i32) * step + (step - icon_w) / 2,
+        y: cont.y + 5,
+        w: icon_w,
+        h: 34,
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct Rect {

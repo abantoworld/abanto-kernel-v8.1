@@ -5,7 +5,10 @@
 //! border resizing, draggable desktop icons, Aero Glass taskbar, and Abanto Start Menu.
 
 use crate::core::LineFmt;
-use crate::layout::{osk_window_dims, Rect, MIN_WIN_H, MIN_WIN_W, TASKBAR_H};
+use crate::layout::{
+    dock_container_rect, dock_item_rect, osk_window_dims, DockTarget, Rect, DOCK_H, DOCK_ITEMS,
+    MAX_DOCK_ITEMS, MIN_WIN_H, MIN_WIN_W, TOPBAR_H,
+};
 use crate::widgets::osk_ref;
 
 pub const MAX_WINDOWS: usize = 128;
@@ -24,6 +27,7 @@ pub enum WindowKind {
     Chrome,
     Keyboard,
     ExternalAep,
+    Personalize,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -520,6 +524,7 @@ pub enum IconAction {
     Firefox,
     VideoPlayer,
     UsersFolder,
+    Personalize,
 }
 
 #[derive(Copy, Clone)]
@@ -624,6 +629,7 @@ pub struct WindowManager {
     pub last_title_click_x: i32,
     pub last_title_click_y: i32,
     pub start_menu_open: bool,
+    pub overview_open: bool,
     pub context_menu_open: bool,
     pub context_menu_x: i32,
     pub context_menu_y: i32,
@@ -991,14 +997,14 @@ impl WindowManager {
             z_order: [0; MAX_WINDOWS],
             z_count: 0,
             icons: [
-                DesktopIcon::make(IconAction::Explorer, 22, 22, b"FS", b"Explorer", 0xFF1D_4ED8, 0xFF60_A5FA),
-                DesktopIcon::make(IconAction::Terminal, 22, 108, b">_", b"Terminal", 0xFF0F_172A, 0xFF38_BDF8),
-                DesktopIcon::make(IconAction::ApmCenter, 22, 194, b"APM", b"APM Center", 0xFF06_5F46, 0xFF34_D399),
-                DesktopIcon::make(IconAction::DeviceManager, 22, 280, b"DEV", b"Device Mgr", 0xFF1E_3A8A, 0xFF2D_D4BF),
-                DesktopIcon::make(IconAction::Chrome, 118, 22, b"CHR", b"Chrome", 0xFF1D_4ED8, 0xFFFACC15),
-                DesktopIcon::make(IconAction::Firefox, 118, 108, b"FF", b"Firefox", 0xFF9A_3412, 0xFFFB_923C),
-                DesktopIcon::make(IconAction::VideoPlayer, 118, 194, b"VID", b"VideoPlay", 0xFF5B_21B6, 0xFFA7_8BFA),
-                DesktopIcon::make(IconAction::UsersFolder, 118, 280, b"USR", b"abanto://", 0xFF0E_7490, 0xFF67_E8F9),
+                DesktopIcon::make(IconAction::Explorer, 22, TOPBAR_H + 16, b"FS", b"Explorer", 0xFF1D_4ED8, 0xFF60_A5FA),
+                DesktopIcon::make(IconAction::Terminal, 22, TOPBAR_H + 102, b">_", b"Terminal", 0xFF0F_172A, 0xFF38_BDF8),
+                DesktopIcon::make(IconAction::ApmCenter, 22, TOPBAR_H + 188, b"APM", b"APM Center", 0xFF06_5F46, 0xFF34_D399),
+                DesktopIcon::make(IconAction::DeviceManager, 22, TOPBAR_H + 274, b"DEV", b"Device Mgr", 0xFF1E_3A8A, 0xFF2D_D4BF),
+                DesktopIcon::make(IconAction::Chrome, 118, TOPBAR_H + 16, b"CHR", b"Chrome", 0xFF1D_4ED8, 0xFFFACC15),
+                DesktopIcon::make(IconAction::Firefox, 118, TOPBAR_H + 102, b"FF", b"Firefox", 0xFF9A_3412, 0xFFFB_923C),
+                DesktopIcon::make(IconAction::VideoPlayer, 118, TOPBAR_H + 188, b"VID", b"VideoPlay", 0xFF5B_21B6, 0xFFA7_8BFA),
+                DesktopIcon::make(IconAction::Personalize, 118, TOPBAR_H + 274, b"CFG", b"Themes", 0xFF0F_766E, 0xFF2D_D4BF),
             ],
             selected_icon: None,
             dragging_icon: None,
@@ -1028,6 +1034,7 @@ impl WindowManager {
             last_title_click_x: 0,
             last_title_click_y: 0,
             start_menu_open: false,
+            overview_open: false,
             context_menu_open: false,
             context_menu_x: 0,
             context_menu_y: 0,
@@ -1043,19 +1050,19 @@ impl WindowManager {
 
     pub fn context_menu_rect(&self) -> Rect {
         let wa = self.work_area();
-        let cw = 172;
-        let ch = 136;
+        let cw = 180;
+        let ch = 158;
         let x = self.context_menu_x.clamp(4, (wa.w - cw - 4).max(4));
-        let y = self.context_menu_y.clamp(4, (wa.h - ch - 4).max(4));
+        let y = self.context_menu_y.clamp(wa.y + 4, (wa.y + wa.h - ch - 4).max(wa.y + 4));
         Rect { x, y, w: cw, h: ch }
     }
 
     pub fn work_area(&self) -> Rect {
         Rect {
             x: 0,
-            y: 0,
+            y: TOPBAR_H,
             w: self.screen_w,
-            h: (self.screen_h - TASKBAR_H).max(240),
+            h: (self.screen_h - TOPBAR_H - DOCK_H).max(240),
         }
     }
 
@@ -1151,19 +1158,20 @@ impl WindowManager {
             WindowKind::Keyboard => osk_window_dims(osk_ref().size),
             WindowKind::VideoPlayer => (440, 300),
             WindowKind::ExternalAep => (420, 270),
+            WindowKind::Personalize => ((wa.w - 200).clamp(460, 580), (wa.h - 80).clamp(350, 420)),
         };
 
         let (x, y) = if kind == WindowKind::Keyboard {
             (
                 ((wa.w - base_w) / 2).max(8),
-                (wa.h - base_h - 10).max(16),
+                (wa.y + wa.h - base_h - 10).max(wa.y + 8),
             )
         } else {
             let step = self.cascade_step;
             self.cascade_step = (self.cascade_step + 1) % 10;
             let max_x = (wa.w - base_w - 20).max(40);
-            let max_y = (wa.h - base_h - 20).max(20);
-            ((150 + step * 26).min(max_x), (28 + step * 24).min(max_y))
+            let max_y = (wa.y + wa.h - base_h - 14).max(wa.y + 12);
+            ((150 + step * 26).min(max_x), (wa.y + 16 + step * 24).min(max_y))
         };
 
         let w = win_mut(slot);
@@ -1259,6 +1267,13 @@ impl WindowManager {
                 tf.push_str(" [AEP8]");
                 w.set_status(b"Running inside Zero-HW Ring-3 AEP8 Sandbox");
             }
+            WindowKind::Personalize => {
+                w.set_app_info(b"personalize", b"abanto://system/personalize.xml");
+                tf.push_str("Asutra Personalize #");
+                tf.push_u64(id as u64);
+                tf.push_str(" [XML Themes]");
+                w.set_status(b"Switch COSMIC / LIGHT / NEON / EMERALD themes, Auto-Tile, Glass & Radius");
+            }
         }
         w.set_title(tf.as_bytes());
 
@@ -1276,6 +1291,7 @@ impl WindowManager {
             self.z_count += 1;
         }
         self.start_menu_open = false;
+        self.overview_open = false;
         self.show_desktop_active = false;
         self.damage.mark_dirty(win_ref(slot).rect);
         if self.layout_mode == LayoutMode::AutoTile {
@@ -1358,8 +1374,8 @@ impl WindowManager {
             }
             SnapMode::Left => {
                 w.rect = Rect {
-                    x: 0,
-                    y: 0,
+                    x: wa.x,
+                    y: wa.y,
                     w: half_w,
                     h: wa.h,
                 };
@@ -1368,8 +1384,8 @@ impl WindowManager {
             }
             SnapMode::Right => {
                 w.rect = Rect {
-                    x: half_w,
-                    y: 0,
+                    x: wa.x + half_w,
+                    y: wa.y,
                     w: wa.w - half_w,
                     h: wa.h,
                 };
@@ -1389,20 +1405,38 @@ impl WindowManager {
         }
     }
 
+    pub fn toggle_layout_mode(&mut self) {
+        if self.layout_mode == LayoutMode::AutoTile {
+            self.layout_mode = LayoutMode::Floating;
+        } else {
+            self.layout_mode = LayoutMode::AutoTile;
+            for i in 0..self.z_count {
+                let slot = self.z_order[i];
+                let w = win_mut(slot);
+                if w.active && !w.minimized && w.kind != WindowKind::Keyboard {
+                    w.maximized = false;
+                    w.snap = SnapMode::None;
+                }
+            }
+            self.apply_auto_tile();
+        }
+        self.damage.mark_full();
+    }
+
     #[inline]
     pub fn snap_preview_rect(&self, mode: SnapMode) -> Rect {
         let wa = self.work_area();
         match mode {
             SnapMode::Top => wa,
             SnapMode::Left => Rect {
-                x: 0,
-                y: 0,
+                x: wa.x,
+                y: wa.y,
                 w: wa.w / 2,
                 h: wa.h,
             },
             SnapMode::Right => Rect {
-                x: wa.w / 2,
-                y: 0,
+                x: wa.x + wa.w / 2,
+                y: wa.y,
                 w: wa.w - wa.w / 2,
                 h: wa.h,
             },
@@ -1410,6 +1444,7 @@ impl WindowManager {
         }
     }
 
+    /// COSMIC DE Hybrid Master-Stack Auto-Tiling inside `work_area()`.
     pub fn apply_auto_tile(&mut self) {
         if self.layout_mode != LayoutMode::AutoTile
             || self.dragging_win.is_some()
@@ -1436,25 +1471,48 @@ impl WindowManager {
             return;
         }
         let wa = self.work_area();
-        let cols = if tile_count >= 4 { 2 } else { tile_count as i32 };
-        let rows = ((tile_count as i32) + cols - 1) / cols;
         let gap = 6i32;
-        let cell_w = ((wa.w - gap * (cols + 1)) / cols).max(MIN_WIN_W);
-        let cell_h = ((wa.h - gap * (rows + 1)) / rows).max(MIN_WIN_H);
-        for (idx, &slot) in tile_slots[..tile_count].iter().enumerate() {
-            let col = (idx as i32) % cols;
-            let row = (idx as i32) / cols;
+        let master_w = ((wa.w - gap * 3) * 55 / 100).clamp(MIN_WIN_W, (wa.w - MIN_WIN_W - gap * 3).max(MIN_WIN_W));
+        let stack_w = (wa.w - gap * 3 - master_w).max(MIN_WIN_W);
+
+        // Topmost tileable window takes the left Master pane
+        let master_slot = tile_slots[tile_count - 1];
+        let master_target = Rect {
+            x: wa.x + gap,
+            y: wa.y + gap,
+            w: master_w,
+            h: (wa.h - gap * 2).max(MIN_WIN_H),
+        };
+        let mw = win_mut(master_slot);
+        if mw.rect != master_target {
+            let old = mw.rect;
+            mw.rect = master_target;
+            self.damage.mark_pair_dirty(old, master_target);
+        }
+
+        // Remaining windows stack vertically on the right
+        let stack_cnt = (tile_count - 1) as i32;
+        let avail_h = (wa.h - gap * (stack_cnt + 1)).max(MIN_WIN_H);
+        let stack_h = (avail_h / stack_cnt).max(MIN_WIN_H.min(avail_h));
+        let stack_x = wa.x + gap * 2 + master_w;
+        for (row, &slot) in tile_slots[..tile_count - 1].iter().enumerate() {
+            let ry = wa.y + gap + (row as i32) * (stack_h + gap);
+            let rh = if row as i32 == stack_cnt - 1 {
+                (wa.y + wa.h - gap - ry).max(120)
+            } else {
+                stack_h
+            };
             let target = Rect {
-                x: gap + col * (cell_w + gap),
-                y: gap + row * (cell_h + gap),
-                w: cell_w.min(wa.w - gap * 2),
-                h: cell_h.min(wa.h - gap * 2),
+                x: stack_x,
+                y: ry,
+                w: stack_w,
+                h: rh,
             };
             let w = win_mut(slot);
-            let old_rect = w.rect;
-            if old_rect != target {
+            if w.rect != target {
+                let old = w.rect;
                 w.rect = target;
-                self.damage.mark_pair_dirty(old_rect, target);
+                self.damage.mark_pair_dirty(old, target);
             }
         }
     }
@@ -1483,10 +1541,11 @@ impl WindowManager {
             self.show_desktop_active = false;
         }
         self.start_menu_open = false;
+        self.overview_open = false;
     }
 
     pub fn hit_test_window(&self, cx: i32, cy: i32) -> Option<usize> {
-        if cy >= self.screen_h - TASKBAR_H {
+        if self.overview_open || cy < TOPBAR_H || cy >= self.screen_h - DOCK_H {
             return None;
         }
         for i in (0..self.z_count).rev() {
@@ -1499,64 +1558,175 @@ impl WindowManager {
         None
     }
 
-    pub fn taskbar_start_orb_rect(&self) -> Rect {
+    #[inline]
+    pub fn topbar_rect(&self) -> Rect {
         Rect {
-            x: 6,
-            y: self.screen_h - TASKBAR_H + 3,
+            x: 0,
+            y: 0,
+            w: self.screen_w,
+            h: TOPBAR_H,
+        }
+    }
+
+    #[inline]
+    pub fn topbar_overview_btn_rect(&self) -> Rect {
+        Rect {
+            x: 8,
+            y: 4,
             w: 88,
-            h: TASKBAR_H - 6,
+            h: TOPBAR_H - 8,
         }
     }
 
-    pub fn taskbar_show_desktop_rect(&self) -> Rect {
+    #[inline]
+    pub fn topbar_layout_btn_rect(&self) -> Rect {
         Rect {
-            x: self.screen_w - 16,
-            y: self.screen_h - TASKBAR_H,
-            w: 16,
-            h: TASKBAR_H,
+            x: 102,
+            y: 4,
+            w: 96,
+            h: TOPBAR_H - 8,
         }
     }
 
-    pub fn taskbar_chrome_dock_rect(&self) -> Rect {
+    #[inline]
+    pub fn topbar_personalize_btn_rect(&self) -> Rect {
         Rect {
-            x: 100,
-            y: self.screen_h - TASKBAR_H + 4,
-            w: 36,
-            h: TASKBAR_H - 8,
+            x: (self.screen_w - 304).max(210),
+            y: 4,
+            w: 104,
+            h: TOPBAR_H - 8,
         }
     }
 
-    pub fn taskbar_kb_rect(&self) -> Rect {
+    #[inline]
+    pub fn topbar_kb_btn_rect(&self) -> Rect {
         Rect {
-            x: self.screen_w - 228,
-            y: self.screen_h - TASKBAR_H + 6,
-            w: 32,
-            h: TASKBAR_H - 12,
+            x: (self.screen_w - 194).max(320),
+            y: 4,
+            w: 30,
+            h: TOPBAR_H - 8,
         }
     }
 
-    pub fn taskbar_button_rect(&self, visible_idx: usize, total_btns: usize) -> Rect {
-        let start_x = 144;
-        let end_x = self.screen_w - 238;
-        let avail = (end_x - start_x).max(120);
-        let n = total_btns.max(1) as i32;
-        let gap = 4;
-        let bw = ((avail - gap * (n - 1)) / n).clamp(44, 146);
-        let bx = start_x + (visible_idx as i32) * (bw + gap);
+    #[inline]
+    pub fn dock_rect(&self) -> Rect {
+        dock_container_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn dock_slot_rect(&self, idx: usize) -> Rect {
+        dock_item_rect(self.screen_w, self.screen_h, idx)
+    }
+
+    pub fn dock_target_is_open(&self, idx: usize) -> bool {
+        if idx >= MAX_DOCK_ITEMS {
+            return false;
+        }
+        let tgt = DOCK_ITEMS[idx].target;
+        match tgt {
+            DockTarget::Overview => return self.overview_open,
+            DockTarget::StartMenu => return self.start_menu_open,
+            _ => {}
+        }
+        for i in 0..self.z_count {
+            let w = win_ref(self.z_order[i]);
+            if !w.active {
+                continue;
+            }
+            let matched = matches!(
+                (tgt, w.kind),
+                (DockTarget::Explorer, WindowKind::Explorer)
+                    | (DockTarget::Terminal, WindowKind::Terminal)
+                    | (DockTarget::ApmCenter, WindowKind::ApmCenter)
+                    | (DockTarget::Chrome, WindowKind::Chrome)
+                    | (DockTarget::Firefox, WindowKind::Firefox)
+                    | (DockTarget::VideoPlayer, WindowKind::VideoPlayer)
+                    | (DockTarget::Keyboard, WindowKind::Keyboard)
+                    | (DockTarget::Personalize, WindowKind::Personalize)
+            );
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn find_window_by_dock_target(&self, tgt: DockTarget) -> Option<usize> {
+        for i in (0..self.z_count).rev() {
+            let slot = self.z_order[i];
+            let w = win_ref(slot);
+            if !w.active {
+                continue;
+            }
+            let matched = matches!(
+                (tgt, w.kind),
+                (DockTarget::Explorer, WindowKind::Explorer)
+                    | (DockTarget::Terminal, WindowKind::Terminal)
+                    | (DockTarget::ApmCenter, WindowKind::ApmCenter)
+                    | (DockTarget::Chrome, WindowKind::Chrome)
+                    | (DockTarget::Firefox, WindowKind::Firefox)
+                    | (DockTarget::VideoPlayer, WindowKind::VideoPlayer)
+                    | (DockTarget::Keyboard, WindowKind::Keyboard)
+                    | (DockTarget::Personalize, WindowKind::Personalize)
+            );
+            if matched {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    pub fn overview_card_rect(&self, idx: usize, total: usize) -> Rect {
+        let wa = self.work_area();
+        let n = total.max(1) as i32;
+        let cols = if n <= 1 {
+            1
+        } else if n <= 4 {
+            2
+        } else {
+            3
+        };
+        let rows = (n + cols - 1) / cols;
+        let pad_x = 28i32;
+        let pad_y = 48i32;
+        let gap = 16i32;
+        let avail_w = (wa.w - pad_x * 2).max(240);
+        let avail_h = (wa.h - pad_y - 20).max(180);
+        let card_w = ((avail_w - gap * (cols - 1)) / cols).clamp(180, 340);
+        let card_h = ((avail_h - gap * (rows - 1)) / rows).clamp(120, 220);
+
+        let col = (idx as i32) % cols;
+        let row = (idx as i32) / cols;
+        let row_w = cols * card_w + (cols - 1) * gap;
+        let start_x = wa.x + ((wa.w - row_w) / 2).max(16);
+        let total_h = rows * card_h + (rows - 1) * gap;
+        let start_y = wa.y + 36 + ((avail_h - total_h) / 2).max(8);
+
         Rect {
-            x: bx,
-            y: self.screen_h - TASKBAR_H + 4,
-            w: bw,
-            h: TASKBAR_H - 8,
+            x: start_x + col * (card_w + gap),
+            y: start_y + row * (card_h + gap),
+            w: card_w,
+            h: card_h,
+        }
+    }
+
+    #[inline]
+    pub fn overview_card_close_rect(card: Rect) -> Rect {
+        Rect {
+            x: card.x + card.w - 26,
+            y: card.y + 5,
+            w: 20,
+            h: 18,
         }
     }
 
     pub fn start_menu_rect(&self) -> Rect {
-        let h = 434.min(self.screen_h - TASKBAR_H - 12);
+        let h = 420.min(self.screen_h - TOPBAR_H - DOCK_H - 16);
+        let w = 440.min(self.screen_w - 16);
         Rect {
-            x: 6,
-            y: self.screen_h - TASKBAR_H - h,
-            w: 440.min(self.screen_w - 16),
+            x: ((self.screen_w - w) / 2).max(8),
+            y: self.screen_h - DOCK_H - h - 6,
+            w,
             h,
         }
     }

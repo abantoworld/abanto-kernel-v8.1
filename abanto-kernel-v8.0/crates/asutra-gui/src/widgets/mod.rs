@@ -133,6 +133,9 @@ pub fn launch_icon_action(
                 net_sock_cap,
             );
         }
+        IconAction::Personalize => {
+            let _ = wm.spawn_window(WindowKind::Personalize, None, None);
+        }
     }
 }
 
