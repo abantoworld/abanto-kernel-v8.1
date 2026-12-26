@@ -590,14 +590,19 @@ pub fn route_pci_device_irq(
     vector: u8,
     target_core: u32,
 ) -> Option<PciIrqRoute> {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
     let (eff_core, lapic_id) = resolve_target_lapic(target_core);
     let msg_addr_lo: u32 = 0xFEE0_0000 | ((lapic_id & 0xFF) << 12);
     let msg_data: u32 = vector as u32;
 
     // 1. Try MSI-X (Capability ID 0x11)
     if let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSIX) {
-        let ctrl = config_read16(dev.bus, dev.device, dev.function, cap + 2);
-        let table_desc = config_read32(dev.bus, dev.device, dev.function, cap + 4);
+        let ctrl = config_read16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2);
+        let table_desc = config_read32(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 4);
         let bir = (table_desc & 0x07) as u8;
         let table_off = (table_desc & !0x07) as u64;
         if let Some(bar_phys) = pci_bar_mmio_phys(dev, bir) {
@@ -616,7 +621,7 @@ pub fn route_pci_device_irq(
                     .is_ok();
             if mapped {
                 // Mask all MSI-X vectors while programming Entry 0
-                config_write16(dev.bus, dev.device, dev.function, cap + 2, ctrl | (1 << 14));
+                config_write16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2, ctrl | (1 << 14));
                 #[cfg(all(target_arch = "x86_64", not(kani)))]
                 unsafe {
                     let entry_va = page_virt + page_off;
@@ -632,7 +637,7 @@ pub fn route_pci_device_irq(
                 disable_pci_intx(dev);
                 // Set MSI-X Enable (bit 15), clear Function Mask (bit 14)
                 let new_ctrl = (ctrl & !(1 << 14)) | (1 << 15);
-                config_write16(dev.bus, dev.device, dev.function, cap + 2, new_ctrl);
+                config_write16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2, new_ctrl);
                 return Some(PciIrqRoute {
                     mode: IrqRouteMode::Msix,
                     vector,
@@ -647,31 +652,33 @@ pub fn route_pci_device_irq(
 
     // 2. Try MSI (Capability ID 0x05)
     if let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSI) {
-        let ctrl = config_read16(dev.bus, dev.device, dev.function, cap + 2);
+        let ctrl = config_read16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2);
         let is_64bit = (ctrl & (1 << 7)) != 0;
-        config_write32(dev.bus, dev.device, dev.function, cap + 4, msg_addr_lo);
+        config_write32(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 4, msg_addr_lo);
         if is_64bit {
-            config_write32(dev.bus, dev.device, dev.function, cap + 8, 0);
+            config_write32(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 8, 0);
             config_write16(
+                ecam,
                 dev.bus,
                 dev.device,
                 dev.function,
-                cap + 12,
+                (cap as u16) + 12,
                 (msg_data & 0xFFFF) as u16,
             );
         } else {
             config_write16(
+                ecam,
                 dev.bus,
                 dev.device,
                 dev.function,
-                cap + 8,
+                (cap as u16) + 8,
                 (msg_data & 0xFFFF) as u16,
             );
         }
         disable_pci_intx(dev);
         // Enable MSI (bit 0), set Multiple Message Enable [6:4] = 000 (1 vector)
         let new_ctrl = (ctrl & !(0x07 << 4)) | 0x01;
-        config_write16(dev.bus, dev.device, dev.function, cap + 2, new_ctrl);
+        config_write16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2, new_ctrl);
         return Some(PciIrqRoute {
             mode: IrqRouteMode::Msi,
             vector,

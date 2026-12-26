@@ -286,7 +286,7 @@ pub extern "C" fn _start() -> ! {
             arch::apic::IRQ_VEC_NIC,
             nic_core,
         ) {
-            hw::nic::arm_nic_irq(route.vector);
+            hw::nic::arm_nic_irq();
             kprintln!(
                 "[IRQ/MSI-X] NIC bound mode={:?} vec={:#x} core={} lapic={} irq={}",
                 route.mode,

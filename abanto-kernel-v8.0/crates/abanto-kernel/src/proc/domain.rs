@@ -581,6 +581,7 @@ pub fn register_domain(
             quantum_ticks: crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS,
             enclave,
             xsave: XSaveArea::ZERO,
+            affinity_core: None,
         };
         DOMAINS[idx].xsave.init_default();
         DOMAIN_COUNT += 1;
