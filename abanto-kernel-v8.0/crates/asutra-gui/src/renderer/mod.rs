@@ -25,7 +25,7 @@ use chrome_view::{draw_chrome_logo, render_chrome_body, render_osk_body};
 
 fn draw_wallpaper_full(canvas: &GpuCanvas, w: i32, h: i32, theme: &XmlTheme, glass_on: bool) {
     let shader = if glass_on { 2 } else { 0 };
-    canvas.push(AsutraGpuCommand::clear_scanout(theme.wallpaper_bot));
+    canvas.panel(0, 0, w, h, theme.wallpaper_bot, theme.wallpaper_bot, 3, 0, 255);
     canvas.panel(0, 0, w, h / 2, theme.wallpaper_top, theme.wallpaper_bot, shader, 0, 255);
     canvas.panel(
         w / 5,

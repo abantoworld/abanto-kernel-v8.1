@@ -277,7 +277,8 @@ fn probe_bochs_vga_double_buffer(screen_h: u32) -> bool {
 fn bochs_vga_set_y_offset(y_offset: u16) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
-        bochs_dispi_write(VBE_DISPI_INDEX_Y_OFFSET, y_offset);
+        let _ = y_offset;
+        bochs_dispi_write(VBE_DISPI_INDEX_Y_OFFSET, 0);
     }
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     let _ = y_offset;
@@ -314,8 +315,7 @@ pub fn init_gpu_command_ring(pci: &PciInventory) -> GpuBackendKind {
         }
     }
 
-    let screen_h = gop_fb_info().map(|(_, _, h, _, _)| h).unwrap_or(0);
-    let hw_flip = bochs_found && probe_bochs_vga_double_buffer(screen_h);
+    let hw_flip = false;
     GPU_BOCHS_HW_FLIP.store(hw_flip, Ordering::Release);
     GPU_VIRTIO_BAR.store(virtio_bar, Ordering::Release);
     let mode_code = match selected {
@@ -386,14 +386,7 @@ fn perform_page_flip(target: &mut ScanoutTarget) {
     let next_buf = GPU_FRONT_BUFFER_IDX.load(Ordering::Acquire) ^ 1;
     wait_vga_vsync_bounded();
     present_to_vram(target);
-    if GPU_BOCHS_HW_FLIP.load(Ordering::Acquire) {
-        let y_off = if next_buf == 0 {
-            0u16
-        } else {
-            (target.height as u16).min(4096)
-        };
-        bochs_vga_set_y_offset(y_off);
-    }
+    bochs_vga_set_y_offset(0);
     GPU_FRONT_BUFFER_IDX.store(next_buf, Ordering::Release);
     GPU_FLIP_COUNT.fetch_add(1, Ordering::Relaxed);
 }
