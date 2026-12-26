@@ -1,7 +1,7 @@
 //! Compositor Frame Animations (`#![no_std]`)
 
 use crate::widgets::osk_mut;
-use crate::window::{chrome_mut, win_mut, WindowKind, WindowManager};
+use crate::window::{chrome_mut, win_mut, win_ref, WindowKind, WindowManager};
 
 pub fn tick_osk_anim() -> bool {
     let st = osk_mut();
