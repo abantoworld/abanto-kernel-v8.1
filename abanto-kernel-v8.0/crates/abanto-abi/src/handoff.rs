@@ -14,6 +14,59 @@ pub enum ProcessRole {
     UserService = 3,
 }
 
+/// Generic, OS-independent capability profile bitmask used by the Ring-0 nucleus
+/// so scheduling and capability handoff never branch on specific userspace OS or GUI names.
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DomainCapabilityProfile(pub u32);
+
+impl DomainCapabilityProfile {
+    pub const NONE: Self = Self(0);
+    pub const STORAGE_IO: u32 = 1 << 0;
+    pub const NET_IO: u32 = 1 << 1;
+    pub const DISPLAY_COMPOSITOR: u32 = 1 << 2;
+    pub const MODULE_BROKER: u32 = 1 << 3;
+    pub const VFS_CLIENT: u32 = 1 << 4;
+    pub const POWER_ADMIN: u32 = 1 << 5;
+    pub const NET_SOCKET_CLIENT: u32 = 1 << 6;
+    pub const INTERACTIVE_UI: u32 = 1 << 7;
+
+    #[inline(always)]
+    pub const fn has(self, flag: u32) -> bool {
+        (self.0 & flag) == flag
+    }
+
+    #[inline(always)]
+    pub const fn from_role(role: ProcessRole) -> Self {
+        match role {
+            ProcessRole::AbantoOs => Self(
+                Self::STORAGE_IO
+                    | Self::NET_IO
+                    | Self::MODULE_BROKER
+                    | Self::VFS_CLIENT
+                    | Self::POWER_ADMIN
+                    | Self::NET_SOCKET_CLIENT,
+            ),
+            ProcessRole::AsutraGui => Self(
+                Self::DISPLAY_COMPOSITOR
+                    | Self::MODULE_BROKER
+                    | Self::VFS_CLIENT
+                    | Self::POWER_ADMIN
+                    | Self::NET_SOCKET_CLIENT
+                    | Self::INTERACTIVE_UI,
+            ),
+            ProcessRole::UserService | ProcessRole::Unknown => Self::NONE,
+        }
+    }
+}
+
+impl ProcessRole {
+    #[inline(always)]
+    pub const fn capability_profile(self) -> DomainCapabilityProfile {
+        DomainCapabilityProfile::from_role(self)
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct HardwareInventoryHeader {

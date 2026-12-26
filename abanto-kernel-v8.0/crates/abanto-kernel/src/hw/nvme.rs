@@ -754,10 +754,16 @@ pub fn write_primary_sectors(lba: u64, sector_count: u16, src_virt: *const u8, s
     }
 }
 
-/// Scans the primary NVMe disk's GPT partition table (LBA 1 header + entries)
-/// for the `ABANTO-AFS24` data partition, returning `(first_lba, sector_count)`.
-pub fn detect_afs24_gpt_partition() -> Option<(u64, u64)> {
-    const TARGET_NAME: [u8; 12] = *b"ABANTO-AFS24";
+/// Scans the primary block device's GPT partition table (LBA 1 header + entries)
+/// for the first non-empty, non-EFI-System-Partition data partition, returning
+/// `(first_lba, sector_count)`. Filesystem magic validation is strictly delegated
+/// to the active Ring-3 storage/FS `.adm` driver sandbox.
+pub fn detect_primary_data_gpt_partition() -> Option<(u64, u64)> {
+    /// EFI System Partition type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`, mixed-endian).
+    const ESP_TYPE_GUID: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+    ];
     let mut hdr = [0u8; 512];
     if read_primary_sectors(1, 1, hdr.as_mut_ptr(), 512).is_err() {
         return None;
@@ -792,120 +798,20 @@ pub fn detect_afs24_gpt_partition() -> Option<(u64, u64)> {
         if ent[0..16].iter().all(|&b| b == 0) {
             continue;
         }
-        // Match UTF-16LE partition name prefix at offset 56 (72 bytes = 36 UTF-16 chars)
-        let mut matched = true;
-        for (i, &ascii) in TARGET_NAME.iter().enumerate() {
-            let lo = ent[56 + i * 2];
-            let hi = ent[56 + i * 2 + 1];
-            if lo != ascii || hi != 0 {
-                matched = false;
-                break;
-            }
+        // Skip EFI System Partition so Ring-3 FS drivers bind to the raw data volume
+        if ent[0..16] == ESP_TYPE_GUID {
+            continue;
         }
-        if matched && ent[56 + TARGET_NAME.len() * 2] == 0 {
-            let first_lba = u64::from_le_bytes([
-                ent[32], ent[33], ent[34], ent[35], ent[36], ent[37], ent[38], ent[39],
-            ]);
-            let last_lba = u64::from_le_bytes([
-                ent[40], ent[41], ent[42], ent[43], ent[44], ent[45], ent[46], ent[47],
-            ]);
-            if last_lba > first_lba {
-                return Some((first_lba, last_lba - first_lba + 1));
-            }
+        let first_lba = u64::from_le_bytes([
+            ent[32], ent[33], ent[34], ent[35], ent[36], ent[37], ent[38], ent[39],
+        ]);
+        let last_lba = u64::from_le_bytes([
+            ent[40], ent[41], ent[42], ent[43], ent[44], ent[45], ent[46], ent[47],
+        ]);
+        if last_lba > first_lba {
+            return Some((first_lba, last_lba - first_lba + 1));
         }
     }
     None
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-/// Identifies common non-AbantoFS filesystem signatures (FAT32/NTFS/ext4) so the
-/// strict AFS-only installer/boot gate can emit accurate diagnostics.
-pub fn detect_non_afs_fs_kind(part_base_lba: u64) -> Option<&'static str> {
-    let mut sec0 = [0u8; 512];
-    if read_primary_sectors(part_base_lba, 1, sec0.as_mut_ptr(), 512).is_err() {
-        return None;
-    }
-    if &sec0[3..11] == b"NTFS    " {
-        return Some("NTFS");
-    }
-    if sec0[510] == 0x55 && sec0[511] == 0xAA {
-        if &sec0[82..87] == b"FAT32" || &sec0[54..57] == b"FAT" {
-            return Some("FAT32");
-        }
-    }
-    // ext2/ext3/ext4 superblock lives at byte offset 1024 (relative LBA 2), magic 0xEF53 at +0x38.
-    let mut sec2 = [0u8; 512];
-    if read_primary_sectors(part_base_lba + 2, 1, sec2.as_mut_ptr(), 512).is_ok() {
-        let ext_magic = u16::from_le_bytes([sec2[0x38], sec2[0x39]]);
-        if ext_magic == 0xEF53 {
-            return Some("ext4");
-        }
-    }
-    None
-}
-
-/// Strictly verifies that the target storage partition contains:
-/// - At least one valid `0xAF24_0001` Superblock in the 3x mirror set `[0, 16384, 32766]`
-/// - At least one valid `0xCE24_0000` `UltimaDescriptor` in `[32000, 32001, 32767]`
-///   with `eternity_horizon_year == 2426`
-///
-/// Returns `Ok((valid_sb_mirrors, valid_desc_mirrors))` when strictly compliant.
-pub fn verify_afs24_signature(part_base_lba: u64, part_sectors: u64) -> Result<(u8, u8), &'static str> {
-    const AFS_SB_MAGIC: u32 = 0xAF24_0001;
-    const AFS_ULTIMA_MAGIC: u32 = 0xCE24_0000;
-    const AFS_HORIZON: u32 = 2426;
-    const SB_MIRRORS: [u64; 3] = [0, 16_384, 32_766];
-    const DESC_MIRRORS: [u64; 3] = [32_000, 32_001, 32_767];
-
-    if part_sectors <= 32_768 {
-        return Err("[ERROR] AbantoFS v24 format required! Use 'afs format <disk>' first.");
-    }
-
-    let mut good_sb: u8 = 0;
-    for &rel in &SB_MIRRORS {
-        let mut buf = [0u8; 512];
-        if read_primary_sectors(part_base_lba + rel, 1, buf.as_mut_ptr(), 512).is_ok() {
-            let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-            if magic == AFS_SB_MAGIC {
-                let stored = u32::from_le_bytes([buf[112], buf[113], buf[114], buf[115]]);
-                let mut check = buf;
-                check[112..116].copy_from_slice(&0u32.to_le_bytes());
-                if crc32_ieee(&check) == stored {
-                    good_sb += 1;
-                }
-            }
-        }
-    }
-
-    let mut good_desc: u8 = 0;
-    for &rel in &DESC_MIRRORS {
-        let mut buf = [0u8; 512];
-        if read_primary_sectors(part_base_lba + rel, 1, buf.as_mut_ptr(), 512).is_ok() {
-            let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-            let horizon = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
-            if magic == AFS_ULTIMA_MAGIC && horizon == AFS_HORIZON {
-                let stored = u32::from_le_bytes([buf[508], buf[509], buf[510], buf[511]]);
-                if crc32_ieee(&buf[0..508]) == stored {
-                    good_desc += 1;
-                }
-            }
-        }
-    }
-
-    if good_sb == 0 || good_desc == 0 {
-        return Err("[ERROR] AbantoFS v24 format required! Use 'afs format <disk>' first.");
-    }
-    Ok((good_sb, good_desc))
 }
 

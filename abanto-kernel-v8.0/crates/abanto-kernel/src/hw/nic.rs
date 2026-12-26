@@ -1,7 +1,7 @@
 //! Real Hardware PCIe NIC Driver (Intel e1000/e1000e, Realtek RTL8169/8168, VirtIO-Net)
 //!
 //! Binds hardware TX/RX DMA descriptor rings directly to the zero-copy `AsutraNetRing`
-//! shared with `abanto-os.aos` for Distributed Kernel Mesh networking.
+//! shared with authorized Ring-3 network domains.
 
 use crate::arch::serial::{inb, inl, outb, outl};
 use crate::hw::pcie::{enable_pci_bus_master_mmio, PciDeviceInfo};

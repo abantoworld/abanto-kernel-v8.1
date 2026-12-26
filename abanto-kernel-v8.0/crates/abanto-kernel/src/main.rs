@@ -8,7 +8,7 @@
 //! - ACPI RSDP/XSDT/MCFG Parser & PCIe Bus Scanner (ECAM + Type-1)
 //! - NVMe Read/Write I/O Driver, xHCI USB 3.0 HID, & PCIe NIC Driver (e1000e/RTL8169/VirtIO-Net)
 //! - Tile-Based ASBC Shader + UEFI GOP Scanout Rasterizer
-//! - Custom 32-byte `AbantoModuleHeader` (`AOS8`/`AUI8`) loader launching `abanto-os.aos` and `asutra-gui.aui` in isolated Ring-3 CR3s
+//! - Custom 32-byte `AbantoModuleHeader` (`AOS8`/`AUI8`) loader launching isolated Ring-3 CR3 domains without coupling to any specific userspace OS, GUI, or filesystem
 
 #![no_std]
 #![no_main]
@@ -342,35 +342,18 @@ pub extern "C" fn _start() -> ! {
     }
 
     if nvme_bound {
-        if let Some((part_lba, part_sectors)) = hw::nvme::detect_afs24_gpt_partition() {
+        if let Some((part_lba, part_sectors)) = hw::nvme::detect_primary_data_gpt_partition() {
             kprintln!(
-                "[GPT] Found ABANTO-AFS24 partition at LBA {} ({} sectors, {} MiB)",
+                "[STORAGE] Found raw GPT data partition at LBA {} ({} sectors, {} MiB) — filesystem verification delegated to Ring-3 FS driver.",
                 part_lba,
                 part_sectors,
                 (part_sectors * 512) / (1024 * 1024)
             );
-            proc::adm_mgr::register_afs24_partition(part_lba, part_sectors);
-            match hw::nvme::verify_afs24_signature(part_lba, part_sectors) {
-                Ok((sb_ok, desc_ok)) => {
-                    kprintln!(
-                        "[AFS-ONLY] Verified AbantoFS v24 (0xAF240001 SB {}/3, 2426 CE Desc {}/3) — root mount allowed.",
-                        sb_ok,
-                        desc_ok
-                    );
-                    proc::adm_mgr::set_afs24_verified(true);
-                }
-                Err(msg) => {
-                    if let Some(foreign) = hw::nvme::detect_non_afs_fs_kind(part_lba) {
-                        kprintln!("[AFS-ONLY] Detected unsupported filesystem: {}", foreign);
-                    }
-                    kprintln!("{}", msg);
-                    proc::adm_mgr::set_afs24_verified(false);
-                }
-            }
+            proc::adm_mgr::register_root_volume(part_lba, part_sectors);
+            proc::adm_mgr::set_root_volume_verified(false);
         } else {
-            kprintln!("[GPT] No ABANTO-AFS24 partition found on primary NVMe.");
-            kprintln!("[ERROR] AbantoFS v24 format required! Use 'afs format <disk>' first.");
-            proc::adm_mgr::set_afs24_verified(false);
+            kprintln!("[STORAGE] No raw GPT data partition found on primary NVMe; waiting for Ring-3 block/FS driver.");
+            proc::adm_mgr::set_root_volume_verified(false);
         }
     }
 

@@ -164,8 +164,8 @@ static mut PCI_CACHE: [PciDeviceInfo; MAX_PCI_DEVICES] =
     [const { PciDeviceInfo::EMPTY }; MAX_PCI_DEVICES];
 static mut PCI_CACHE_COUNT: usize = 0;
 static mut GPU_RING_PHYS: Option<(u64, usize)> = None;
-static mut AFS24_PART_INFO: (u64, u64) = (0, 0);
-static mut AFS24_VERIFIED: bool = false;
+static mut ROOT_VOLUME_INFO: (u64, u64) = (0, 0);
+static mut ROOT_VOLUME_VERIFIED: bool = false;
 static mut ACTIVE_FS_SLOT: Option<usize> = None;
 static mut ACTIVE_FS_DISPATCH_RIP: u64 = 0;
 static mut ACPI_PM_INFO: AcpiPmInfo = AcpiPmInfo::DEFAULT;
@@ -218,9 +218,9 @@ pub fn register_net_ring(ring: Option<(u64, usize)>) {
     }
 }
 
-pub fn register_afs24_partition(base_lba: u64, total_sectors: u64) {
+pub fn register_root_volume(base_lba: u64, total_sectors: u64) {
     unsafe {
-        AFS24_PART_INFO = (base_lba, total_sectors);
+        ROOT_VOLUME_INFO = (base_lba, total_sectors);
     }
 }
 
@@ -230,14 +230,14 @@ pub fn register_acpi_pm_info(info: AcpiPmInfo) {
     }
 }
 
-pub fn set_afs24_verified(verified: bool) {
+pub fn set_root_volume_verified(verified: bool) {
     unsafe {
-        AFS24_VERIFIED = verified;
+        ROOT_VOLUME_VERIFIED = verified;
     }
 }
 
-pub fn is_afs24_verified() -> bool {
-    unsafe { AFS24_VERIFIED }
+pub fn is_root_volume_verified() -> bool {
+    unsafe { ROOT_VOLUME_VERIFIED }
 }
 
 pub fn active_fs_slot() -> Option<usize> {
@@ -716,26 +716,18 @@ fn kernel_register_block_device_with_cr3(
             sector_count,
             (sector_count * 512) / (1024 * 1024)
         );
-        if let Some((part_lba, part_sectors)) = crate::hw::nvme::detect_afs24_gpt_partition() {
+        if let Some((part_lba, part_sectors)) = crate::hw::nvme::detect_primary_data_gpt_partition() {
             crate::kprintln!(
-                "[GPT] Found ABANTO-AFS24 partition at LBA {} ({} sectors, {} MiB)",
+                "[STORAGE] Found raw GPT data partition at LBA {} ({} sectors, {} MiB) — verification delegated to Ring-3 FS driver.",
                 part_lba,
                 part_sectors,
                 (part_sectors * 512) / (1024 * 1024)
             );
-            register_afs24_partition(part_lba, part_sectors);
-            if let Ok((sb_ok, desc_ok)) = crate::hw::nvme::verify_afs24_signature(part_lba, part_sectors) {
-                crate::kprintln!(
-                    "[AFS-ONLY] Verified AbantoFS v24 (0xAF240001 SB {}/3, 2426 CE Desc {}/3) — root mount allowed.",
-                    sb_ok,
-                    desc_ok
-                );
-                set_afs24_verified(true);
-            }
+            register_root_volume(part_lba, part_sectors);
         } else {
             unsafe {
-                if AFS24_PART_INFO.1 == 0 {
-                    register_afs24_partition(0, sector_count);
+                if ROOT_VOLUME_INFO.1 == 0 {
+                    register_root_volume(0, sector_count);
                 }
             }
         }
@@ -1119,7 +1111,7 @@ fn prepare_adm_driver_sandbox(
             extra_pages += 1;
         }
 
-        let (part_base, part_sectors) = unsafe { AFS24_PART_INFO };
+        let (part_base, part_sectors) = unsafe { ROOT_VOLUME_INFO };
         ctx.block_ops.part_base_lba = part_base;
         ctx.block_ops.total_sectors = part_sectors;
         if part_sectors > 0 {

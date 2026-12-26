@@ -15,7 +15,10 @@ use crate::proc::adm_mgr;
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
 use abanto_abi::gdi::{GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA};
 use abanto_abi::grant::{GrantCreateRequest, GRANT_MAGIC};
-use abanto_abi::handoff::{BootHandoffBlock, HardwareInventoryHeader, ProcessRole, MAX_HANDOFF_CAPS};
+use abanto_abi::handoff::{
+    BootHandoffBlock, DomainCapabilityProfile, HardwareInventoryHeader, ProcessRole,
+    MAX_HANDOFF_CAPS,
+};
 use abanto_abi::module_lifecycle::{
     AbantoUri, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleListResponse, VfsOpKind,
     VfsOpRequest, ADM_LIST_CATALOG, ADM_VFS_DATA_MAX, ADM_VFS_REQ_VA, PKG_KIND_ADM, PKG_KIND_AEP,
@@ -103,6 +106,7 @@ impl IpcMailbox {
 pub struct DomainControlBlock {
     pub id: u64,
     pub role: ProcessRole,
+    pub cap_profile: DomainCapabilityProfile,
     pub state: DomainState,
     pub running_on_cpu: u32,
     pub space: AddressSpace,
@@ -120,6 +124,7 @@ impl DomainControlBlock {
     const EMPTY: Self = Self {
         id: 0,
         role: ProcessRole::Unknown,
+        cap_profile: DomainCapabilityProfile::NONE,
         state: DomainState::Empty,
         running_on_cpu: NO_RUNNING_CPU,
         space: AddressSpace::EMPTY,
@@ -293,6 +298,7 @@ pub fn register_domain(
         let mut handoff = BootHandoffBlock::new(role, domain_id);
         handoff.hardware = hw_info;
 
+        let cap_profile = role.capability_profile();
         let mut caps = [CapabilityToken::EMPTY; MAX_HANDOFF_CAPS];
         let mut cap_count = 0usize;
 
@@ -350,8 +356,8 @@ pub fn register_domain(
             cap_count += 1;
         }
 
-        // 4. Role-exclusive hardware capabilities (`NvmeNamespace` + `NetDeviceRing` for `abanto-os.aos`)
-        if matches!(role, ProcessRole::AbantoOs) {
+        // 4. Profile-granted block & network hardware capabilities
+        if cap_profile.has(DomainCapabilityProfile::STORAGE_IO) {
             if has_nvme {
                 let nvme_handle = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
                 let nvme_rights = CapabilityRights(
@@ -403,8 +409,8 @@ pub fn register_domain(
             }
         }
 
-        // 5. GPU Command Ring capability exclusive to `asutra-gui.aui`
-        if matches!(role, ProcessRole::AsutraGui) {
+        // 5. Profile-granted display compositor & GPU ring capabilities
+        if cap_profile.has(DomainCapabilityProfile::DISPLAY_COMPOSITOR) {
             if let Some((ring_phys, ring_pages)) = gpu_ring {
                 let ring_vaddr = 0x0000_0020_0000_0000u64;
                 for p in 0..ring_pages {
@@ -456,8 +462,8 @@ pub fn register_domain(
             }
         }
 
-        // 6. Dynamic `.adm` Hot-Plug Module Manager capability for BOTH `abanto-os` and `asutra-gui`
-        if matches!(role, ProcessRole::AbantoOs | ProcessRole::AsutraGui) && cap_count < MAX_HANDOFF_CAPS {
+        // 6. Dynamic `.adm` Hot-Plug Module Manager capability
+        if cap_profile.has(DomainCapabilityProfile::MODULE_BROKER) && cap_count < MAX_HANDOFF_CAPS {
             let mod_handle = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
             let mod_rights = CapabilityRights(
                 CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::MODULE_ADMIN.0,
@@ -474,8 +480,8 @@ pub fn register_domain(
             cap_count += 1;
         }
 
-        // 7. Hot-Swappable VFS Endpoint capability routed to active `abantofs.adm` driver
-        if matches!(role, ProcessRole::AbantoOs | ProcessRole::AsutraGui) && cap_count < MAX_HANDOFF_CAPS {
+        // 7. Hot-Swappable VFS Endpoint capability routed to the active Ring-3 FS driver
+        if cap_profile.has(DomainCapabilityProfile::VFS_CLIENT) && cap_count < MAX_HANDOFF_CAPS {
             let fs_handle = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
             let fs_rights = CapabilityRights(
                 CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::FS_VFS_OP.0,
@@ -492,8 +498,8 @@ pub fn register_domain(
             cap_count += 1;
         }
 
-        // 8. ACPI PowerControl capability routed to active `acpi_power.adm` driver
-        if matches!(role, ProcessRole::AbantoOs | ProcessRole::AsutraGui) && cap_count < MAX_HANDOFF_CAPS {
+        // 8. ACPI PowerControl capability routed to the active Ring-3 power driver
+        if cap_profile.has(DomainCapabilityProfile::POWER_ADMIN) && cap_count < MAX_HANDOFF_CAPS {
             let pwr_handle = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
             let pwr_rights = CapabilityRights::POWER_CONTROL;
             caps[cap_count] = CapabilityToken {
@@ -508,8 +514,8 @@ pub fn register_domain(
             cap_count += 1;
         }
 
-        // 9. Future-proof Socket API capability routed to active `netstack.adm` Ring-3 driver
-        if matches!(role, ProcessRole::AbantoOs | ProcessRole::AsutraGui) && cap_count < MAX_HANDOFF_CAPS {
+        // 9. Socket API capability routed to the active Ring-3 network stack driver
+        if cap_profile.has(DomainCapabilityProfile::NET_SOCKET_CLIENT) && cap_count < MAX_HANDOFF_CAPS {
             let sock_handle = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
             let sock_rights = CapabilityRights(
                 CapabilityRights::READ.0
@@ -571,6 +577,7 @@ pub fn register_domain(
         DOMAINS[idx] = DomainControlBlock {
             id: domain_id,
             role,
+            cap_profile,
             state: DomainState::Runnable,
             running_on_cpu: NO_RUNNING_CPU,
             space,
@@ -1663,7 +1670,9 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     return 0;
                 }
                 let mailbox_empty = (*core::ptr::addr_of!(IPC_MAILBOX)).count == 0;
-                if matches!(DOMAINS[cur_idx].role, ProcessRole::AsutraGui)
+                if DOMAINS[cur_idx]
+                    .cap_profile
+                    .has(DomainCapabilityProfile::INTERACTIVE_UI)
                     && polled_inputs == 0
                     && mailbox_empty
                     && (irq_pending_mask()
@@ -1861,7 +1870,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut TrapFrame, exit_code: i64) -> u64 
                         if out_req.op == VfsOpKind::Format as u32
                             || out_req.op == VfsOpKind::VerifyDisk as u32
                         {
-                            adm_mgr::set_afs24_verified(exit_code == 0);
+                            adm_mgr::set_root_volume_verified(exit_code == 0);
                         }
                         let raw_req = core::slice::from_raw_parts(
                             &out_req as *const VfsOpRequest as *const u8,
@@ -2003,7 +2012,9 @@ unsafe fn claim_domain_inner(
             }
         }
         let dom_id = dom.id;
-        let is_interactive_ui = matches!(dom.role, ProcessRole::AsutraGui);
+        let is_interactive_ui = dom
+            .cap_profile
+            .has(DomainCapabilityProfile::INTERACTIVE_UI);
         let (verdict, recommended_quantum_ticks) =
             crate::proc::shield_evaluate_and_adapt(dom_id, is_interactive_ui);
         if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
