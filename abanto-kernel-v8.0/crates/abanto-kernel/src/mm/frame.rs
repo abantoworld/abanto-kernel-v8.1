@@ -841,6 +841,26 @@ pub fn free_2m_frame(phys: u64) {
     lock_release();
 }
 
+/// Sums cached 4 KiB frames across all online cores' lock-free magazine arenas.
+pub fn total_arena_free_4k() -> u32 {
+    if !PER_CORE_ARENA_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let total = crate::arch::smp::total_cpu_count().min(crate::arch::smp::MAX_CPUS);
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while idx < total {
+        if let Some(cpu) = crate::arch::smp::cpu_local(idx) {
+            if cpu.online.load(Ordering::Acquire) {
+                let c = unsafe { (*cpu.frame_arena.get()).count_4k as u32 };
+                sum = sum.saturating_add(c);
+            }
+        }
+        idx += 1;
+    }
+    sum
+}
+
 /// Validates that `[phys, phys + byte_size)` falls cleanly within tracked usable RAM bounds
 /// above the reserved low 1 MiB region (used for AIMA zero-copy GDI buffer imports).
 pub fn is_valid_ram_range(phys: u64, byte_size: u64) -> bool {

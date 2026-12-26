@@ -14,6 +14,7 @@ pub mod module_format;
 pub mod module_lifecycle;
 pub mod net_ring;
 pub mod net_socket;
+pub mod nucleus;
 pub mod syscall;
 
 /// Magic identifier: "ABNT80\0\0" in little-endian u64.

@@ -61,14 +61,14 @@ int64_t app_main(AbantoAppContext *ctx) {
 
     /* Persist a small state record inside our isolated appdata sandbox. */
     if (fs_id != 0) {
-        int32_t fd = abanto_fs_open(
+        int32_t vault_handle = abanto_fs_open(
             STATE_URI,
             sizeof(STATE_URI) - 1,
             VAULT_ACCESS_READ | VAULT_ACCESS_WRITE | VAULT_ACCESS_FORGE
         );
-        if (fd >= 3) {
-            abanto_fs_write(fd, STATE_VAL, sizeof(STATE_VAL) - 1);
-            abanto_fs_close(fd);
+        if (vault_handle >= 3) {
+            abanto_fs_write(vault_handle, STATE_VAL, sizeof(STATE_VAL) - 1);
+            abanto_fs_close(vault_handle);
         }
     }
 

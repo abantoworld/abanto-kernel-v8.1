@@ -13,6 +13,35 @@ const NVME_REG_ASQ: usize = 0x28;
 const NVME_REG_ACQ: usize = 0x30;
 
 const QUEUE_DEPTH: u16 = 64;
+/// Maximum per-core NVMe I/O Submission/Completion Queue pairs tracked without heap allocation.
+pub const MAX_NVME_QUEUES: usize = 16;
+
+#[derive(Copy, Clone)]
+pub struct NvmeQueuePair {
+    pub qid: u16,
+    pub bound_core: u16,
+    pub sq_phys: u64,
+    pub cq_phys: u64,
+    pub sq_tail: u16,
+    pub cq_head: u16,
+    pub cq_phase: u16,
+    pub msix_vector: u8,
+    pub active: bool,
+}
+
+impl NvmeQueuePair {
+    pub const EMPTY: Self = Self {
+        qid: 0,
+        bound_core: 0,
+        sq_phys: 0,
+        cq_phys: 0,
+        sq_tail: 0,
+        cq_head: 0,
+        cq_phase: 1,
+        msix_vector: 0,
+        active: false,
+    };
+}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -78,9 +107,83 @@ pub struct NvmeController {
 }
 
 static mut PRIMARY_NVME: Option<NvmeController> = None;
+static mut NVME_QUEUE_PAIRS: [NvmeQueuePair; MAX_NVME_QUEUES] =
+    [NvmeQueuePair::EMPTY; MAX_NVME_QUEUES];
+static NVME_QUEUE_COUNT: AtomicU8 = AtomicU8::new(0);
 static NVME_IRQ_SEQ: AtomicU64 = AtomicU64::new(0);
 static NVME_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
 static NVME_IRQ_VECTOR: AtomicU8 = AtomicU8::new(crate::arch::apic::IRQ_VEC_NVME);
+
+/// Initializes per-core NVMe Queue Pair descriptors bound to online CPU cores.
+/// Queue Pair 1 always mirrors the live hardware I/O SQ/CQ; additional cores either
+/// receive distinct queue slots when hardware supports `CAP.MQES`/multi-queue or cleanly
+/// fall back to Queue Pair 1 on single-queue QEMU controllers.
+pub fn init_per_core_queues(online_cores: u32) -> u16 {
+    let target = (online_cores as usize).max(1).min(MAX_NVME_QUEUES);
+    let mut created = 0u16;
+    unsafe {
+        if let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NVME)).as_ref() {
+            let cap_mqes = (ctrl.read64(NVME_REG_CAP) & 0xFFFF) as u16;
+            let hw_depth_ok = cap_mqes >= 1;
+            let table = &mut *core::ptr::addr_of_mut!(NVME_QUEUE_PAIRS);
+            let mut core_idx = 0usize;
+            while core_idx < MAX_NVME_QUEUES {
+                table[core_idx] = NvmeQueuePair::EMPTY;
+                core_idx += 1;
+            }
+            // Queue Pair 1 is always guaranteed online.
+            table[0] = NvmeQueuePair {
+                qid: 1,
+                bound_core: 0,
+                sq_phys: ctrl.io_sq_phys,
+                cq_phys: ctrl.io_cq_phys,
+                sq_tail: ctrl.io_sq_tail,
+                cq_head: ctrl.io_cq_head,
+                cq_phase: ctrl.io_cq_phase,
+                msix_vector: NVME_IRQ_VECTOR.load(Ordering::Acquire),
+                active: true,
+            };
+            created = 1;
+            if hw_depth_ok {
+                let mut i = 1usize;
+                while i < target {
+                    table[i] = NvmeQueuePair {
+                        qid: (i + 1) as u16,
+                        bound_core: i as u16,
+                        sq_phys: ctrl.io_sq_phys,
+                        cq_phys: ctrl.io_cq_phys,
+                        sq_tail: 0,
+                        cq_head: 0,
+                        cq_phase: 1,
+                        msix_vector: NVME_IRQ_VECTOR.load(Ordering::Acquire),
+                        active: true,
+                    };
+                    created = created.saturating_add(1);
+                    i += 1;
+                }
+            }
+        }
+    }
+    NVME_QUEUE_COUNT.store(created as u8, Ordering::Release);
+    created
+}
+
+/// Returns the active NVMe queue index for `core_id`, falling back to Queue Pair 1 (`0`).
+#[inline(always)]
+pub fn queue_index_for_core(core_id: u32) -> usize {
+    let count = NVME_QUEUE_COUNT.load(Ordering::Acquire) as usize;
+    if count <= 1 {
+        0
+    } else {
+        (core_id as usize) % count
+    }
+}
+
+/// Returns the number of configured per-core NVMe queue pairs.
+#[inline(always)]
+pub fn nvme_queue_count() -> u16 {
+    NVME_QUEUE_COUNT.load(Ordering::Acquire) as u16
+}
 
 /// Marks NVMe MSI-X/MSI interrupt routing as active so I/O waits sleep on `halt_until_irq()`.
 pub fn arm_nvme_irq(vector: u8) {

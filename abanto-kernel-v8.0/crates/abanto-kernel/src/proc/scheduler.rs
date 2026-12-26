@@ -78,6 +78,7 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
             continue;
         }
 
+        crate::proc::epoch::epoch_quiescent_checkpoint();
         cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
         unsafe {
             crate::arch::cpu::halt_until_irq();

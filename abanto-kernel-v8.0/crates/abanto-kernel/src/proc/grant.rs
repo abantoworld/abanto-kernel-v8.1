@@ -332,6 +332,7 @@ impl GrantTable {
         }
         *grant = ZeroCopyGrant::EMPTY;
         self.active_count = self.active_count.saturating_sub(1);
+        crate::proc::epoch::retire_grant_slot(grant_id);
         Ok(())
     }
 
@@ -344,11 +345,13 @@ impl GrantTable {
                 continue;
             }
             if g.owner_domain == domain_id {
+                let retired_gid = g.grant_id;
                 if g.mapped && g.peer_space.pml4_phys != 0 {
                     Self::unmap_grant_pages(g);
                 }
                 *g = ZeroCopyGrant::EMPTY;
                 self.active_count = self.active_count.saturating_sub(1);
+                crate::proc::epoch::retire_grant_slot(retired_gid);
                 cleared += 1;
             } else if g.peer_domain == domain_id && g.mapped {
                 Self::unmap_grant_pages(g);

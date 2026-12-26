@@ -183,30 +183,30 @@ int32_t abanto_gui_present(int32_t win_id);
  * @brief Opens a VFS URI (`abanto://...` or `usb0://...`).
  * @param path_ptr Pointer to URI bytes (1..=96).
  * @param path_len Length of URI in bytes.
- * @param flags    Bitmask of `ABANTO_FS_O_*` flags (0 defaults to `VAULT_ACCESS_READ`).
- * @return File descriptor (`>= 3`) on success, or negative error code.
+ * @param flags    Bitmask of `VAULT_ACCESS_*` flags (0 defaults to `VAULT_ACCESS_READ`).
+ * @return Vault handle (`>= 3`) on success, or negative error code.
  */
 int32_t abanto_fs_open(const uint8_t *path_ptr, size_t path_len, uint32_t flags);
 
 /**
- * @brief Reads up to `len` bytes from descriptor `fd` into `buf`.
+ * @brief Reads up to `len` bytes from `vault_handle` into `buf`.
  * @note Uses `ptrdiff_t` (freestanding C equivalent of Rust `isize` on x86_64).
  * @return Number of bytes read (`>= 0`), or negative error code.
  */
-ptrdiff_t abanto_fs_read(int32_t fd, uint8_t *buf, size_t len);
+ptrdiff_t abanto_fs_read(int32_t vault_handle, uint8_t *buf, size_t len);
 
 /**
- * @brief Writes up to `len` bytes from `buf` into descriptor `fd`.
+ * @brief Writes up to `len` bytes from `buf` into `vault_handle`.
  * @note Uses `ptrdiff_t` (freestanding C equivalent of Rust `isize` on x86_64).
  * @return Number of bytes written (`>= 0`), or negative error code.
  */
-ptrdiff_t abanto_fs_write(int32_t fd, const uint8_t *buf, size_t len);
+ptrdiff_t abanto_fs_write(int32_t vault_handle, const uint8_t *buf, size_t len);
 
 /**
- * @brief Closes descriptor `fd` and releases its static table slot.
+ * @brief Closes `vault_handle` and releases its static table slot.
  * @return 0 on success, or negative error code.
  */
-int32_t abanto_fs_close(int32_t fd);
+int32_t abanto_fs_close(int32_t vault_handle);
 
 /* =========================================================================
  * Zero-Copy Capability Grant Table API (`.aep` <-> `.adm`, Zero-Heap)
@@ -313,6 +313,12 @@ int32_t abanto_doorbell_pop(
 );
 
 ptrdiff_t abanto_doorbell_ring(uint64_t doorbell_id, uint64_t batch_count);
+/**
+ * @brief Zero-syscall Ring-3 <-> Ring-3 fastpath push.
+ * @return 0 if pushed and peer is actively polling (no syscall kick needed),
+ *         1 if pushed and peer is sleeping (`abanto_doorbell_ring` recommended),
+ *         or negative error code.
+ */
 int32_t abanto_doorbell_push_fastpath(const AbantoDoorbellRingHeader *ring_ptr, const AbantoDoorbellDesc *desc);
 ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
 

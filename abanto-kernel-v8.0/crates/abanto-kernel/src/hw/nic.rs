@@ -11,6 +11,33 @@ use core::mem::size_of;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 const NIC_DESC_COUNT: usize = 16;
+/// Maximum per-core Receive-Side Scaling (RSS) queues tracked without heap allocation.
+pub const MAX_NIC_RSS_QUEUES: usize = 16;
+
+#[derive(Copy, Clone)]
+pub struct NicRssQueue {
+    pub qid: u16,
+    pub bound_core: u16,
+    pub msix_vector: u8,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub active: bool,
+}
+
+impl NicRssQueue {
+    pub const EMPTY: Self = Self {
+        qid: 0,
+        bound_core: 0,
+        msix_vector: 0,
+        rx_packets: 0,
+        tx_packets: 0,
+        active: false,
+    };
+}
+
+static mut NIC_RSS_QUEUES: [NicRssQueue; MAX_NIC_RSS_QUEUES] =
+    [NicRssQueue::EMPTY; MAX_NIC_RSS_QUEUES];
+static NIC_RSS_COUNT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 // ---------------- Intel e1000 / e1000e Descriptors & Registers ----------------
 #[repr(C, align(16))]
@@ -669,6 +696,56 @@ pub fn register_primary_nic(ctrl: NicController) {
         }
         PRIMARY_NIC = Some(ctrl);
     }
+    let _ = init_rss_queues(1);
+}
+
+/// Configures per-core RSS queue descriptors bound to online CPU cores.
+pub fn init_rss_queues(online_cores: u32) -> u16 {
+    let target = (online_cores as usize).max(1).min(MAX_NIC_RSS_QUEUES);
+    unsafe {
+        let has_nic = (*core::ptr::addr_of!(PRIMARY_NIC)).is_some();
+        if !has_nic {
+            NIC_RSS_COUNT.store(0, Ordering::Release);
+            return 0;
+        }
+        let table = &mut *core::ptr::addr_of_mut!(NIC_RSS_QUEUES);
+        let mut i = 0usize;
+        while i < MAX_NIC_RSS_QUEUES {
+            table[i] = NicRssQueue::EMPTY;
+            i += 1;
+        }
+        let mut q = 0usize;
+        while q < target {
+            table[q] = NicRssQueue {
+                qid: q as u16,
+                bound_core: q as u16,
+                msix_vector: crate::arch::apic::IRQ_VEC_NIC,
+                rx_packets: 0,
+                tx_packets: 0,
+                active: true,
+            };
+            q += 1;
+        }
+        NIC_RSS_COUNT.store(target as u8, Ordering::Release);
+        target as u16
+    }
+}
+
+/// Maps `core_id` to its assigned RSS queue slot (`0` fallback when single-queue).
+#[inline(always)]
+pub fn rss_queue_for_core(core_id: u32) -> usize {
+    let count = NIC_RSS_COUNT.load(Ordering::Acquire) as usize;
+    if count <= 1 {
+        0
+    } else {
+        (core_id as usize) % count
+    }
+}
+
+/// Returns the number of configured per-core NIC RSS queues.
+#[inline(always)]
+pub fn nic_rss_queue_count() -> u16 {
+    NIC_RSS_COUNT.load(Ordering::Acquire) as u16
 }
 
 /// Arms interrupt delivery on the bound PCIe NIC (e1000e IMS / RTL8169 IMR / VirtIO IRQ).

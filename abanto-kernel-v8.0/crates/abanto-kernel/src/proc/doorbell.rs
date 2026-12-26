@@ -169,6 +169,7 @@ impl DoorbellTable {
                     return Err(SyscallError::HardwareFault);
                 }
                 let seq = hdr.bump_irq_seq();
+                crate::proc::epoch::record_fastpath_batch(batch_count);
                 crate::arch::cpu::signal_irq_wake(crate::arch::cpu::IRQ_BIT_DOORBELL);
                 crate::arch::apic::record_hw_irq(crate::arch::apic::IRQ_VEC_DOORBELL);
                 return Ok(seq as u64);

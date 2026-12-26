@@ -594,6 +594,20 @@ pub fn active_domain_id() -> u64 {
     smp::current_cpu().current_domain.load(Ordering::Acquire) as u64
 }
 
+pub fn active_domain_count() -> u32 {
+    unsafe {
+        let mut active = 0u32;
+        let mut i = 0usize;
+        while i < DOMAIN_COUNT {
+            if !matches!(DOMAINS[i].state, DomainState::Exited | DomainState::Quarantined) {
+                active = active.saturating_add(1);
+            }
+            i += 1;
+        }
+        active
+    }
+}
+
 pub fn start_first_domain() -> ! {
     unsafe {
         if DOMAIN_COUNT == 0 {
@@ -1629,8 +1643,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 0
             }
             SyscallNumber::PinDomainCore => {
-                dom.affinity_core = Some(arg0 as u32);
-                frame.rax = 0;
+                let target_core = arg0 as u32;
+                let online = smp::online_cpu_count();
+                if target_core >= online {
+                    frame.rax = abanto_abi::syscall::SyscallError::InvalidCapability as i64 as u64;
+                } else {
+                    dom.affinity_core = Some(target_core);
+                    frame.rax = 0;
+                }
                 0
             }
             SyscallNumber::QueryClock => {
@@ -1679,6 +1699,7 @@ unsafe fn setup_adm_sandbox_dcb(sb: &adm_mgr::PreparedSandbox) -> bool {
         if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
             dcb.state = DomainState::Quarantined;
             dcb.quantum_ticks = 0;
+            let _ = crate::proc::watchdog::record_domain_fault(dom_id);
             return false;
         }
         dcb.state = DomainState::Runnable;
@@ -1974,6 +1995,13 @@ unsafe fn claim_domain_inner(
         if dom.state != DomainState::Runnable || dom.running_on_cpu != NO_RUNNING_CPU {
             return None;
         }
+        if let Some(pinned_core) = dom.affinity_core {
+            let online = smp::online_cpu_count();
+            if pinned_core < online && pinned_core != cpu_id {
+                let _ = smp::enqueue_on_core(pinned_core as usize, dom.id as u32);
+                return None;
+            }
+        }
         let dom_id = dom.id;
         let is_interactive_ui = matches!(dom.role, ProcessRole::AsutraGui);
         let (verdict, recommended_quantum_ticks) =
@@ -1981,13 +2009,16 @@ unsafe fn claim_domain_inner(
         if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
             dom.quantum_ticks = 0;
             dom.state = DomainState::Quarantined;
+            let wd_action = crate::proc::watchdog::record_domain_fault(dom_id);
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
             let _ = crate::proc::doorbell_revoke_for_domain(dom_id);
             let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
             let _ = crate::hw::iommu::iommu_revoke_domain_dma(dom_id);
+            crate::proc::epoch::retire_domain_slot(dom_id);
             crate::kprintln!(
-                "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
-                dom_id
+                "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0, watchdog={:?})",
+                dom_id,
+                wd_action
             );
             return None;
         }
@@ -2085,7 +2116,10 @@ pub fn try_preempt_on_tick(
         xsave_save(&mut DOMAINS[cur_idx].xsave);
         DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
         if DOMAINS[cur_idx].state == DomainState::Runnable {
-            let _ = smp::enqueue_on_core(cpu_id as usize, cur_dom_id);
+            let target_core = DOMAINS[cur_idx]
+                .affinity_core
+                .unwrap_or(cpu_id) as usize;
+            let _ = smp::enqueue_on_core(target_core, cur_dom_id);
         }
         xsave_restore(&DOMAINS[next_idx].xsave);
         Some((

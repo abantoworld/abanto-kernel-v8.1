@@ -107,12 +107,18 @@ static ARAT_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn detect_x2apic_and_tsc_deadline() -> (bool, bool, bool) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
-        let cpuid1 = core::arch::x86_64::__cpuid(1);
-        let ecx = cpuid1.ecx;
-        let x2apic = (ecx & (1 << 21)) != 0;
-        let tsc_deadline = (ecx & (1 << 24)) != 0;
-        let cpuid6 = core::arch::x86_64::__cpuid(6);
-        let arat = (cpuid6.eax & (1 << 2)) != 0;
+        let max_std = core::arch::x86_64::__cpuid(0).eax;
+        let (x2apic, tsc_deadline) = if max_std >= 1 {
+            let ecx = core::arch::x86_64::__cpuid(1).ecx;
+            ((ecx & (1 << 21)) != 0, (ecx & (1 << 24)) != 0)
+        } else {
+            (false, false)
+        };
+        let arat = if max_std >= 6 {
+            (core::arch::x86_64::__cpuid(6).eax & (1 << 2)) != 0
+        } else {
+            false
+        };
         X2APIC_ACTIVE.store(x2apic, Ordering::Release);
         TSC_DEADLINE_ACTIVE.store(tsc_deadline, Ordering::Release);
         ARAT_ACTIVE.store(arat, Ordering::Release);
@@ -130,6 +136,29 @@ pub fn x2apic_active() -> bool {
 #[inline(always)]
 pub fn tsc_deadline_active() -> bool {
     TSC_DEADLINE_ACTIVE.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn arat_active() -> bool {
+    ARAT_ACTIVE.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn apic_mode_name() -> &'static str {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        "x2APIC-MSR"
+    } else {
+        "xAPIC-MMIO"
+    }
+}
+
+#[inline(always)]
+pub fn chronopulse_mode_name() -> &'static str {
+    if TSC_DEADLINE_ACTIVE.load(Ordering::Acquire) {
+        "TSC-Deadline"
+    } else {
+        "Periodic-LAPIC-Fallback"
+    }
 }
 
 static LAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
@@ -172,8 +201,12 @@ unsafe fn lapic_read(offset: usize) -> u32 {
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let cpuid1 = core::arch::x86_64::__cpuid(1);
-            if (cpuid1.ecx & (1 << 21)) != 0 {
+            // MSR 0x831 (ICR_HI) is reserved in x2APIC mode and raises #GP if accessed.
+            if offset == LAPIC_REG_ICR_HI {
+                return (rdmsr(X2APIC_REG_ICR) >> 32) as u32;
+            }
+            let max_std = core::arch::x86_64::__cpuid(0).eax;
+            if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 21)) != 0 {
                 let msr = X2APIC_MSR_BASE + ((offset >> 4) as u32);
                 return rdmsr(msr) as u32;
             }
@@ -193,8 +226,12 @@ unsafe fn lapic_write(offset: usize, val: u32) {
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let cpuid1 = core::arch::x86_64::__cpuid(1);
-            if (cpuid1.ecx & (1 << 21)) != 0 {
+            // MSR 0x831 (ICR_HI) is reserved in x2APIC mode; ICR writes must use 64-bit MSR 0x830.
+            if offset == LAPIC_REG_ICR_HI {
+                return;
+            }
+            let max_std = core::arch::x86_64::__cpuid(0).eax;
+            if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 21)) != 0 {
                 let msr = X2APIC_MSR_BASE + ((offset >> 4) as u32);
                 wrmsr(msr, val as u64);
                 return;
@@ -216,8 +253,8 @@ pub fn current_lapic_id() -> u32 {
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let cpuid1 = core::arch::x86_64::__cpuid(1);
-            if (cpuid1.ecx & (1 << 21)) != 0 {
+            let max_std = core::arch::x86_64::__cpuid(0).eax;
+            if max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 21)) != 0 {
                 return rdmsr(X2APIC_REG_ID) as u32;
             }
         }
@@ -304,8 +341,8 @@ pub fn enable_lapic_on_core() {
     }
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
-        let cpuid1 = core::arch::x86_64::__cpuid(1);
-        let has_x2apic = (cpuid1.ecx & (1 << 21)) != 0;
+        let max_std = core::arch::x86_64::__cpuid(0).eax;
+        let has_x2apic = max_std >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 21)) != 0;
         let is_x2apic = X2APIC_ACTIVE.load(Ordering::Acquire) && has_x2apic;
 
         let mut base_msr = rdmsr(IA32_APIC_BASE_MSR);

@@ -22,11 +22,11 @@ use crate::{resolve_service, SdkError, SERVICE_NAME_MAX, SVC_FS_ABANTOFS, SVC_GF
 /// Maximum concurrent windows tracked by the zero-heap C ABI table.
 pub const MAX_C_ABI_WINDOWS: usize = 16;
 
-/// Maximum concurrent open file descriptors tracked by the zero-heap C ABI table.
-pub const MAX_C_ABI_FDS: usize = 16;
+/// Maximum concurrent open vault handles tracked by the zero-heap C ABI table.
+pub const MAX_C_ABI_VAULTS: usize = 16;
 
-/// Base FD returned by `abanto_fs_open` (avoids POSIX stdio 0/1/2).
-pub const C_ABI_FD_BASE: i32 = 3;
+/// Base vault handle returned by `abanto_fs_open` (avoids legacy 0/1/2 stdio slots).
+pub const C_ABI_VAULT_BASE: i32 = 3;
 
 /// Fixed `.bss` scratch capacity for offset-seeking VFS reads.
 pub const C_ABI_FS_SCRATCH_BYTES: usize = 4096;
@@ -40,7 +40,7 @@ const GDI_CMD_SIZE: usize = size_of::<GdiBufferCommand>();
 
 const _: () = assert!(GDI_CMD_SIZE == 52);
 
-/// Open flags matching `ABANTO_FS_O_*` in `abanto_sdk.h`.
+/// Access flags matching `VAULT_ACCESS_*` in `abanto_sdk.h`.
 pub const VAULT_ACCESS_READ: u32 = 1 << 0;
 pub const VAULT_ACCESS_WRITE: u32 = 1 << 1;
 pub const VAULT_ACCESS_FORGE: u32 = 1 << 2;
@@ -145,7 +145,7 @@ impl CAbiWindow {
 }
 
 #[derive(Copy, Clone)]
-struct CAbiFd {
+struct CAbiVault {
     active: bool,
     flags: u32,
     offset: usize,
@@ -153,7 +153,7 @@ struct CAbiFd {
     uri: [u8; 96],
 }
 
-impl CAbiFd {
+impl CAbiVault {
     const EMPTY: Self = Self {
         active: false,
         flags: 0,
@@ -169,7 +169,7 @@ impl CAbiFd {
 
 static mut C_ABI_CAPS: CAbiCaps = CAbiCaps::EMPTY;
 static mut C_ABI_WINDOWS: [CAbiWindow; MAX_C_ABI_WINDOWS] = [CAbiWindow::EMPTY; MAX_C_ABI_WINDOWS];
-static mut C_ABI_FDS: [CAbiFd; MAX_C_ABI_FDS] = [CAbiFd::EMPTY; MAX_C_ABI_FDS];
+static mut C_ABI_VAULTS: [CAbiVault; MAX_C_ABI_VAULTS] = [CAbiVault::EMPTY; MAX_C_ABI_VAULTS];
 static mut C_ABI_IO_SCRATCH: [u8; C_ABI_FS_SCRATCH_BYTES] = [0; C_ABI_FS_SCRATCH_BYTES];
 
 #[inline]
@@ -227,12 +227,12 @@ fn win_index(win_id: i32) -> Option<usize> {
 }
 
 #[inline]
-fn fd_index(fd: i32) -> Option<usize> {
-    if fd < C_ABI_FD_BASE {
+fn vault_slot_index(vault_handle: i32) -> Option<usize> {
+    if vault_handle < C_ABI_VAULT_BASE {
         return None;
     }
-    let idx = (fd - C_ABI_FD_BASE) as usize;
-    if idx < MAX_C_ABI_FDS {
+    let idx = (vault_handle - C_ABI_VAULT_BASE) as usize;
+    if idx < MAX_C_ABI_VAULTS {
         Some(idx)
     } else {
         None
@@ -666,7 +666,7 @@ pub extern "C" fn abanto_gui_present(win_id: i32) -> i32 {
     0
 }
 
-/// Opens an official `abanto://` or `usb0://` VFS URI and returns a descriptor (`>= 3`).
+/// Opens an official `abanto://` or `usb0://` VFS URI and returns a vault handle (`>= 3`).
 #[no_mangle]
 pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u32) -> i32 {
     if path_ptr.is_null() || path_len == 0 || path_len > 96 {
@@ -682,11 +682,11 @@ pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u3
     }
 
     let slot_idx = unsafe {
-        let fds = &*core::ptr::addr_of!(C_ABI_FDS);
+        let vaults = &*core::ptr::addr_of!(C_ABI_VAULTS);
         let mut found: Option<usize> = None;
         let mut i = 0usize;
-        while i < MAX_C_ABI_FDS {
-            if !fds[i].active {
+        while i < MAX_C_ABI_VAULTS {
+            if !vaults[i].active {
                 found = Some(i);
                 break;
             }
@@ -698,7 +698,7 @@ pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u3
         return SdkError::RegistryFull as i32;
     };
 
-    let mut entry = CAbiFd::EMPTY;
+    let mut entry = CAbiVault::EMPTY;
     entry.active = true;
     entry.flags = if flags == 0 { VAULT_ACCESS_READ } else { flags };
     entry.offset = 0;
@@ -706,15 +706,15 @@ pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u3
     entry.uri[..path_len].copy_from_slice(raw_uri);
 
     unsafe {
-        (*core::ptr::addr_of_mut!(C_ABI_FDS))[idx] = entry;
+        (*core::ptr::addr_of_mut!(C_ABI_VAULTS))[idx] = entry;
     }
-    C_ABI_FD_BASE + (idx as i32)
+    C_ABI_VAULT_BASE + (idx as i32)
 }
 
-/// Reads up to `len` bytes from an open descriptor `fd` via zero-heap `sys_vfs_dispatch`.
+/// Reads up to `len` bytes from an open `vault_handle` via zero-heap `sys_vfs_dispatch`.
 #[no_mangle]
-pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
-    let Some(idx) = fd_index(fd) else {
+pub extern "C" fn abanto_fs_read(vault_handle: i32, buf: *mut u8, len: usize) -> isize {
+    let Some(idx) = vault_slot_index(vault_handle) else {
         return SdkError::NotFound as isize;
     };
     if buf.is_null() {
@@ -729,7 +729,7 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     }
 
     let (flags, offset, uri_buf, uri_len) = unsafe {
-        let entry = &(*core::ptr::addr_of!(C_ABI_FDS))[idx];
+        let entry = &(*core::ptr::addr_of!(C_ABI_VAULTS))[idx];
         if !entry.active {
             return SdkError::NotFound as isize;
         }
@@ -754,7 +754,7 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
         }
         let n = (req.bytes_transferred as usize).min(cap);
         unsafe {
-            (*core::ptr::addr_of_mut!(C_ABI_FDS))[idx].offset = n;
+            (*core::ptr::addr_of_mut!(C_ABI_VAULTS))[idx].offset = n;
         }
         return n as isize;
     }
@@ -775,15 +775,15 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     let dst = unsafe { core::slice::from_raw_parts_mut(buf, take) };
     dst.copy_from_slice(&scratch[offset..offset + take]);
     unsafe {
-        (*core::ptr::addr_of_mut!(C_ABI_FDS))[idx].offset = offset + take;
+        (*core::ptr::addr_of_mut!(C_ABI_VAULTS))[idx].offset = offset + take;
     }
     take as isize
 }
 
-/// Writes up to `len` bytes to an open descriptor `fd` via zero-heap `sys_vfs_dispatch`.
+/// Writes up to `len` bytes to an open `vault_handle` via zero-heap `sys_vfs_dispatch`.
 #[no_mangle]
-pub extern "C" fn abanto_fs_write(fd: i32, buf: *const u8, len: usize) -> isize {
-    let Some(idx) = fd_index(fd) else {
+pub extern "C" fn abanto_fs_write(vault_handle: i32, buf: *const u8, len: usize) -> isize {
+    let Some(idx) = vault_slot_index(vault_handle) else {
         return SdkError::NotFound as isize;
     };
     if buf.is_null() {
@@ -798,7 +798,7 @@ pub extern "C" fn abanto_fs_write(fd: i32, buf: *const u8, len: usize) -> isize 
     }
 
     let (flags, uri_buf, uri_len) = unsafe {
-        let entry = &(*core::ptr::addr_of!(C_ABI_FDS))[idx];
+        let entry = &(*core::ptr::addr_of!(C_ABI_VAULTS))[idx];
         if !entry.active {
             return SdkError::NotFound as isize;
         }
@@ -822,25 +822,25 @@ pub extern "C" fn abanto_fs_write(fd: i32, buf: *const u8, len: usize) -> isize 
         return rc as isize;
     }
     unsafe {
-        let entry = &mut (*core::ptr::addr_of_mut!(C_ABI_FDS))[idx];
+        let entry = &mut (*core::ptr::addr_of_mut!(C_ABI_VAULTS))[idx];
         let _ = entry.uri_bytes();
         entry.offset = entry.offset.saturating_add(n);
     }
     n as isize
 }
 
-/// Closes an open descriptor slot in the zero-heap C ABI table.
+/// Closes an open vault handle slot in the zero-heap C ABI table.
 #[no_mangle]
-pub extern "C" fn abanto_fs_close(fd: i32) -> i32 {
-    let Some(idx) = fd_index(fd) else {
+pub extern "C" fn abanto_fs_close(vault_handle: i32) -> i32 {
+    let Some(idx) = vault_slot_index(vault_handle) else {
         return SdkError::NotFound as i32;
     };
     unsafe {
-        let entry = &mut (*core::ptr::addr_of_mut!(C_ABI_FDS))[idx];
+        let entry = &mut (*core::ptr::addr_of_mut!(C_ABI_VAULTS))[idx];
         if !entry.active {
             return SdkError::NotFound as i32;
         }
-        *entry = CAbiFd::EMPTY;
+        *entry = CAbiVault::EMPTY;
     }
     0
 }
@@ -992,12 +992,31 @@ pub extern "C" fn abanto_doorbell_ring(doorbell_id: u64, batch_count: u64) -> is
 }
 
 /// Core-pinned zero-syscall Ring-3 <-> Ring-3 fastpath push.
+/// Returns `0` if pushed and peer is actively polling (no syscall kick needed),
+/// `1` if pushed and peer is sleeping (`SYS_DOORBELL_RING` recommended),
+/// `-5` (`BufferTooSmall`) if the ring is full, or negative `SyscallError`/`SdkError`.
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_push_fastpath(
     ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
     desc: *const abanto_abi::doorbell::DoorbellDesc,
 ) -> i32 {
-    abanto_doorbell_push(ring_ptr, desc)
+    if ring_ptr.is_null() || desc.is_null() {
+        return SyscallError::InvalidPointer as i32;
+    }
+    let hdr = unsafe { &*ring_ptr };
+    if !hdr.is_valid() {
+        return SdkError::InvalidHeader as i32;
+    }
+    let entry = unsafe { core::ptr::read_unaligned(desc) };
+    let (pushed, needs_kick) = hdr.try_push_fastpath(&entry);
+    if !pushed {
+        return SdkError::BufferTooSmall as i32;
+    }
+    if needs_kick {
+        1
+    } else {
+        0
+    }
 }
 
 /// Pins the calling domain to a specific AP core ID for zero-syscall core-affinity IPC.

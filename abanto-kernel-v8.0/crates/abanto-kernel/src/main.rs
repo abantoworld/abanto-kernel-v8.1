@@ -249,10 +249,18 @@ pub extern "C" fn _start() -> ! {
     // Calibrate & start BSP Local APIC ~2 ms periodic preemption timer before waking APs
     let lapic_2ms_ticks = arch::apic::init_bsp_apic();
     kprintln!(
-        "[APIC] LAPIC periodic timer active (vec={:#x}, IPI={:#x}, 2ms={} ticks)",
+        "[APIC] Mode={} x2APIC={} (vec={:#x}, IPI={:#x}, 2ms={} ticks)",
+        arch::apic::apic_mode_name(),
+        arch::apic::x2apic_active(),
         arch::apic::LAPIC_TIMER_VECTOR,
         arch::apic::IPI_TLB_SHOOTDOWN_VECTOR,
         lapic_2ms_ticks
+    );
+    kprintln!(
+        "[PULSE] ChronoPulse={} ARAT={} TSC-Deadline={}",
+        arch::apic::chronopulse_mode_name(),
+        arch::apic::arat_active(),
+        arch::apic::tsc_deadline_active()
     );
 
     // Wake all SMP AP cores after APIC, NIC & memory structures are initialized
@@ -260,8 +268,28 @@ pub extern "C" fn _start() -> ! {
     arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
     kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
 
+    let nvme_q_count = hw::nvme::init_per_core_queues(hw_header.online_cpu_count);
+    let nic_q_count = hw::nic::init_rss_queues(hw_header.online_cpu_count);
+    kprintln!("[NVMe] MultiQueue={} pairs bound across {} core(s)", nvme_q_count, hw_header.online_cpu_count);
+    kprintln!("[NIC] RSSQueues={} queues bound across {} core(s)", nic_q_count, hw_header.online_cpu_count);
+
+    proc::watchdog::init_watchdog();
+    kprintln!("[WATCHDOG] Self-Healing Domain Watchdog online (OS-independent nucleus)");
+
     proc::epoch::init_epoch_engine();
+    proc::epoch::emit_telemetry_sample();
     kprintln!("[FASTPATH] Core-Pinned Ring-3<->Ring-3 Doorbell active");
+
+    let hw_manifest = build_hardware_manifest(&hw_header, numa_nodes, &iommu_st, &mm_caps);
+    kprintln!(
+        "[NUCLEUS] Manifest cores={} numa={} nvme_q={} nic_q={} pci_caps={} flags={:#x}",
+        hw_manifest.online_cores,
+        hw_manifest.numa_nodes,
+        hw_manifest.nvme_queue_pairs,
+        hw_manifest.nic_rss_queues,
+        hw_manifest.pci_bar_caps,
+        hw_manifest.flags
+    );
 
     // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores
     if let Some(idx) = nvme_pci_idx {
@@ -401,3 +429,46 @@ pub extern "C" fn _start() -> ! {
     kprintln!("[KERNEL] Handing off to isolated Ring-3 domains...");
     proc::domain::start_first_domain();
 }
+
+/// Builds the zero-config OS-independent `HardwareCapabilityManifest` summarizing
+/// discovered PCIe/DMA/IRQ/multi-queue capabilities without coupling to any userspace OS.
+pub fn build_hardware_manifest(
+    hw_header: &HardwareInventoryHeader,
+    numa_nodes: usize,
+    iommu: &hw::iommu::IommuStatus,
+    mm_caps: &mm::paging::PagingHardwareCaps,
+) -> abanto_abi::nucleus::HardwareCapabilityManifest {
+    use abanto_abi::nucleus::HardwareCapabilityManifest;
+    let mut flags = HardwareCapabilityManifest::FLAG_FASTPATH_DOORBELL
+        | HardwareCapabilityManifest::FLAG_EPOCH_RECLAIM
+        | HardwareCapabilityManifest::FLAG_WATCHDOG_ACTIVE;
+    if iommu.translation_active || iommu.cheri_bounds_active {
+        flags |= HardwareCapabilityManifest::FLAG_IOMMU_ACTIVE;
+    }
+    if arch::apic::x2apic_active() {
+        flags |= HardwareCapabilityManifest::FLAG_X2APIC_ACTIVE;
+    }
+    if arch::apic::tsc_deadline_active() {
+        flags |= HardwareCapabilityManifest::FLAG_CHRONOPULSE_ACTIVE;
+    }
+    if mm_caps.page_1g_active {
+        flags |= HardwareCapabilityManifest::FLAG_PAGE_1G_ACTIVE;
+    }
+    let nvme_q = hw::nvme::nvme_queue_count();
+    let nic_q = hw::nic::nic_rss_queue_count();
+    HardwareCapabilityManifest {
+        pci_bar_caps: hw_header.pci_device_count,
+        dma_arena_caps: (nvme_q as u32).saturating_add(nic_q as u32),
+        irq_channel_caps: hw_header
+            .nvme_controller_count
+            .saturating_add(hw_header.nic_controller_count)
+            .saturating_add(hw_header.xhci_controller_count),
+        online_cores: hw_header.online_cpu_count,
+        numa_nodes: numa_nodes as u32,
+        nvme_queue_pairs: nvme_q,
+        nic_rss_queues: nic_q,
+        flags,
+        _reserved: 0,
+    }
+}
+

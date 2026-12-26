@@ -9,6 +9,7 @@ pub mod doorbell;
 pub mod gdi_mgr;
 pub mod grant;
 pub mod scheduler;
+pub mod watchdog;
 
 use ai_shield::{AiBehavioralShield, BehavioralVerdict, DomainBehaviorProfile};
 use hw_enclave::{HardwareEnclaveContext, HardwareSecurityEnclaveManager, TeeHardwareCaps};

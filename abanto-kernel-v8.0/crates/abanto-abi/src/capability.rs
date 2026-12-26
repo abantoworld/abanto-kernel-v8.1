@@ -58,6 +58,8 @@ pub enum CapabilityKind {
     PowerControl = 14,
     NetSocketEndpoint = 15,
     GdiDevice = 16,
+    DmaArena = 17,
+    TelemetryRing = 18,
 }
 
 #[repr(C)]

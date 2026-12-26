@@ -228,6 +228,19 @@ impl DoorbellRingHeader {
             .store(if armed { 1 } else { 0 }, Ordering::Release);
     }
 
+    /// Zero-syscall Ring-3 <-> Ring-3 fastpath push:
+    /// Pushes `desc` directly into shared SPSC memory and returns `(true, needs_wake)`.
+    /// When the pinned peer service is actively polling (`notify_armed == 0`), `needs_wake` is
+    /// `false` so the producer completely avoids trapping into Ring-0 (`SYS_DOORBELL_RING`).
+    #[inline]
+    pub fn try_push_fastpath(&self, desc: &DoorbellDesc) -> (bool, bool) {
+        if self.try_push(desc).is_err() {
+            return (false, false);
+        }
+        fence(Ordering::SeqCst);
+        (true, self.needs_kick())
+    }
+
     #[inline]
     pub fn bump_irq_seq(&self) -> u32 {
         self.irq_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
