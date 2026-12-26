@@ -176,6 +176,9 @@ fn main() {
             fs::write(img_path, &disk).expect("write disk image");
             println!("[xtask] Formatted GPT Partition 2 (ABANTO-AFS24) at LBA {part_start} ({part_sectors} sectors, {} files)", refs.len());
         }
+        "export-sdk" => {
+            export_sdk_kit(&root);
+        }
         "-h" | "--help" | "help" => {
             print_usage();
         }
@@ -210,7 +213,8 @@ fn print_usage() {
            cargo xtask run   [--release]\n\
            cargo xtask kani\n\
            cargo xtask pack-adm <input_elf> <output_adm> <module_id> <vid_hex> <did_hex> [--seal]\n\
-           cargo xtask pack-aep-pqc <input_elf> <output_aep> <app_id> <app_rev>\n"
+           cargo xtask pack-aep-pqc <input_elf> <output_aep> <app_id> <app_rev>\n\
+           cargo xtask export-sdk\n"
     );
 }
 
@@ -2831,4 +2835,220 @@ fn assemble_hybrid_disk_image(
     disk[(TOTAL_SECTORS - 1) * SECTOR_SIZE..TOTAL_SECTORS * SECTOR_SIZE].copy_from_slice(&bak_hdr);
 
     fs::write(img_path, &disk).expect("write build/abanto.img");
+}
+
+fn export_sdk_kit(root: &Path) {
+    let build_dir = root.join("build");
+    let kit_dir = build_dir.join("abanto-sdk-kit");
+    let zip_path = build_dir.join("abanto-sdk-kit.zip");
+
+    if kit_dir.exists() {
+        let _ = fs::remove_dir_all(&kit_dir);
+    }
+    let _ = fs::remove_file(&zip_path);
+
+    let bin_dir = kit_dir.join("bin");
+    let lib_dir = kit_dir.join("lib");
+    let inc_dir = kit_dir.join("include");
+    let lnk_dir = kit_dir.join("linker");
+    let tpl_dir = kit_dir.join("templates");
+    let ex_dir = tpl_dir.join("c_examples");
+    for d in [&bin_dir, &lib_dir, &inc_dir, &lnk_dir, &tpl_dir, &ex_dir] {
+        fs::create_dir_all(d).unwrap_or_else(|e| {
+            eprintln!("[xtask] Failed to create {}: {e}", d.display());
+            exit(1);
+        });
+    }
+
+    // 1. Build host CLI binary `abanto-forge`
+    println!("[xtask] Building host CLI crate `abanto-forge` (--release)...");
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(["build", "-p", "abanto-forge", "--release"])
+        .status()
+        .expect("spawn cargo build -p abanto-forge");
+    assert!(status.success(), "cargo build -p abanto-forge --release failed");
+
+    let forge_bin_name = if cfg!(windows) { "abanto-forge.exe" } else { "abanto-forge" };
+    let forge_src = root.join("target/release").join(forge_bin_name);
+    let forge_dst = bin_dir.join(forge_bin_name);
+    fs::copy(&forge_src, &forge_dst).unwrap_or_else(|e| {
+        eprintln!("[xtask] Failed to copy {}: {e}", forge_src.display());
+        exit(1);
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&forge_dst) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&forge_dst, perms);
+        }
+    }
+
+    // 2. Build freestanding zero-heap `libabanto_sdk.a`
+    println!("[xtask] Building freestanding zero-heap `libabanto_sdk.a`...");
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "rustc",
+            "-p",
+            "abanto-sdk",
+            "--lib",
+            "--release",
+            "--target",
+            "x86_64-unknown-none",
+            "--features",
+            "staticlib-panic",
+            "-Z",
+            "build-std=core,compiler_builtins",
+            "-Z",
+            "build-std-features=compiler-builtins-mem",
+            "--",
+            "--crate-type=staticlib",
+        ])
+        .status()
+        .expect("spawn cargo rustc -p abanto-sdk staticlib");
+    assert!(status.success(), "cargo rustc -p abanto-sdk staticlib failed");
+
+    let sdk_lib_src = root.join("target/x86_64-unknown-none/release/libabanto_sdk.a");
+    let sdk_lib_dst = lib_dir.join("libabanto_sdk.a");
+    fs::copy(&sdk_lib_src, &sdk_lib_dst).unwrap_or_else(|e| {
+        eprintln!("[xtask] Failed to copy {}: {e}", sdk_lib_src.display());
+        exit(1);
+    });
+
+    // 3. Copy C ABI headers, linker scripts, and reference examples
+    for (src_rel, dst_path) in [
+        ("crates/abanto-sdk/include/abanto_sdk.h", inc_dir.join("abanto_sdk.h")),
+        ("crates/abanto-sdk/include/abanto_drv.h", inc_dir.join("abanto_drv.h")),
+        ("crates/sample-videoplayer-app/app-aep.ld", lnk_dir.join("app-aep.ld")),
+        ("crates/sample-audio-driver/driver-adm.ld", lnk_dir.join("driver-adm.ld")),
+        ("crates/abanto-sdk/examples/hello_c_app.c", ex_dir.join("hello_c_app.c")),
+        ("crates/abanto-sdk/examples/hello_c_drv.c", ex_dir.join("hello_c_drv.c")),
+    ] {
+        let src = root.join(src_rel);
+        fs::copy(&src, &dst_path).unwrap_or_else(|e| {
+            eprintln!("[xtask] Failed to copy {}: {e}", src.display());
+            exit(1);
+        });
+    }
+
+    // 4. Generate starter templates directly via the newly built `abanto-forge`
+    for (tpl_name, lang, kind) in [
+        ("hello_c_cli", "c", "cli"),
+        ("hello_rust_gui", "rust", "gui"),
+        ("hello_zig_drv", "zig", "drv"),
+    ] {
+        let s = Command::new(&forge_dst)
+            .current_dir(&tpl_dir)
+            .env("ABANTO_SDK_HOME", &kit_dir)
+            .args(["new", tpl_name, "--lang", lang, "--kind", kind])
+            .status()
+            .expect("spawn abanto-forge new for template");
+        assert!(s.success(), "abanto-forge new {tpl_name} failed");
+    }
+
+    // 5. Write developer guide
+    let guide = r#"# ABANTO-OS Standalone Developer SDK (`abanto-sdk-kit`)
+
+Build native, 100% `#![no_std]` / freestanding, strictly **Zero-Heap** `.aep` (`AEP8` v2 PQC-sealed) user applications and `.adm` (`ADM8` v2 PQC-signed/sealed) Ring-3 hardware drivers in **Rust, C/C++, or Zig** without needing the ABANTO kernel source tree.
+
+## Directory Layout
+
+- `bin/abanto-forge` — Standalone host CLI (`new`, `build`, `verify`)
+- `lib/libabanto_sdk.a` — Freestanding zero-heap C ABI runtime (`x86_64-unknown-none`)
+- `include/abanto_sdk.h` — User application ABI (`.aep` / `AEP8` v2)
+- `include/abanto_drv.h` — Ring-3 driver ABI (`.adm` / `ADM8` v2)
+- `linker/app-aep.ld` — App linker script (canonical VA `0x0300_0000`)
+- `linker/driver-adm.ld` — Driver linker script (canonical VA `0x0200_0000`)
+- `templates/` — Ready-to-build starter projects (`hello_c_cli`, `hello_rust_gui`, `hello_zig_drv`)
+
+## Prerequisites
+
+- **C/C++**: `clang`, `lld` (`ld.lld`), `llvm-strip` (optional, recommended)
+- **Rust**: nightly toolchain with `rust-src` and `x86_64-unknown-none` target
+- **Zig**: `zig` (optional, for Zig projects) + `lld` (`ld.lld`)
+
+## Quickstart
+
+```bash
+export ABANTO_SDK_HOME="$(pwd)"
+export PATH="$ABANTO_SDK_HOME/bin:$PATH"
+
+# 1. Scaffold a new project (--lang rust|c|zig, --kind gui|cli|drv)
+abanto-forge new my_app --lang c --kind cli
+# or:
+abanto-forge new my_gui --lang rust --kind gui
+abanto-forge new my_drv --lang zig --kind drv
+
+# 2. Compile, strip symbols, and PQC-seal (ML-KEM-512 + SHAKE-256 + ChaCha20-Poly1305 + SLH-DSA)
+abanto-forge build my_app
+
+# Optional: inject directly into GPT Partition 2 (`ABANTO-AFS24`) of abanto.img
+abanto-forge build my_app --install-img /path/to/abanto.img
+
+# 3. Verify cryptographic header, FNV-1a checksum, ML-KEM-512 decapsulation, Poly1305 & SLH-DSA tags
+abanto-forge verify my_app/build/my_app.aep
+```
+
+## IDE IntelliSense Setup
+
+Every project scaffolded by `abanto-forge new` includes:
+- `.cargo/config.toml` — configures VS Code `rust-analyzer` & RustRover for `x86_64-unknown-none`
+- `compile_flags.txt` — configures `clangd`, CLion, and VS Code C/C++ for freestanding `x86_64-unknown-none-elf`
+
+## Installing & Running Inside ABANTO-OS
+
+```text
+abanto-os> apm run abanto://apps/my_app.aep
+abanto-os> amk driver verify abanto://system/drivers/my_drv.adm
+abanto-os> amk driver load abanto://system/drivers/my_drv.adm
+```
+"#;
+    fs::write(kit_dir.join("SDK_DEVELOPER_GUIDE.md"), guide).unwrap_or_else(|e| {
+        eprintln!("[xtask] Failed to write SDK_DEVELOPER_GUIDE.md: {e}");
+        exit(1);
+    });
+
+    // 6. Archive into build/abanto-sdk-kit.zip (preserving executable bits)
+    let zip_ok = Command::new("zip")
+        .current_dir(&build_dir)
+        .args(["-r", "-q", "abanto-sdk-kit.zip", "abanto-sdk-kit"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !zip_ok {
+        let py_script = r#"
+import os, stat, sys, zipfile
+build_dir, out_zip = sys.argv[1], sys.argv[2]
+root = os.path.join(build_dir, "abanto-sdk-kit")
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for dp, _, fns in os.walk(root):
+        for fn in sorted(fns):
+            fp = os.path.join(dp, fn)
+            arc = os.path.relpath(fp, build_dir)
+            zi = zipfile.ZipInfo.from_file(fp, arc)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            mode = os.stat(fp).st_mode
+            zi.external_attr = (stat.S_IMODE(mode) & 0xFFFF) << 16
+            with open(fp, "rb") as fh:
+                zf.writestr(zi, fh.read())
+"#;
+        let py_ok = Command::new("python3")
+            .args(["-c", py_script])
+            .arg(&build_dir)
+            .arg(&zip_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(py_ok, "Failed to package build/abanto-sdk-kit.zip via zip or python3");
+    }
+
+    let zip_len = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "[xtask] Exported standalone SDK kit -> {} ({zip_len} bytes)",
+        zip_path.display()
+    );
 }

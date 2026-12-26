@@ -799,3 +799,9 @@ pub fn sdk_power_control(power_cap: u64, mode: u64) -> i64 {
 pub fn sdk_reboot_via_service(power_cap: u64) -> i64 {
     sdk_power_control(power_cap, POWER_MODE_RESTART)
 }
+
+#[cfg(feature = "staticlib-panic")]
+#[panic_handler]
+fn staticlib_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    sys_exit(-1i64 as u64);
+}

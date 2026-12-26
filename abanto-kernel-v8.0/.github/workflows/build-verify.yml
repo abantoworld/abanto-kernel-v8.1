@@ -42,7 +42,9 @@ jobs:
             lld \
             llvm \
             qemu-system-x86 \
-            ovmf
+            ovmf \
+            zip \
+            unzip
 
       - name: Install Rust nightly toolchain and bare-metal targets
         shell: bash
@@ -68,7 +70,8 @@ jobs:
           pat = re.compile(r"\b(?:extern\s+crate\s+alloc|use\s+alloc::|alloc::|std::)\b")
           hits = []
           root = os.path.join("abanto-kernel-v8.0", "crates")
-          for dp, _, fns in os.walk(root):
+          for dp, dirs, fns in os.walk(root):
+              dirs[:] = [d for d in dirs if d != "abanto-forge"]
               for fn in sorted(fns):
                   if not fn.endswith(".rs"):
                       continue
@@ -116,6 +119,23 @@ jobs:
           set -euo pipefail
           cargo xtask build --release
           ls -lh build/abanto.img
+
+      - name: Export and test standalone SDK kit
+        working-directory: abanto-kernel-v8.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo xtask export-sdk
+          test -s build/abanto-sdk-kit.zip
+          rm -rf /tmp/abanto-sdk-ci
+          mkdir -p /tmp/abanto-sdk-ci
+          unzip -q build/abanto-sdk-kit.zip -d /tmp/abanto-sdk-ci
+          export ABANTO_SDK_HOME=/tmp/abanto-sdk-ci/abanto-sdk-kit
+          chmod +x "${ABANTO_SDK_HOME}/bin/abanto-forge"
+          cd /tmp/abanto-sdk-ci
+          "${ABANTO_SDK_HOME}/bin/abanto-forge" new ci_demo --lang c --kind cli
+          "${ABANTO_SDK_HOME}/bin/abanto-forge" build ci_demo
+          "${ABANTO_SDK_HOME}/bin/abanto-forge" verify ci_demo/build/ci_demo.aep
 
       - name: Run 25-second headless QEMU boot test and verify markers
         working-directory: abanto-kernel-v8.0
@@ -171,4 +191,12 @@ jobs:
           path: |
             abanto-kernel-v8.0/build/abanto.img
             abanto-kernel-v8.0/serial.log
+          if-no-files-found: warn
+
+      - name: Upload standalone SDK kit artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: abanto-sdk-kit
+          path: abanto-kernel-v8.0/build/abanto-sdk-kit.zip
           if-no-files-found: warn

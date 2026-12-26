@@ -10,5 +10,9 @@ path = "src/lib.rs"
 test = false
 bench = false
 
+[features]
+default = []
+staticlib-panic = []
+
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }
