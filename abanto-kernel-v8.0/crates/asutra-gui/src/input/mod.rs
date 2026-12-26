@@ -20,7 +20,7 @@ use crate::widgets::{
     launch_icon_action, refresh_adm_state,
 };
 use crate::window::{
-    win_mut, win_ref, IconAction, InteractionState, ResizeEdge, SnapMode, WindowKind,
+    win_mut, win_ref, IconAction, InteractionState, LayoutMode, ResizeEdge, SnapMode, WindowKind,
     WindowManager, MAX_WINDOWS,
 };
 
@@ -93,11 +93,14 @@ pub fn decode_key_event(ev: &AsutraInputEvent) -> KeyAction {
 
 pub const MAX_COALESCED_EVENTS: usize = 64;
 
-/// Coalesced per-tick input snapshot: consecutive `MouseMove` micro-events collapse into
-/// a single final `(cursor_x, cursor_y)` while keys, scrolls, and button edges stay intact.
+/// Coalesced per-tick input snapshot: consecutive `MouseMove` micro-events from
+/// `hybrid_input.adm` / xHCI HID collapse into a single `(total_dx, total_dy)` and final
+/// `(cursor_x, cursor_y)` before calling `process_pointer_pulse()`.
 pub struct CoalescedInputBatch {
     pub cursor_x: i32,
     pub cursor_y: i32,
+    pub total_dx: i32,
+    pub total_dy: i32,
     pub buttons: u32,
     pub saw_move: bool,
     pub saw_left_press: bool,
@@ -111,13 +114,31 @@ pub struct CoalescedInputBatch {
 pub fn drain_and_coalesce_input(
     input_ring: Option<&AsutraInputRing>,
     input_cursor: &mut u32,
+    prev_cx: i32,
+    prev_cy: i32,
     prev_buttons: u32,
     screen_w: i32,
     screen_h: i32,
 ) -> CoalescedInputBatch {
-    let (mut cur_x, mut cur_y, live_btn) = sample_pointer_state(input_ring, screen_w, screen_h);
+    let max_x = (screen_w - 1).max(0);
+    let max_y = (screen_h - 1).max(0);
+    let (init_x, init_y, init_btn) = sample_pointer_state(input_ring, screen_w, screen_h);
+    let start_x = if prev_cx >= 0 {
+        prev_cx.clamp(0, max_x)
+    } else {
+        init_x.clamp(0, max_x)
+    };
+    let start_y = if prev_cy >= 0 {
+        prev_cy.clamp(0, max_y)
+    } else {
+        init_y.clamp(0, max_y)
+    };
+    let mut cur_x = start_x;
+    let mut cur_y = start_y;
+    let mut total_dx: i32 = 0;
+    let mut total_dy: i32 = 0;
     let mut last_btn = prev_buttons;
-    let mut cur_buttons = live_btn;
+    let mut cur_buttons = init_btn;
     let mut saw_move = false;
     let mut saw_left_press = false;
     let mut saw_left_release = false;
@@ -133,8 +154,17 @@ pub fn drain_and_coalesce_input(
             };
             if ev.kind == InputEventKind::MouseMove as u16 {
                 if ev._pad == INPUT_FLAG_ABSOLUTE {
-                    cur_x = (ev.dx as i32).clamp(0, (screen_w - 1).max(0));
-                    cur_y = (ev.dy as i32).clamp(0, (screen_h - 1).max(0));
+                    let nx = (ev.dx as i32).clamp(0, max_x);
+                    let ny = (ev.dy as i32).clamp(0, max_y);
+                    total_dx = total_dx.saturating_add(nx - cur_x);
+                    total_dy = total_dy.saturating_add(ny - cur_y);
+                    cur_x = nx;
+                    cur_y = ny;
+                } else {
+                    total_dx = total_dx.saturating_add(ev.dx as i32);
+                    total_dy = total_dy.saturating_add(ev.dy as i32);
+                    cur_x = cur_x.saturating_add(ev.dx as i32).clamp(0, max_x);
+                    cur_y = cur_y.saturating_add(ev.dy as i32).clamp(0, max_y);
                 }
                 cur_buttons = ev.buttons as u32;
                 saw_move = true;
@@ -153,8 +183,19 @@ pub fn drain_and_coalesce_input(
                     saw_middle_press = true;
                 }
                 if ev._pad == INPUT_FLAG_ABSOLUTE {
-                    cur_x = (ev.dx as i32).clamp(0, (screen_w - 1).max(0));
-                    cur_y = (ev.dy as i32).clamp(0, (screen_h - 1).max(0));
+                    let nx = (ev.dx as i32).clamp(0, max_x);
+                    let ny = (ev.dy as i32).clamp(0, max_y);
+                    total_dx = total_dx.saturating_add(nx - cur_x);
+                    total_dy = total_dy.saturating_add(ny - cur_y);
+                    cur_x = nx;
+                    cur_y = ny;
+                    saw_move = true;
+                } else if ev.dx != 0 || ev.dy != 0 {
+                    total_dx = total_dx.saturating_add(ev.dx as i32);
+                    total_dy = total_dy.saturating_add(ev.dy as i32);
+                    cur_x = cur_x.saturating_add(ev.dx as i32).clamp(0, max_x);
+                    cur_y = cur_y.saturating_add(ev.dy as i32).clamp(0, max_y);
+                    saw_move = true;
                 }
                 last_btn = eb;
                 cur_buttons = eb;
@@ -167,6 +208,26 @@ pub fn drain_and_coalesce_input(
                 }
             }
         }
+    }
+
+    // Reconcile with live atomic ring cursor after draining so out-of-band / overflowed updates stay in sync.
+    let (live_x, live_y, live_btn) = sample_pointer_state(input_ring, screen_w, screen_h);
+    let live_cx = live_x.clamp(0, max_x);
+    let live_cy = live_y.clamp(0, max_y);
+    if !saw_move && (live_cx != cur_x || live_cy != cur_y) {
+        total_dx = live_cx - cur_x;
+        total_dy = live_cy - cur_y;
+        cur_x = live_cx;
+        cur_y = live_cy;
+        saw_move = true;
+    } else if saw_move && (live_cx != cur_x || live_cy != cur_y) {
+        cur_x = live_cx;
+        cur_y = live_cy;
+        total_dx = cur_x - start_x;
+        total_dy = cur_y - start_y;
+    }
+    if cur_buttons == init_btn {
+        cur_buttons = live_btn;
     }
 
     // Fallback edge detection if live atomic buttons updated without a MouseButton ring entry
@@ -186,6 +247,8 @@ pub fn drain_and_coalesce_input(
     CoalescedInputBatch {
         cursor_x: cur_x,
         cursor_y: cur_y,
+        total_dx,
+        total_dy,
         buttons: cur_buttons,
         saw_move,
         saw_left_press,
@@ -203,23 +266,14 @@ pub fn process_input_frame(
     coalesced_events: &[AsutraInputEvent],
     cx: i32,
     cy: i32,
-    left_down: bool,
-    left_pressed: bool,
-    left_released: bool,
-    right_pressed: bool,
-    middle_pressed: bool,
-    clock_ticks: u64,
+    _clock_ticks: u64,
     volume: &mut GuiVfsClient,
     hw: &HardwareInventoryHeader,
     mod_cap: Option<u64>,
     power_cap: Option<u64>,
     net_sock_cap: Option<u64>,
-    input_cap: Option<u64>,
 ) -> bool {
-    let w = wm.screen_w;
-    let h = wm.screen_h;
-    let mut ui_changed = left_pressed || left_released || right_pressed || middle_pressed;
-
+    let mut ui_changed = false;
     for ev in coalesced_events {
         if ev.kind == InputEventKind::KeyPress as u16 {
             ui_changed = true;
@@ -262,6 +316,32 @@ pub fn process_input_frame(
         }
     }
 
+    ui_changed
+}
+
+/// Processes the single per-frame coalesced pointer pulse `(total_dx, total_dy)` and button state.
+#[allow(clippy::too_many_arguments)]
+pub fn process_pointer_pulse(
+    wm: &mut WindowManager,
+    total_dx: i32,
+    total_dy: i32,
+    cx: i32,
+    cy: i32,
+    left_down: bool,
+    left_pressed: bool,
+    left_released: bool,
+    right_pressed: bool,
+    middle_pressed: bool,
+    clock_ticks: u64,
+    volume: &mut GuiVfsClient,
+    mod_cap: Option<u64>,
+    power_cap: Option<u64>,
+    net_sock_cap: Option<u64>,
+    input_cap: Option<u64>,
+) -> bool {
+    let w = wm.screen_w;
+    let h = wm.screen_h;
+    let mut ui_changed = left_pressed || left_released || right_pressed || middle_pressed;
     if right_pressed {
         wm.start_menu_open = false;
         if cy < h - TASKBAR_H {
@@ -348,6 +428,10 @@ pub fn process_input_frame(
                 wm.interaction_state = InteractionState::PayloadDragging;
             }
         } else if let Some(slot) = wm.dragging_win {
+            // Switch auto-tiling -> floating automatically so tiling never fights user dragging.
+            if wm.layout_mode == LayoutMode::AutoTile {
+                wm.layout_mode = LayoutMode::Floating;
+            }
             wm.interaction_state = InteractionState::WindowDragging;
             let wa = wm.work_area();
             let old_rect = win_ref(slot).rect;
@@ -371,11 +455,12 @@ pub fn process_input_frame(
             let max_x = (wa.w - 48).max(min_x);
             let new_x = (cx - wm.win_drag_off_x).clamp(min_x, max_x);
             let new_y = (cy - wm.win_drag_off_y).clamp(0, (wa.h - 32).max(0));
-            // 1px movement dead-zone: skip dirtying & re-composition when position unchanged
-            if new_x != old_rect.x
-                || new_y != old_rect.y
-                || w_mut.rect.w != old_rect.w
-                || w_mut.rect.h != old_rect.h
+            // 1px movement dead-zone using coalesced pointer delta: skip redundant damage & redraws
+            if (total_dx != 0 || total_dy != 0 || left_pressed)
+                && (new_x != old_rect.x
+                    || new_y != old_rect.y
+                    || w_mut.rect.w != old_rect.w
+                    || w_mut.rect.h != old_rect.h)
             {
                 w_mut.rect.x = new_x;
                 w_mut.rect.y = new_y;
@@ -399,8 +484,15 @@ pub fn process_input_frame(
                 SnapMode::None
             };
             if next_snap != wm.snap_preview {
+                let old_snap_r = wm.snap_preview_rect(wm.snap_preview);
+                let new_snap_r = wm.snap_preview_rect(next_snap);
+                let snap_dirty = old_snap_r.union(new_snap_r);
                 wm.snap_preview = next_snap;
-                wm.damage.mark_full();
+                wm.damage.mark_dirty(snap_dirty);
+                wm.drag_union_dirty = Some(match wm.drag_union_dirty {
+                    Some(prev) => prev.union(snap_dirty),
+                    None => snap_dirty,
+                });
                 ui_changed = true;
             }
         } else if let Some(slot) = wm.resizing_win {
@@ -699,6 +791,7 @@ fn handle_window_press(
             wm.last_title_click_x = cx;
             wm.last_title_click_y = cy;
             wm.dragging_win = Some(slot);
+            wm.switch_to_floating();
             wm.win_drag_off_x = cx - r.x;
             wm.win_drag_off_y = cy - r.y;
             wm.drag_locked_w = r.w;

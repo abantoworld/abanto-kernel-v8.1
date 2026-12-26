@@ -326,6 +326,49 @@ impl DisplayModeState {
         }
     }
 
+    /// Copies `pixels` 32-bit pixels from `src_shadow` to visible VRAM (`dst_vram`)
+    /// using strictly aligned 64-bit `u64` volatile writes.
+    #[inline]
+    unsafe fn present_to_vram(
+        mut dst_vram: *mut u32,
+        mut src_shadow: *const u32,
+        mut pixels: usize,
+    ) {
+        if pixels == 0 || dst_vram.is_null() || src_shadow.is_null() {
+            return;
+        }
+        if ((dst_vram as usize) & 7) != 0 {
+            unsafe {
+                core::ptr::write_volatile(dst_vram, core::ptr::read(src_shadow));
+                dst_vram = dst_vram.add(1);
+                src_shadow = src_shadow.add(1);
+            }
+            pixels -= 1;
+        }
+        let pairs = pixels / 2;
+        let dst64 = dst_vram as *mut u64;
+        let src64 = src_shadow as *const u64;
+        if ((src_shadow as usize) & 7) == 0 {
+            for i in 0..pairs {
+                unsafe {
+                    core::ptr::write_volatile(dst64.add(i), core::ptr::read(src64.add(i)));
+                }
+            }
+        } else {
+            for i in 0..pairs {
+                unsafe {
+                    core::ptr::write_volatile(dst64.add(i), core::ptr::read_unaligned(src64.add(i)));
+                }
+            }
+        }
+        if (pixels & 1) != 0 {
+            let tail = pixels - 1;
+            unsafe {
+                core::ptr::write_volatile(dst_vram.add(tail), core::ptr::read(src_shadow.add(tail)));
+            }
+        }
+    }
+
     /// Blits `dirty_rect` from `src_va` (ARGB32/BGRA32) into the PAT WC mapped GOP scanout.
     ///
     /// # Safety
@@ -337,7 +380,7 @@ impl DisplayModeState {
         src_h: u32,
         src_stride_bytes: u32,
         dirty: GdiRect,
-        simd: SimdCapabilities,
+        _simd: SimdCapabilities,
     ) -> bool {
         if self.gop_mapped_vaddr == 0 || src_va == 0 || self.gop_pitch_bytes == 0 {
             return false;
@@ -363,7 +406,7 @@ impl DisplayModeState {
             self.cursor_saved = false;
         }
 
-        let row_bytes = (clip.copy_w as usize) * 4;
+        let copy_px = clip.copy_w as usize;
         let dst_x_off = (clip.clip_x0 as usize) * 4;
         let src_x_off = (clip.clip_x0 as usize) * 4;
         for dy in 0..clip.copy_h {
@@ -372,7 +415,7 @@ impl DisplayModeState {
             let dst_line =
                 self.gop_mapped_vaddr + (py as u64) * (self.gop_pitch_bytes as u64) + dst_x_off as u64;
             unsafe {
-                blit_scanline_bytes(dst_line as *mut u8, src_line as *const u8, row_bytes, simd);
+                Self::present_to_vram(dst_line as *mut u32, src_line as *const u32, copy_px);
             }
         }
         true

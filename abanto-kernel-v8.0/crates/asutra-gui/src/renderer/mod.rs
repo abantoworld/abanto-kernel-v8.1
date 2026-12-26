@@ -49,7 +49,9 @@ fn draw_wallpaper_clipped(clip_c: &GpuCanvas, w: i32, h: i32, clip_r: Rect) {
     }
 }
 
-pub fn render_desktop_frame(
+/// Composes the desktop scene (damaged drag-union or full frame) + cursor into the off-screen `shadow_buffer`
+/// (`GpuCanvas` / `ScanoutTarget::backbuf_virt`) without presenting to visible VRAM yet.
+pub fn compose_frame(
     canvas: &GpuCanvas,
     wm: &WindowManager,
     volume: &GuiVfsClient,
@@ -246,6 +248,31 @@ pub fn render_desktop_frame(
         0xFF0F_172A,
         cursor_shape,
     ));
+}
+
+#[allow(dead_code)]
+pub fn render_desktop_frame(
+    canvas: &GpuCanvas,
+    wm: &WindowManager,
+    volume: &GuiVfsClient,
+    cx: i32,
+    cy: i32,
+    left_down: bool,
+    cursor_shape: u32,
+    clock_ticks: u64,
+    frame_idx: u64,
+) {
+    compose_frame(
+        canvas,
+        wm,
+        volume,
+        cx,
+        cy,
+        left_down,
+        cursor_shape,
+        clock_ticks,
+        frame_idx,
+    );
     canvas.push(AsutraGpuCommand::present_flip(frame_idx + 1));
 }
 

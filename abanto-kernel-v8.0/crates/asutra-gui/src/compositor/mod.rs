@@ -5,8 +5,8 @@
 //! `GdiClient` (`CapabilityKind::GdiDevice`), while text/ASBC overlays flush via `GpuCanvas`.
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand, ASUTRA_SHADER_MAGIC};
-use abanto_abi::gdi::{GdiRect, GDI_PRESENT_IMMEDIATE};
-use abanto_abi::syscall::sys_gpu_submit;
+use abanto_abi::gdi::{GdiRect, GDI_PRESENT_VSYNC};
+use abanto_abi::syscall::{sys_gpu_submit, sys_query_clock, sys_yield};
 
 use crate::api::GdiClient;
 use crate::layout::{Rect, TASKBAR_H};
@@ -910,7 +910,7 @@ pub fn commit_gdi_compositor_pass(
             }
 
             let _ = gdi.submit_commands();
-            let _ = gdi.present(dirty_rect, GDI_PRESENT_IMMEDIATE);
+            let _ = gdi.present(dirty_rect, GDI_PRESENT_VSYNC);
         }
     }
 
@@ -920,5 +920,214 @@ pub fn commit_gdi_compositor_pass(
 
     if poll_events {
         gdi.subscribe_events();
+    }
+}
+
+/// Frame pacing & VSync synchronizer (`#![no_std]`, zero heap).
+/// Synchronizes off-screen `shadow_buffer` completion and paces presentation to vertical blank / 60Hz ticks.
+pub struct FramePacer {
+    last_present_tick: u64,
+    min_frame_ticks: u64,
+}
+
+impl FramePacer {
+    pub const fn new(min_frame_ticks: u64) -> Self {
+        Self {
+            last_present_tick: 0,
+            min_frame_ticks: if min_frame_ticks == 0 { 1 } else { min_frame_ticks },
+        }
+    }
+
+    /// Waits for any in-flight GDI shadow-buffer fence and paces to the next VSync frame boundary.
+    pub fn wait_for_vsync(&mut self, gdi: &mut GdiClient) -> u64 {
+        let fence = gdi.last_fence;
+        if gdi.is_available() && fence.is_valid() {
+            let _ = gdi.wait_fence(fence, 2);
+        }
+        let mut now = sys_query_clock();
+        if self.last_present_tick != 0 {
+            let mut waits = 0u32;
+            while now.saturating_sub(self.last_present_tick) < self.min_frame_ticks && waits < 4 {
+                sys_yield();
+                now = sys_query_clock();
+                waits += 1;
+            }
+        }
+        self.last_present_tick = now;
+        now
+    }
+}
+
+/// Renders damaged scene geometry into `GdiClient`'s off-screen shadow surface (without presenting to VRAM yet).
+pub fn prepare_gdi_shadow_pass(
+    gdi: &mut GdiClient,
+    wm: &WindowManager,
+    scene_dirty: bool,
+) -> Option<GdiRect> {
+    if !gdi.is_available() || !gdi.is_virtio_gpu() || !scene_dirty {
+        return None;
+    }
+
+    let w = wm.screen_w.max(640) as u32;
+    let h = wm.screen_h.max(480) as u32;
+    if !gdi.ensure_surface(w, h) {
+        return None;
+    }
+
+    let mut rects = [Rect::ZERO; MAX_GUI_DAMAGE];
+    let (cnt, full_dirty) = wm.damage.snapshot_into(&mut rects);
+    let sw = gdi.surface_w as i32;
+    let sh = gdi.surface_h as i32;
+    let bbox = if full_dirty || cnt == 0 {
+        Some(GdiRect {
+            x: 0,
+            y: 0,
+            width: gdi.surface_w,
+            height: gdi.surface_h,
+        })
+    } else {
+        let mut have = false;
+        let mut bx0 = sw;
+        let mut by0 = sh;
+        let mut bx1 = 0i32;
+        let mut by1 = 0i32;
+        for i in 0..cnt {
+            let r = rects[i];
+            let x0 = r.x.clamp(0, sw);
+            let y0 = r.y.clamp(0, sh);
+            let x1 = r.x.saturating_add(r.w).clamp(0, sw);
+            let y1 = r.y.saturating_add(r.h).clamp(0, sh);
+            if x1 > x0 && y1 > y0 {
+                if x0 < bx0 {
+                    bx0 = x0;
+                }
+                if y0 < by0 {
+                    by0 = y0;
+                }
+                if x1 > bx1 {
+                    bx1 = x1;
+                }
+                if y1 > by1 {
+                    by1 = y1;
+                }
+                have = true;
+            }
+        }
+        if have && bx1 > bx0 && by1 > by0 {
+            Some(GdiRect {
+                x: bx0,
+                y: by0,
+                width: (bx1 - bx0) as u32,
+                height: (by1 - by0) as u32,
+            })
+        } else {
+            None
+        }
+    };
+
+    if let Some(dirty_rect) = bbox {
+        let dx0 = dirty_rect.x;
+        let dy0 = dirty_rect.y;
+        let dw = dirty_rect.width as i32;
+        let dh = dirty_rect.height as i32;
+        let dirty_bounds = Rect {
+            x: dx0,
+            y: dy0,
+            w: dw,
+            h: dh,
+        };
+
+        gdi.begin_batch();
+        if full_dirty {
+            gdi.push_clear(0xFF09_1D3A);
+        } else {
+            gdi.push_fill_rect(dx0, dy0, dw, dh, 0xFF09_1D3A, 255);
+        }
+
+        let sky = Rect {
+            x: 0,
+            y: 0,
+            w: wm.screen_w,
+            h: wm.screen_h / 2,
+        };
+        if sky.intersects(dirty_bounds) {
+            let sx0 = sky.x.max(dx0);
+            let sy0 = sky.y.max(dy0);
+            let sx1 = (sky.x + sky.w).min(dx0 + dw);
+            let sy1 = (sky.y + sky.h).min(dy0 + dh);
+            if sx1 > sx0 && sy1 > sy0 {
+                gdi.push_fill_rect(sx0, sy0, sx1 - sx0, sy1 - sy0, 0xFF0D_2E5C, 255);
+            }
+        }
+
+        for i in 0..wm.z_count {
+            let slot = wm.z_order[i];
+            let win = win_ref(slot);
+            if win.active && !win.minimized && win.rect.intersects(dirty_bounds) {
+                gdi.push_border_rect(
+                    win.rect.x,
+                    win.rect.y,
+                    win.rect.w,
+                    win.rect.h,
+                    0xFF0E_213E,
+                    0xFF7D_D3FC,
+                    232,
+                );
+            }
+        }
+
+        let tb = Rect {
+            x: 0,
+            y: wm.screen_h - TASKBAR_H,
+            w: wm.screen_w,
+            h: TASKBAR_H,
+        };
+        if tb.intersects(dirty_bounds) {
+            gdi.push_border_rect(
+                tb.x,
+                tb.y,
+                tb.w,
+                tb.h,
+                0xFF0C_223E,
+                0xFF60_A5FA,
+                234,
+            );
+        }
+
+        let _ = gdi.submit_commands();
+    }
+
+    bbox
+}
+
+/// Copies the damaged region or full frame from the off-screen `shadow_buffer` to visible VRAM
+/// after `FramePacer::wait_for_vsync()`, flipping ASBC scanout (aligned 64-bit `u64` GOP blit)
+/// and committing any VirtIO/GDI scanout update with `GDI_PRESENT_VSYNC`.
+pub fn present_to_vram(
+    canvas: &GpuCanvas,
+    gdi: &mut GdiClient,
+    dirty_gdi_rect: Option<GdiRect>,
+    cx: i32,
+    cy: i32,
+    frame_idx: u64,
+    flip_shadow_ring: bool,
+    cursor_moved: bool,
+    poll_events: bool,
+) {
+    if flip_shadow_ring {
+        canvas.push(AsutraGpuCommand::present_flip(frame_idx.wrapping_add(1)));
+        let _ = sys_gpu_submit(canvas.ring_handle);
+    }
+
+    if gdi.is_available() {
+        if let Some(dirty_rect) = dirty_gdi_rect {
+            let _ = gdi.present(dirty_rect, GDI_PRESENT_VSYNC);
+        }
+        if cursor_moved && gdi.has_hw_cursor() {
+            gdi.set_cursor(true, cx, cy);
+        }
+        if poll_events {
+            gdi.subscribe_events();
+        }
     }
 }

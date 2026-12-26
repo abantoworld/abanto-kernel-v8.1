@@ -363,9 +363,29 @@ pub fn gpu_cmd_ring_phys() -> u64 {
     if va >= hhdm { va - hhdm } else { va }
 }
 
+#[inline]
+fn wait_vga_vsync_bounded() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        if GPU_BACKEND_MODE.load(Ordering::Acquire) != 1 {
+            return;
+        }
+        let st = crate::arch::serial::inb(0x03DA);
+        if st == 0xFF {
+            return;
+        }
+        let mut spins = 0u32;
+        while (crate::arch::serial::inb(0x03DA) & 0x08) == 0 && spins < 2048 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+}
+
 fn perform_page_flip(target: &mut ScanoutTarget) {
     let next_buf = GPU_FRONT_BUFFER_IDX.load(Ordering::Acquire) ^ 1;
-    blit_dirty_tiles_to_gop(target);
+    wait_vga_vsync_bounded();
+    present_to_vram(target);
     if GPU_BOCHS_HW_FLIP.load(Ordering::Acquire) {
         let y_off = if next_buf == 0 {
             0u16
@@ -677,24 +697,12 @@ pub unsafe fn gop_present_argb32(
             return;
         }
         let span = (x1 - x0) as usize;
-        let pairs = span / 2;
         for py in y0..y1 {
             let src_off = (py * src_stride_px + x0) as usize;
             let dst_off = (py * target.gop_pitch_pixels + x0) as usize;
-            let src64 = src_ptr.add(src_off) as *const u64;
-            let dst64 = target.gop_virt.add(dst_off) as *mut u64;
-            let bb64 = target.backbuf_virt.add((py * target.width + x0) as usize) as *mut u64;
-            for i in 0..pairs {
-                let px64 = core::ptr::read(src64.add(i));
-                core::ptr::write(bb64.add(i), px64);
-                core::ptr::write_volatile(dst64.add(i), px64);
-            }
-            if (span & 1) != 0 {
-                let tail = span - 1;
-                let px = core::ptr::read(src_ptr.add(src_off + tail));
-                core::ptr::write(target.backbuf_virt.add((py * target.width + x0) as usize + tail), px);
-                core::ptr::write_volatile(target.gop_virt.add(dst_off + tail), px);
-            }
+            let bb_off = (py * target.width + x0) as usize;
+            core::ptr::copy_nonoverlapping(src_ptr.add(src_off), target.backbuf_virt.add(bb_off), span);
+            present_to_vram_row_u64(target.gop_virt.add(dst_off), src_ptr.add(src_off), span);
         }
     }
 }
@@ -1159,7 +1167,50 @@ fn rasterize_cursor_sprite(
     mark_dirty_rect(target, x0, y0, x1, y1);
 }
 
-fn blit_dirty_tiles_to_gop(target: &mut ScanoutTarget) {
+#[inline]
+unsafe fn present_to_vram_row_u64(
+    mut dst_vram: *mut u32,
+    mut src_shadow: *const u32,
+    mut pixels: usize,
+) {
+    if pixels == 0 {
+        return;
+    }
+    if ((dst_vram as usize) & 7) != 0 {
+        unsafe {
+            core::ptr::write_volatile(dst_vram, core::ptr::read(src_shadow));
+            dst_vram = dst_vram.add(1);
+            src_shadow = src_shadow.add(1);
+        }
+        pixels -= 1;
+    }
+    let wide_pairs = pixels / 2;
+    let dst64 = dst_vram as *mut u64;
+    let src64 = src_shadow as *const u64;
+    if ((src_shadow as usize) & 7) == 0 {
+        for i in 0..wide_pairs {
+            unsafe {
+                core::ptr::write_volatile(dst64.add(i), core::ptr::read(src64.add(i)));
+            }
+        }
+    } else {
+        for i in 0..wide_pairs {
+            unsafe {
+                core::ptr::write_volatile(dst64.add(i), core::ptr::read_unaligned(src64.add(i)));
+            }
+        }
+    }
+    if (pixels & 1) != 0 {
+        let tail = pixels - 1;
+        unsafe {
+            core::ptr::write_volatile(dst_vram.add(tail), core::ptr::read(src_shadow.add(tail)));
+        }
+    }
+}
+
+/// Copies dirty tiles (or full frame) from the off-screen `shadow_buffer` (`backbuf_virt`)
+/// to visible VRAM (`gop_virt`) using strictly aligned 64-bit `u64` writes.
+fn present_to_vram(target: &mut ScanoutTarget) {
     if target.backbuf_virt == target.gop_virt {
         return;
     }
@@ -1181,28 +1232,25 @@ fn blit_dirty_tiles_to_gop(target: &mut ScanoutTarget) {
             let x_start = (tx as u32) * TILE_SIZE;
             let x_end = (x_start + TILE_SIZE).min(target.width);
             let span = (x_end - x_start) as usize;
-            let wide_pairs = span / 2;
 
             for py in y_start..y_end {
                 let src_off = (py * target.width + x_start) as usize;
                 let dst_off = (py * target.gop_pitch_pixels + x_start) as usize;
                 unsafe {
-                    let src64 = target.backbuf_virt.add(src_off) as *const u64;
-                    let dst64 = target.gop_virt.add(dst_off) as *mut u64;
-                    for i in 0..wide_pairs {
-                        core::ptr::write_volatile(dst64.add(i), core::ptr::read(src64.add(i)));
-                    }
-                    if (span & 1) != 0 {
-                        let tail = span - 1;
-                        core::ptr::write_volatile(
-                            target.gop_virt.add(dst_off + tail),
-                            core::ptr::read(target.backbuf_virt.add(src_off + tail)),
-                        );
-                    }
+                    present_to_vram_row_u64(
+                        target.gop_virt.add(dst_off),
+                        target.backbuf_virt.add(src_off),
+                        span,
+                    );
                 }
             }
         }
     }
+}
+
+#[inline]
+fn blit_dirty_tiles_to_gop(target: &mut ScanoutTarget) {
+    present_to_vram(target);
 }
 
 #[inline(always)]

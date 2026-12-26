@@ -35,13 +35,14 @@ use crate::animation::tick_window_animations;
 use crate::api::GdiClient;
 use crate::compositor::{
     build_flat_fill_shader, build_glass_sdf_shader, build_header_sdf_shader,
-    build_soft_glass_shader, commit_gdi_compositor_pass, GpuCanvas,
+    build_soft_glass_shader, prepare_gdi_shadow_pass, present_to_vram, FramePacer, GpuCanvas,
 };
 use crate::core::GuiVfsClient;
 use crate::input::{
     compute_cursor_shape, compute_hover_target, drain_and_coalesce_input, process_input_frame,
+    process_pointer_pulse,
 };
-use crate::renderer::render_desktop_frame;
+use crate::renderer::compose_frame;
 use crate::widgets::refresh_adm_state;
 use crate::window::{WindowKind, WindowManager};
 
@@ -176,6 +177,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut frame_idx: u64 = 0;
     let mut ipc_buf = [0u8; 64];
     let canvas = GpuCanvas::new(gpu_ring, ring_cap.handle, w, h);
+    let mut frame_pacer = FramePacer::new(1);
 
     loop {
         let mut scene_dirty = force_full_redraw;
@@ -202,11 +204,22 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             let _ = sys_input_poll(icap.handle);
         }
 
-        let batch = drain_and_coalesce_input(input_ring, &mut input_cursor, prev_buttons, w, h);
+        // 1. Coalesce all pending mouse packets from hybrid_input.adm / xHCI ring into (total_dx, total_dy)
+        let batch = drain_and_coalesce_input(
+            input_ring,
+            &mut input_cursor,
+            prev_cx,
+            prev_cy,
+            prev_buttons,
+            w,
+            h,
+        );
         let cx = batch.cursor_x;
         let cy = batch.cursor_y;
+        let total_dx = batch.total_dx;
+        let total_dy = batch.total_dy;
         let buttons = batch.buttons;
-        let cursor_moved = cx != prev_cx || cy != prev_cy;
+        let cursor_moved = cx != prev_cx || cy != prev_cy || total_dx != 0 || total_dy != 0;
         let left_down = (buttons & 1) != 0;
         let left_pressed = batch.saw_left_press;
         let left_released = batch.saw_left_release;
@@ -221,9 +234,23 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             || wm.resizing_win.is_some()
             || wm.drag_payload.active != 0;
 
-        let input_ui_changed = process_input_frame(
+        let key_ui_changed = process_input_frame(
             wm,
             &batch.events[..batch.event_count],
+            cx,
+            cy,
+            clock_ticks,
+            &mut volume,
+            &handoff.hardware,
+            mod_cap,
+            power_cap,
+            net_sock_cap,
+        );
+
+        let pointer_ui_changed = process_pointer_pulse(
+            wm,
+            total_dx,
+            total_dy,
             cx,
             cy,
             left_down,
@@ -233,12 +260,13 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             middle_pressed,
             clock_ticks,
             &mut volume,
-            &handoff.hardware,
             mod_cap,
             power_cap,
             net_sock_cap,
             input_cap.map(|t| t.handle),
         );
+
+        let input_ui_changed = key_ui_changed || pointer_ui_changed;
 
         let cursor_shape = compute_cursor_shape(wm, cx, cy);
         let hover_target = compute_hover_target(wm, cx, cy);
@@ -267,8 +295,11 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             scene_dirty = true;
         }
 
+        let mut dirty_gdi_rect = None;
+        let mut shadow_dirty = false;
         if scene_dirty {
-            render_desktop_frame(
+            // 2. Render scene into off-screen shadow_buffer first (no immediate VRAM flip)
+            compose_frame(
                 &canvas,
                 wm,
                 &volume,
@@ -280,9 +311,10 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 frame_idx,
             );
             let _ = sys_gpu_submit(ring_cap.handle);
-            frame_idx = frame_idx.wrapping_add(1);
+            dirty_gdi_rect = prepare_gdi_shadow_pass(&mut gdi, wm, true);
+            shadow_dirty = true;
         } else if (cursor_moved || cursor_shape_changed) && !gdi.has_hw_cursor() {
-            // GOP software cursor fast path: restore old 12x16 patch and draw only new cursor tiles
+            // GOP software cursor fast path into shadow_buffer before VSync flip
             canvas.push(AsutraGpuCommand::draw_cursor_shaped(
                 cx,
                 cy,
@@ -290,25 +322,31 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 0xFF0F_172A,
                 cursor_shape,
             ));
-            canvas.push(AsutraGpuCommand::present_flip(frame_idx + 1));
             let _ = sys_gpu_submit(ring_cap.handle);
+            shadow_dirty = true;
         }
 
         let poll_gdi_events = scene_dirty || (loop_idx % 60 == 0);
-        if scene_dirty || cursor_moved || cursor_shape_changed || poll_gdi_events {
-            commit_gdi_compositor_pass(
+        if shadow_dirty || cursor_moved || cursor_shape_changed || poll_gdi_events {
+            // 3. Wait for VSync before blitting damaged region / full frame to visible VRAM
+            if shadow_dirty {
+                let _ = frame_pacer.wait_for_vsync(&mut gdi);
+            }
+            present_to_vram(
+                &canvas,
                 &mut gdi,
-                wm,
+                dirty_gdi_rect,
                 cx,
                 cy,
-                left_down,
-                scene_dirty,
+                frame_idx,
+                shadow_dirty,
                 cursor_moved || cursor_shape_changed,
                 poll_gdi_events,
             );
             if scene_dirty {
                 wm.damage.clear();
                 wm.drag_union_dirty = None;
+                frame_idx = frame_idx.wrapping_add(1);
             }
         }
 

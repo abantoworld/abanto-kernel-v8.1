@@ -43,6 +43,12 @@ pub enum ResizeEdge {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
+pub enum LayoutMode {
+    AutoTile,
+    Floating,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub enum InteractionState {
     Idle,
     Hover,
@@ -622,6 +628,7 @@ pub struct WindowManager {
     pub context_menu_x: i32,
     pub context_menu_y: i32,
     pub show_desktop_active: bool,
+    pub layout_mode: LayoutMode,
     pub interaction_state: InteractionState,
     pub drag_payload: DragPayload,
     pub damage: GuiDamageTracker,
@@ -1025,6 +1032,7 @@ impl WindowManager {
             context_menu_x: 0,
             context_menu_y: 0,
             show_desktop_active: false,
+            layout_mode: LayoutMode::AutoTile,
             interaction_state: InteractionState::Idle,
             drag_payload: DragPayload::EMPTY,
             damage: GuiDamageTracker::EMPTY,
@@ -1270,6 +1278,9 @@ impl WindowManager {
         self.start_menu_open = false;
         self.show_desktop_active = false;
         self.damage.mark_dirty(win_ref(slot).rect);
+        if self.layout_mode == LayoutMode::AutoTile {
+            self.apply_auto_tile();
+        }
         Some(slot)
     }
 
@@ -1369,6 +1380,83 @@ impl WindowManager {
         }
         let new_rect = w.rect;
         self.damage.mark_pair_dirty(old_rect, new_rect);
+    }
+
+    #[inline]
+    pub fn switch_to_floating(&mut self) {
+        if self.layout_mode == LayoutMode::AutoTile {
+            self.layout_mode = LayoutMode::Floating;
+        }
+    }
+
+    #[inline]
+    pub fn snap_preview_rect(&self, mode: SnapMode) -> Rect {
+        let wa = self.work_area();
+        match mode {
+            SnapMode::Top => wa,
+            SnapMode::Left => Rect {
+                x: 0,
+                y: 0,
+                w: wa.w / 2,
+                h: wa.h,
+            },
+            SnapMode::Right => Rect {
+                x: wa.w / 2,
+                y: 0,
+                w: wa.w - wa.w / 2,
+                h: wa.h,
+            },
+            SnapMode::None => Rect::ZERO,
+        }
+    }
+
+    pub fn apply_auto_tile(&mut self) {
+        if self.layout_mode != LayoutMode::AutoTile
+            || self.dragging_win.is_some()
+            || self.resizing_win.is_some()
+        {
+            return;
+        }
+        let mut tile_slots = [0usize; MAX_WINDOWS];
+        let mut tile_count = 0usize;
+        for i in 0..self.z_count {
+            let slot = self.z_order[i];
+            let w = win_ref(slot);
+            if w.active
+                && !w.minimized
+                && w.kind != WindowKind::Keyboard
+                && !w.maximized
+                && w.snap == SnapMode::None
+            {
+                tile_slots[tile_count] = slot;
+                tile_count += 1;
+            }
+        }
+        if tile_count < 2 {
+            return;
+        }
+        let wa = self.work_area();
+        let cols = if tile_count >= 4 { 2 } else { tile_count as i32 };
+        let rows = ((tile_count as i32) + cols - 1) / cols;
+        let gap = 6i32;
+        let cell_w = ((wa.w - gap * (cols + 1)) / cols).max(MIN_WIN_W);
+        let cell_h = ((wa.h - gap * (rows + 1)) / rows).max(MIN_WIN_H);
+        for (idx, &slot) in tile_slots[..tile_count].iter().enumerate() {
+            let col = (idx as i32) % cols;
+            let row = (idx as i32) / cols;
+            let target = Rect {
+                x: gap + col * (cell_w + gap),
+                y: gap + row * (cell_h + gap),
+                w: cell_w.min(wa.w - gap * 2),
+                h: cell_h.min(wa.h - gap * 2),
+            };
+            let w = win_mut(slot);
+            let old_rect = w.rect;
+            if old_rect != target {
+                w.rect = target;
+                self.damage.mark_pair_dirty(old_rect, target);
+            }
+        }
     }
 
     pub fn toggle_show_desktop(&mut self) {
