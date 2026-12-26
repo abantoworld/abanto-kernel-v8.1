@@ -247,6 +247,75 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    let gpu_mode = hw::gpu::init_gpu_command_ring(&pci);
+    kprintln!(
+        "[GPU] CommandRing online (mode={}, flip={})",
+        gpu_mode.mode_name(),
+        hw::gpu::gpu_flip_mode_name()
+    );
+
+    if iommu_st.hw_units > 0 {
+        const KERNEL_HW_DMA_DOMAIN_ID: u64 = 0xFFFF_0001;
+        if let Some((ring_phys, ring_pages)) = gpu_ring {
+            let _ = hw::iommu::iommu_register_domain_dma(
+                KERNEL_HW_DMA_DOMAIN_ID,
+                ring_phys,
+                (ring_pages * abanto_abi::PAGE_SIZE_4K) as u64,
+            );
+        }
+        if let Some((ring_phys, ring_pages)) = net_ring {
+            let _ = hw::iommu::iommu_register_domain_dma(
+                KERNEL_HW_DMA_DOMAIN_ID,
+                ring_phys,
+                (ring_pages * abanto_abi::PAGE_SIZE_4K) as u64,
+            );
+        }
+        if let Some(in_phys) = input_ring_phys {
+            let _ = hw::iommu::iommu_register_domain_dma(
+                KERNEL_HW_DMA_DOMAIN_ID,
+                in_phys,
+                abanto_abi::PAGE_SIZE_4K as u64,
+            );
+        }
+        let mut bound_bdfs = 0u32;
+        for i in 0..pci.count {
+            let dev = &pci.devices[i];
+            if dev.is_nvme() || dev.is_nic() || dev.is_xhci() || dev.is_gpu_display() {
+                if !dev.bar0_is_io && dev.bar0 != 0 && (dev.bar0 & 0xFFF) == 0 {
+                    let _ = hw::iommu::iommu_register_domain_dma(
+                        KERNEL_HW_DMA_DOMAIN_ID,
+                        dev.bar0,
+                        abanto_abi::PAGE_SIZE_4K as u64,
+                    );
+                }
+                if !dev.bar4_is_io && dev.bar4 != 0 && (dev.bar4 & 0xFFF) == 0 {
+                    let _ = hw::iommu::iommu_register_domain_dma(
+                        KERNEL_HW_DMA_DOMAIN_ID,
+                        dev.bar4,
+                        abanto_abi::PAGE_SIZE_4K as u64,
+                    );
+                }
+                if hw::iommu::iommu_bind_pci_bdf(
+                    KERNEL_HW_DMA_DOMAIN_ID,
+                    dev.bus,
+                    dev.device,
+                    dev.function,
+                ) {
+                    bound_bdfs += 1;
+                }
+            }
+        }
+        // Keep GCMD.TE / IOMMU_EN gated behind `iommu_enable_hw_translation()` so dynamic
+        // NVMe/NIC bounce frames cannot trigger a premature DMAR fault during early boot.
+        let st_now = hw::iommu::iommu_status();
+        kprintln!(
+            "[IOMMU] Bound {} PCIe BDF(s) to HW DMA tables (mode={:?}, hw_xlate={})",
+            bound_bdfs,
+            st_now.kind,
+            st_now.translation_active
+        );
+    }
+
     // Calibrate & start BSP Local APIC ~2 ms periodic preemption timer before waking APs
     let lapic_2ms_ticks = arch::apic::init_bsp_apic();
     kprintln!(

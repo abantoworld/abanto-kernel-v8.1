@@ -35,6 +35,31 @@ pub unsafe fn inb(port: u16) -> u8 {
 }
 
 #[inline(always)]
+pub unsafe fn outw(port: u16, val: u16) {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        core::arch::asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let _ = (port, val);
+}
+
+#[inline(always)]
+pub unsafe fn inw(port: u16) -> u16 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let val: u16;
+        core::arch::asm!("in ax, dx", out("ax") val, in("dx") port, options(nomem, nostack, preserves_flags));
+        val
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = port;
+        0
+    }
+}
+
+#[inline(always)]
 pub unsafe fn outl(port: u16, val: u32) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {

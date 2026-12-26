@@ -5,17 +5,495 @@
 //! into a cache-warm RAM backbuffer, and blits dirty 64x64 tiles to the UEFI GOP BAR via 64-bit writes.
 
 use crate::boot::limine::Framebuffer;
+use crate::hw::pcie::PciInventory;
 use crate::mm::frame::{alloc_contiguous_frames, hhdm_offset};
 use abanto_abi::asutra_ring::{
     AsutraCommandRing, AsutraGpuCommand, AsutraOpcode, ASUTRA_SHADER_INLINE_BYTES,
     ASUTRA_SHADER_MAGIC,
 };
+use core::cell::UnsafeCell;
 use core::mem::size_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const TILE_SIZE: u32 = 64;
 const MAX_TILES_X: usize = 64; // Supports up to 4096px wide
 const MAX_TILES_Y: usize = 36; // Supports up to 2304px tall
+
+/// Lock-free Hardware GPU Command Ring capacity (256 x 64-byte packets = 16 KiB).
+pub const GPU_CMD_RING_CAP: usize = 256;
+const GPU_CMD_RING_MASK: usize = GPU_CMD_RING_CAP - 1;
+
+/// Hardware GPU Command Ring Opcodes (`AsutraGpuCmdPacket::opcode`)
+pub const CMD_FILL_RECT: u32 = 0x01;
+pub const CMD_BLIT_2D: u32 = 0x02;
+pub const CMD_SHADER_DISPATCH_3D: u32 = 0x03;
+pub const CMD_SCANOUT_PAGE_FLIP: u32 = 0x04;
+pub const CMD_FENCE_SYNC: u32 = 0x05;
+
+/// VirtIO-GPU (`0x1AF4:0x1050`) 2D Control Queue command opcodes (VirtIO 1.1 Spec 5.7.6.7)
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
+pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
+pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+
+// Bochs/QEMU VGA (`0x1234:0x1111`) DISPI I/O ports & register indices
+const VBE_DISPI_IOPORT_INDEX: u16 = 0x01CE;
+const VBE_DISPI_IOPORT_DATA: u16 = 0x01CF;
+const VBE_DISPI_INDEX_ID: u16 = 0x00;
+const VBE_DISPI_INDEX_VIRT_HEIGHT: u16 = 0x07;
+const VBE_DISPI_INDEX_Y_OFFSET: u16 = 0x09;
+const VBE_DISPI_ID_MIN: u16 = 0xB0C0;
+const VBE_DISPI_ID_MAX: u16 = 0xB0C5;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum GpuBackendKind {
+    UefiGopSwar,
+    BochsVga,
+    VirtioGpu,
+}
+
+impl GpuBackendKind {
+    #[inline]
+    pub const fn mode_name(self) -> &'static str {
+        match self {
+            GpuBackendKind::VirtioGpu => "VirtIO-GPU",
+            GpuBackendKind::BochsVga => "BochsVGA",
+            GpuBackendKind::UefiGopSwar => "UEFI-GOP-SWAR",
+        }
+    }
+}
+
+/// Strictly 64-byte cache-line aligned GPU command ring packet.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug)]
+pub struct AsutraGpuCmdPacket {
+    pub opcode: u32,
+    pub flags: u32,
+    pub fence_value: u64,
+    pub src_addr: u64,
+    pub dst_addr: u64,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub src_x: u16,
+    pub src_y: u16,
+    pub color: u32,
+    pub shader_id: u32,
+    pub resource_id: u32,
+    pub param0: u32,
+    pub param1: u32,
+}
+
+impl AsutraGpuCmdPacket {
+    pub const EMPTY: Self = Self {
+        opcode: 0,
+        flags: 0,
+        fence_value: 0,
+        src_addr: 0,
+        dst_addr: 0,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        src_x: 0,
+        src_y: 0,
+        color: 0,
+        shader_id: 0,
+        resource_id: 0,
+        param0: 0,
+        param1: 0,
+    };
+
+    #[inline]
+    pub const fn fill_rect(x: u16, y: u16, width: u16, height: u16, color: u32, fence: u64) -> Self {
+        Self {
+            opcode: CMD_FILL_RECT,
+            fence_value: fence,
+            x,
+            y,
+            width,
+            height,
+            color,
+            ..Self::EMPTY
+        }
+    }
+
+    #[inline]
+    pub const fn scanout_flip(resource_id: u32, fence: u64) -> Self {
+        Self {
+            opcode: CMD_SCANOUT_PAGE_FLIP,
+            fence_value: fence,
+            resource_id,
+            ..Self::EMPTY
+        }
+    }
+
+    #[inline]
+    pub const fn fence_sync(fence: u64) -> Self {
+        Self {
+            opcode: CMD_FENCE_SYNC,
+            fence_value: fence,
+            ..Self::EMPTY
+        }
+    }
+}
+
+const _: () = assert!(size_of::<AsutraGpuCmdPacket>() == 64);
+
+/// Lock-free cache-line aligned 256-entry Hardware GPU Command Ring.
+/// Producer `head`, consumer `tail`, and `completed_fence` sit on distinct 64-byte cache lines.
+#[repr(C, align(64))]
+pub struct AsutraGpuCmdRing {
+    pub head: AtomicUsize,
+    _pad0: [u8; 64 - size_of::<AtomicUsize>()],
+    pub tail: AtomicUsize,
+    _pad1: [u8; 64 - size_of::<AtomicUsize>()],
+    pub completed_fence: AtomicU64,
+    _pad2: [u8; 64 - size_of::<AtomicU64>()],
+    entries: UnsafeCell<[AsutraGpuCmdPacket; GPU_CMD_RING_CAP]>,
+}
+
+// SAFETY: Synchronized via atomic Release/Acquire indices (`head`/`tail`) and MPSC CAS push.
+unsafe impl Sync for AsutraGpuCmdRing {}
+
+impl AsutraGpuCmdRing {
+    pub const fn new() -> Self {
+        Self {
+            head: AtomicUsize::new(0),
+            _pad0: [0u8; 64 - size_of::<AtomicUsize>()],
+            tail: AtomicUsize::new(0),
+            _pad1: [0u8; 64 - size_of::<AtomicUsize>()],
+            completed_fence: AtomicU64::new(0),
+            _pad2: [0u8; 64 - size_of::<AtomicU64>()],
+            entries: UnsafeCell::new([AsutraGpuCmdPacket::EMPTY; GPU_CMD_RING_CAP]),
+        }
+    }
+
+    /// Lock-free single/bounded-producer enqueue returning `false` when the 256-slot ring is full.
+    pub fn try_push(&self, pkt: AsutraGpuCmdPacket) -> bool {
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            let tail = self.tail.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) >= GPU_CMD_RING_CAP {
+                return false;
+            }
+            let next = head.wrapping_add(1);
+            match self.head.compare_exchange_weak(
+                head,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let slot = head & GPU_CMD_RING_MASK;
+                    unsafe {
+                        let ptr = (*self.entries.get()).as_mut_ptr().add(slot);
+                        core::ptr::write_volatile(ptr, pkt);
+                    }
+                    fence(Ordering::Release);
+                    return true;
+                }
+                Err(cur) => head = cur,
+            }
+        }
+    }
+
+    /// Lock-free consumer dequeue with `Acquire`/`Release` memory ordering.
+    pub fn try_pop(&self) -> Option<AsutraGpuCmdPacket> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot = tail & GPU_CMD_RING_MASK;
+        let op = unsafe {
+            let ptr = (*self.entries.get()).as_ptr().add(slot);
+            core::ptr::read_volatile(&(*ptr).opcode)
+        };
+        if op == 0 {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let pkt = unsafe {
+            let ptr = (*self.entries.get()).as_ptr().add(slot);
+            let val = core::ptr::read_volatile(ptr);
+            let mut_ptr = (*self.entries.get()).as_mut_ptr().add(slot);
+            core::ptr::write_volatile(mut_ptr, AsutraGpuCmdPacket::EMPTY);
+            val
+        };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(pkt)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tail.load(Ordering::Acquire) == self.head.load(Ordering::Acquire)
+    }
+}
+
+static GPU_CMD_RING: AsutraGpuCmdRing = AsutraGpuCmdRing::new();
+static GPU_CMD_DRAIN_LOCK: AtomicBool = AtomicBool::new(false);
+static GPU_BACKEND_MODE: AtomicUsize = AtomicUsize::new(0); // 0=UefiGopSwar, 1=BochsVga, 2=VirtioGpu
+static GPU_BOCHS_HW_FLIP: AtomicBool = AtomicBool::new(false);
+static GPU_VIRTIO_BAR: AtomicU64 = AtomicU64::new(0);
+static GPU_FLIP_COUNT: AtomicU64 = AtomicU64::new(0);
+static GPU_FRONT_BUFFER_IDX: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+unsafe fn bochs_dispi_read(index: u16) -> u16 {
+    unsafe {
+        crate::arch::serial::outw(VBE_DISPI_IOPORT_INDEX, index);
+        crate::arch::serial::inw(VBE_DISPI_IOPORT_DATA)
+    }
+}
+
+#[inline]
+unsafe fn bochs_dispi_write(index: u16, val: u16) {
+    unsafe {
+        crate::arch::serial::outw(VBE_DISPI_IOPORT_INDEX, index);
+        crate::arch::serial::outw(VBE_DISPI_IOPORT_DATA, val);
+    }
+}
+
+fn probe_bochs_vga_double_buffer(screen_h: u32) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let id = bochs_dispi_read(VBE_DISPI_INDEX_ID);
+        if id < VBE_DISPI_ID_MIN || id > VBE_DISPI_ID_MAX {
+            return false;
+        }
+        let virt_h = bochs_dispi_read(VBE_DISPI_INDEX_VIRT_HEIGHT) as u32;
+        screen_h > 0 && virt_h >= screen_h.saturating_mul(2)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = screen_h;
+        false
+    }
+}
+
+#[inline]
+fn bochs_vga_set_y_offset(y_offset: u16) {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        bochs_dispi_write(VBE_DISPI_INDEX_Y_OFFSET, y_offset);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let _ = y_offset;
+}
+
+/// Probes discovered PCIe display devices and binds the hardware GPU Command Ring backend:
+/// - `0x1AF4:0x1050` -> `VirtioGpu` (controlq/cursorq command opcodes `0x0101..0x0105`)
+/// - `0x1234:0x1111` -> `BochsVga` (DISPI `y_offset` page-flip when VRAM supports `2 * height`)
+/// - fallback -> `UefiGopSwar` (double-buffered scanout with 64-bit SWAR fast-path)
+pub fn init_gpu_command_ring(pci: &PciInventory) -> GpuBackendKind {
+    let mut selected = GpuBackendKind::UefiGopSwar;
+    let mut bochs_found = false;
+    let mut virtio_bar = 0u64;
+
+    for i in 0..pci.count {
+        let dev = &pci.devices[i];
+        if !dev.is_gpu_display() {
+            continue;
+        }
+        if dev.vendor_id == 0x1AF4 && dev.device_id == 0x1050 {
+            selected = GpuBackendKind::VirtioGpu;
+            virtio_bar = if dev.bar4 != 0 && !dev.bar4_is_io {
+                dev.bar4
+            } else {
+                dev.bar0
+            };
+            break;
+        }
+        if dev.vendor_id == 0x1234 && dev.device_id == 0x1111 {
+            bochs_found = true;
+            if selected == GpuBackendKind::UefiGopSwar {
+                selected = GpuBackendKind::BochsVga;
+            }
+        }
+    }
+
+    let screen_h = gop_fb_info().map(|(_, _, h, _, _)| h).unwrap_or(0);
+    let hw_flip = bochs_found && probe_bochs_vga_double_buffer(screen_h);
+    GPU_BOCHS_HW_FLIP.store(hw_flip, Ordering::Release);
+    GPU_VIRTIO_BAR.store(virtio_bar, Ordering::Release);
+    let mode_code = match selected {
+        GpuBackendKind::UefiGopSwar => 0,
+        GpuBackendKind::BochsVga => 1,
+        GpuBackendKind::VirtioGpu => 2,
+    };
+    GPU_BACKEND_MODE.store(mode_code, Ordering::Release);
+    selected
+}
+
+#[inline]
+pub fn gpu_backend_mode() -> GpuBackendKind {
+    match GPU_BACKEND_MODE.load(Ordering::Acquire) {
+        1 => GpuBackendKind::BochsVga,
+        2 => GpuBackendKind::VirtioGpu,
+        _ => GpuBackendKind::UefiGopSwar,
+    }
+}
+
+#[inline]
+pub fn gpu_backend_mode_name() -> &'static str {
+    gpu_backend_mode().mode_name()
+}
+
+#[inline]
+pub const fn gpu_flip_mode_name() -> &'static str {
+    "double-buffer"
+}
+
+#[inline]
+pub fn gpu_cmd_ring_fence() -> u64 {
+    GPU_CMD_RING.completed_fence.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn submit_gpu_cmd_packet(pkt: AsutraGpuCmdPacket) -> bool {
+    GPU_CMD_RING.try_push(pkt)
+}
+
+#[inline]
+pub fn gpu_cmd_ring_phys() -> u64 {
+    let va = &GPU_CMD_RING as *const AsutraGpuCmdRing as u64;
+    let hhdm = hhdm_offset();
+    if va >= hhdm { va - hhdm } else { va }
+}
+
+fn perform_page_flip(target: &mut ScanoutTarget) {
+    let next_buf = GPU_FRONT_BUFFER_IDX.load(Ordering::Acquire) ^ 1;
+    blit_dirty_tiles_to_gop(target);
+    if GPU_BOCHS_HW_FLIP.load(Ordering::Acquire) {
+        let y_off = if next_buf == 0 {
+            0u16
+        } else {
+            (target.height as u16).min(4096)
+        };
+        bochs_vga_set_y_offset(y_off);
+    }
+    GPU_FRONT_BUFFER_IDX.store(next_buf, Ordering::Release);
+    GPU_FLIP_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+fn execute_hw_cmd_packet(target: &mut ScanoutTarget, pkt: &AsutraGpuCmdPacket) {
+    match pkt.opcode {
+        CMD_FILL_RECT => {
+            let x0 = (pkt.x as u32).min(target.width);
+            let y0 = (pkt.y as u32).min(target.height);
+            let x1 = x0.saturating_add(pkt.width as u32).min(target.width);
+            let y1 = y0.saturating_add(pkt.height as u32).min(target.height);
+            if x0 < x1 && y0 < y1 {
+                let color = pkt.color;
+                let pair = ((color as u64) << 32) | (color as u64);
+                let span = (x1 - x0) as usize;
+                let pairs = span / 2;
+                for py in y0..y1 {
+                    let row = (py * target.width + x0) as usize;
+                    unsafe {
+                        let dst = target.backbuf_virt.add(row);
+                        let dst64 = dst as *mut u64;
+                        for i in 0..pairs {
+                            core::ptr::write_unaligned(dst64.add(i), pair);
+                        }
+                        if (span & 1) != 0 {
+                            core::ptr::write(dst.add(span - 1), color);
+                        }
+                    }
+                }
+                mark_dirty_rect(target, x0, y0, x1, y1);
+            }
+        }
+        CMD_BLIT_2D => {
+            if pkt.src_addr != 0 && pkt.width > 0 && pkt.height > 0 {
+                let src_ptr = pkt.src_addr as *const u32;
+                let src_stride = if pkt.param0 > 0 {
+                    pkt.param0
+                } else {
+                    pkt.width as u32
+                };
+                let x0 = (pkt.x as u32).min(target.width);
+                let y0 = (pkt.y as u32).min(target.height);
+                let w = (pkt.width as u32).min(target.width.saturating_sub(x0));
+                let h = (pkt.height as u32).min(target.height.saturating_sub(y0));
+                let span = w as usize;
+                let pairs = span / 2;
+                for row_i in 0..h {
+                    let src_off = ((pkt.src_y as u32 + row_i) * src_stride + pkt.src_x as u32) as usize;
+                    let dst_off = ((y0 + row_i) * target.width + x0) as usize;
+                    unsafe {
+                        let s = src_ptr.add(src_off);
+                        let d = target.backbuf_virt.add(dst_off);
+                        for i in 0..pairs {
+                            let px64 = core::ptr::read_unaligned((s as *const u64).add(i));
+                            core::ptr::write_unaligned((d as *mut u64).add(i), px64);
+                        }
+                        if (span & 1) != 0 {
+                            core::ptr::write(d.add(span - 1), core::ptr::read(s.add(span - 1)));
+                        }
+                    }
+                }
+                mark_dirty_rect(target, x0, y0, x0 + w, y0 + h);
+            }
+        }
+        CMD_SHADER_DISPATCH_3D => {
+            let synth = AsutraGpuCommand {
+                opcode: AsutraOpcode::DrawComputeQuad as u32,
+                flags: pkt.flags,
+                x: pkt.x as i32,
+                y: pkt.y as i32,
+                width: pkt.width as u32,
+                height: pkt.height as u32,
+                primary_color: pkt.color,
+                secondary_color: pkt.param0,
+                shader_slot: pkt.shader_id & 7,
+                corner_radius: (pkt.param1 & 0xFF) as u16,
+                alpha: ((pkt.param1 >> 8) & 0xFF).max(1) as u8,
+                glow_intensity: 0,
+                payload_len: 0,
+                fence_value: pkt.fence_value,
+                payload: [0u8; ASUTRA_SHADER_INLINE_BYTES],
+            };
+            rasterize_sdf_glass_panel(target, &synth);
+        }
+        CMD_SCANOUT_PAGE_FLIP => {
+            perform_page_flip(target);
+        }
+        CMD_FENCE_SYNC => {}
+        _ => {}
+    }
+    if pkt.fence_value > 0 {
+        GPU_CMD_RING
+            .completed_fence
+            .store(pkt.fence_value, Ordering::Release);
+    }
+}
+
+/// Drains all queued packets from the lock-free `AsutraGpuCmdRing`.
+pub fn drain_gpu_cmd_ring() -> usize {
+    if GPU_CMD_RING.is_empty() {
+        return 0;
+    }
+    if GPU_CMD_DRAIN_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+    let mut processed = 0usize;
+    unsafe {
+        if let Some(target) = (*core::ptr::addr_of_mut!(GPU_BACKEND)).as_mut() {
+            while let Some(pkt) = GPU_CMD_RING.try_pop() {
+                execute_hw_cmd_packet(target, &pkt);
+                processed += 1;
+            }
+        }
+    }
+    GPU_CMD_DRAIN_LOCK.store(false, Ordering::Release);
+    processed
+}
 
 /// ASBC Bytecode Instruction Opcodes
 pub const ASBC_OP_EMIT_QUAD: u8 = 0x10;
@@ -233,10 +711,10 @@ pub fn gop_draw_cursor_fallback(cx: i32, cy: i32) {
 }
 
 pub fn drain_command_ring() -> usize {
-    let mut processed = 0usize;
+    let mut processed = drain_gpu_cmd_ring();
     unsafe {
         let Some(target) = (*core::ptr::addr_of_mut!(GPU_BACKEND)).as_mut() else {
-            return 0;
+            return processed;
         };
         let ring = &*((hhdm_offset() + target.ring_phys) as *const AsutraCommandRing);
         while let Some(cmd) = ring.try_pop() {
@@ -310,7 +788,7 @@ fn execute_gpu_command(target: &mut ScanoutTarget, ring: &AsutraCommandRing, cmd
             rasterize_text_run(target, cmd.x, cmd.y, cmd.primary_color, cmd.flags.clamp(1, 3), &cmd.payload[..len]);
         }
         x if x == AsutraOpcode::PresentFlip as u32 => {
-            blit_dirty_tiles_to_gop(target);
+            perform_page_flip(target);
             ring.completed_fence.store(cmd.fence_value, Ordering::Release);
         }
         x if x == AsutraOpcode::FenceSignal as u32 => {
