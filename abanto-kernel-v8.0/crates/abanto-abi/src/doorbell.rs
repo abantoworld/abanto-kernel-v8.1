@@ -42,7 +42,7 @@ pub const DB_FLAG_IRQ_WAKE: u32 = 1 << 3;
 pub struct DoorbellDesc {
     pub op: u32,
     pub flags: u32,
-    pub sock_fd: i32,
+    pub conduit_slot: i32,
     pub status: i32,
     pub data_grant_id: u64,
     pub offset: u32,
@@ -58,7 +58,7 @@ impl DoorbellDesc {
     pub const ZERO: Self = Self {
         op: DB_OP_NOP,
         flags: 0,
-        sock_fd: -1,
+        conduit_slot: -1,
         status: 0,
         data_grant_id: 0,
         offset: 0,
@@ -73,7 +73,7 @@ impl DoorbellDesc {
     #[inline]
     pub const fn net_batch(
         op: u32,
-        sock_fd: i32,
+        conduit_slot: i32,
         data_grant_id: u64,
         offset: u32,
         len: u32,
@@ -82,7 +82,7 @@ impl DoorbellDesc {
         Self {
             op,
             flags: DB_FLAG_ZERO_COPY_GRANT,
-            sock_fd,
+            conduit_slot,
             status: 0,
             data_grant_id,
             offset,

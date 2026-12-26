@@ -41,10 +41,10 @@ const GDI_CMD_SIZE: usize = size_of::<GdiBufferCommand>();
 const _: () = assert!(GDI_CMD_SIZE == 52);
 
 /// Open flags matching `ABANTO_FS_O_*` in `abanto_sdk.h`.
-pub const ABANTO_FS_O_READ: u32 = 1 << 0;
-pub const ABANTO_FS_O_WRITE: u32 = 1 << 1;
-pub const ABANTO_FS_O_CREATE: u32 = 1 << 2;
-pub const ABANTO_FS_O_TRUNC: u32 = 1 << 3;
+pub const VAULT_ACCESS_READ: u32 = 1 << 0;
+pub const VAULT_ACCESS_WRITE: u32 = 1 << 1;
+pub const VAULT_ACCESS_FORGE: u32 = 1 << 2;
+pub const VAULT_ACCESS_TRUNC: u32 = 1 << 3;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -700,7 +700,7 @@ pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u3
 
     let mut entry = CAbiFd::EMPTY;
     entry.active = true;
-    entry.flags = if flags == 0 { ABANTO_FS_O_READ } else { flags };
+    entry.flags = if flags == 0 { VAULT_ACCESS_READ } else { flags };
     entry.offset = 0;
     entry.uri_len = path_len as u8;
     entry.uri[..path_len].copy_from_slice(raw_uri);
@@ -735,7 +735,7 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
         }
         (entry.flags, entry.offset, entry.uri, entry.uri_len as usize)
     };
-    if (flags & ABANTO_FS_O_READ) == 0 {
+    if (flags & VAULT_ACCESS_READ) == 0 {
         return SyscallError::PermissionDenied as isize;
     }
     let uri = &uri_buf[..uri_len.min(96)];
@@ -804,7 +804,7 @@ pub extern "C" fn abanto_fs_write(fd: i32, buf: *const u8, len: usize) -> isize 
         }
         (entry.flags, entry.uri, entry.uri_len as usize)
     };
-    if (flags & ABANTO_FS_O_WRITE) == 0 {
+    if (flags & VAULT_ACCESS_WRITE) == 0 {
         return SyscallError::PermissionDenied as isize;
     }
     let uri = &uri_buf[..uri_len.min(96)];

@@ -64,7 +64,7 @@ int64_t app_main(AbantoAppContext *ctx) {
         int32_t fd = abanto_fs_open(
             STATE_URI,
             sizeof(STATE_URI) - 1,
-            ABANTO_FS_O_READ | ABANTO_FS_O_WRITE | ABANTO_FS_O_CREATE
+            VAULT_ACCESS_READ | VAULT_ACCESS_WRITE | VAULT_ACCESS_FORGE
         );
         if (fd >= 3) {
             abanto_fs_write(fd, STATE_VAL, sizeof(STATE_VAL) - 1);

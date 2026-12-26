@@ -84,7 +84,7 @@ fn ensure_net_doorbell(net_sock_cap: u64) -> (u64, u64) {
     bind_req.flags |= NET_REQ_FLAG_DOORBELL_RING;
     bind_req.data_ptr = db_grant_id;
     bind_req.data_cap = core::mem::size_of::<DoorbellRingHeader>() as u32;
-    bind_req.sock_fd = (db_id & 0x7FFF_FFFF) as i32;
+    bind_req.conduit_slot = (db_id & 0x7FFF_FFFF) as i32;
     if sys_net_poll(net_sock_cap, &mut bind_req) < 0 {
         let _ = sys_grant_revoke(db_grant_id);
         return (0, 0);
@@ -625,15 +625,15 @@ pub fn fetch_live_url(
         if fd < 0 {
             return Err(FetchError::ConnectFailed);
         }
-        let sock_fd = if open_req.sock_fd >= 0 {
-            open_req.sock_fd
+        let conduit_slot = if open_req.conduit_slot >= 0 {
+            open_req.conduit_slot
         } else {
             fd as i32
         };
 
         // 3. TCP Connect (with optional TFO + BBR managed by netstack.adm).
         let mut conn_req = NetSocketRequest::new(NetSocketOp::Connect);
-        conn_req.sock_fd = sock_fd;
+        conn_req.conduit_slot = conduit_slot;
         conn_req.set_host(current.host_bytes());
         conn_req.peer_ip = peer_ip;
         conn_req.port = current.port;
@@ -641,7 +641,7 @@ pub fn fetch_live_url(
         let conn_rc = sys_net_connect(net_sock_cap, &mut conn_req);
         if conn_rc < 0 {
             let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
-            close_req.sock_fd = sock_fd;
+            close_req.conduit_slot = conduit_slot;
             let _ = sys_net_close(net_sock_cap, &mut close_req);
             return Err(if conn_req.status_code == -3 {
                 FetchError::DnsFailed
@@ -656,14 +656,14 @@ pub fn fetch_live_url(
         let mut alpn = 1u16;
         if current.tls {
             let mut tls_req = NetSocketRequest::new(NetSocketOp::TlsHandshake);
-            tls_req.sock_fd = sock_fd;
+            tls_req.conduit_slot = conduit_slot;
             tls_req.set_host(current.host_bytes());
             tls_req.port = current.port;
             tls_req.tls_version = 13;
             tls_req.alpn_proto = 2; // Request h2, accept http/1.1
             if sys_net_tls_handshake(net_sock_cap, &mut tls_req) < 0 {
                 let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
-                close_req.sock_fd = sock_fd;
+                close_req.conduit_slot = conduit_slot;
                 let _ = sys_net_close(net_sock_cap, &mut close_req);
                 return Err(FetchError::TlsFailed);
             }
@@ -700,13 +700,13 @@ pub fn fetch_live_url(
             };
             let tx_desc = DoorbellDesc::net_batch(
                 DB_OP_NET_TX,
-                sock_fd,
+                conduit_slot,
                 grant_id,
                 0,
                 req_len as u32,
-                sock_fd as u64,
+                conduit_slot as u64,
             );
-            let poll_desc = DoorbellDesc::net_batch(DB_OP_NET_POLL, sock_fd, 0, 0, 0, 1);
+            let poll_desc = DoorbellDesc::net_batch(DB_OP_NET_POLL, conduit_slot, 0, 0, 0, 1);
             if db_hdr.try_push(&tx_desc).is_ok() {
                 let mut batch = 1u64;
                 if db_hdr.try_push(&poll_desc).is_ok() {
@@ -714,7 +714,7 @@ pub fn fetch_live_url(
                 }
                 let _ = sys_doorbell_ring(db_id, batch);
                 let mut kick_poll = NetSocketRequest::new(NetSocketOp::Poll);
-                kick_poll.sock_fd = sock_fd;
+                kick_poll.conduit_slot = conduit_slot;
                 kick_poll.flags |= NET_REQ_FLAG_DOORBELL_RING;
                 let _ = sys_net_poll(net_sock_cap, &mut kick_poll);
                 if db_hdr.is_empty() {
@@ -725,7 +725,7 @@ pub fn fetch_live_url(
 
         if !transmitted_via_doorbell {
             let mut send_req = NetSocketRequest::new(NetSocketOp::Send);
-            send_req.sock_fd = sock_fd;
+            send_req.conduit_slot = conduit_slot;
             send_req.port = current.port;
             send_req.tls_version = if current.tls { 13 } else { 0 };
             send_req.alpn_proto = alpn;
@@ -741,7 +741,7 @@ pub fn fetch_live_url(
                     let _ = sys_grant_revoke(grant_id);
                 }
                 let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
-                close_req.sock_fd = sock_fd;
+                close_req.conduit_slot = conduit_slot;
                 let _ = sys_net_close(net_sock_cap, &mut close_req);
                 return Err(FetchError::SendFailed);
             }
@@ -761,7 +761,7 @@ pub fn fetch_live_url(
                 };
                 let batch_desc = DoorbellDesc::net_batch(
                     DB_OP_NET_BATCH,
-                    sock_fd,
+                    conduit_slot,
                     0,
                     0,
                     0,
@@ -772,13 +772,13 @@ pub fn fetch_live_url(
                 }
             } else {
                 let mut poll_req = NetSocketRequest::new(NetSocketOp::Poll);
-                poll_req.sock_fd = sock_fd;
+                poll_req.conduit_slot = conduit_slot;
                 let _ = sys_net_poll(net_sock_cap, &mut poll_req);
             }
 
             let want = (HTTP_RESP_BUF_SIZE - total_rx).min(ADM_NET_DATA_MAX);
             let mut recv_req = NetSocketRequest::new(NetSocketOp::Recv);
-            recv_req.sock_fd = sock_fd;
+            recv_req.conduit_slot = conduit_slot;
             if db_id != 0 {
                 recv_req.flags |= NET_REQ_FLAG_DOORBELL_RING;
             }
@@ -834,7 +834,7 @@ pub fn fetch_live_url(
             let _ = sys_grant_revoke(grant_id);
         }
         let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
-        close_req.sock_fd = sock_fd;
+        close_req.conduit_slot = conduit_slot;
         let _ = sys_net_close(net_sock_cap, &mut close_req);
 
         if total_rx == 0 {

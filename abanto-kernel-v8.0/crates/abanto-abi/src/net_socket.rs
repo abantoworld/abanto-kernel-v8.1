@@ -119,7 +119,7 @@ impl NetIpAddr {
 pub struct NetSocketRequest {
     pub op: u32,
     pub flags: u32,
-    pub sock_fd: i32,
+    pub conduit_slot: i32,
     pub status_code: i32,
     pub proto: u8,
     pub tls_version: u8,
@@ -162,7 +162,7 @@ impl NetSocketRequest {
     pub const EMPTY: Self = Self {
         op: 0,
         flags: 0,
-        sock_fd: -1,
+        conduit_slot: -1,
         status_code: 0,
         proto: NetProto::Tcp as u8,
         tls_version: 0,

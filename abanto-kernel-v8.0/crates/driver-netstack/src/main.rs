@@ -1263,7 +1263,7 @@ fn drain_doorbell_ring(st: &mut NetStackState) -> usize {
         processed += 1;
         match desc.op {
             DB_OP_NET_TX | DB_OP_NET_BATCH => {
-                let idx = desc.sock_fd as usize;
+                let idx = desc.conduit_slot as usize;
                 let off = desc.offset as usize;
                 let len = (desc.len as usize).min(ADM_NET_DATA_MAX);
                 if idx < NET_MAX_SOCKETS
@@ -1478,7 +1478,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                 i += 1;
             }
             if let Some(fd) = found {
-                req.sock_fd = fd;
+                req.conduit_slot = fd;
                 req.status_code = 0;
                 req.set_summary(b"Socket allocated (Zero-Trust PQC + CHERI guarded)");
                 fd as i64
@@ -1490,7 +1490,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
 
         x if x == NetSocketOp::Connect as u32 => {
-            let idx = req.sock_fd as usize;
+            let idx = req.conduit_slot as usize;
             if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
@@ -1578,7 +1578,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
 
         x if x == NetSocketOp::TlsHandshake as u32 => {
-            let idx = req.sock_fd as usize;
+            let idx = req.conduit_slot as usize;
             if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
@@ -1608,7 +1608,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
 
         x if x == NetSocketOp::Send as u32 => {
-            let idx = req.sock_fd as usize;
+            let idx = req.conduit_slot as usize;
             let len = (req.data_len as usize).min(ADM_NET_DATA_MAX);
             if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
                 req.status_code = -2;
@@ -1634,7 +1634,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
 
         x if x == NetSocketOp::Recv as u32 => {
-            let idx = req.sock_fd as usize;
+            let idx = req.conduit_slot as usize;
             let cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX);
             if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
                 req.status_code = -2;
@@ -1674,7 +1674,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
 
         x if x == NetSocketOp::Close as u32 => {
-            let idx = req.sock_fd as usize;
+            let idx = req.conduit_slot as usize;
             if idx < NET_MAX_SOCKETS && st.sockets[idx].in_use {
                 if st.sockets[idx].tcp_state == TcpConnState::Established {
                     let (peer_ip, local_p, peer_p, sq, ak) = {
@@ -2009,8 +2009,8 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                             st.doorbell_va = ADM_NET_DOORBELL_VA;
                             st.doorbell_id = if hdr.doorbell_id != 0 {
                                 hdr.doorbell_id
-                            } else if req.sock_fd > 0 {
-                                req.sock_fd as u64
+                            } else if req.conduit_slot > 0 {
+                                req.conduit_slot as u64
                             } else {
                                 0
                             };

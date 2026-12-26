@@ -320,7 +320,7 @@ int32_t abanto_grant_revoke(uint64_t grant_id);
 typedef struct __attribute__((aligned(64))) AbantoDoorbellDesc {
     uint32_t op;
     uint32_t flags;
-    int32_t  sock_fd;
+    int32_t  conduit_slot;
     int32_t  status;
     uint64_t data_grant_id;
     uint32_t offset;

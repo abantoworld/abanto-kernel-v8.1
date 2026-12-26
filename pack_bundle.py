@@ -4,7 +4,7 @@ import base64
 import hashlib
 from pathlib import Path
 
-ROOT = Path("abanto-kernel-v8.0")
+ROOT = Path("/app/applet/abanto-kernel-v8.0")
 EXCLUDE_DIRS = {".git", "target", "node_modules", ".DS_Store"}
 EXCLUDE_FILES = {".DS_Store"}
 
@@ -16,7 +16,6 @@ def build_bundle_dict():
             if any(d in EXCLUDE_DIRS for d in parts) or parts[-1] in EXCLUDE_FILES:
                 continue
             rel_str = str(path.relative_to(ROOT))
-            # normalize path separators to forward slash
             rel_str = rel_str.replace("\\", "/")
             raw = path.read_bytes()
             size = len(raw)
@@ -27,7 +26,7 @@ def build_bundle_dict():
 
 def generate_script(output_path: Path):
     files = build_bundle_dict()
-    script_content = f'''#!/usr/bin/env python3
+    script_content = '''#!/usr/bin/env python3
 \"\"\"ABANTO-KERNEL v8.0 / v8.1 — Self-Extracting Bare-Metal #![no_std] Rust Workspace Bundle
 Features included:
 - Fixed Ring-3 enter_ring3 asm! explicit register syntax
@@ -55,7 +54,7 @@ from pathlib import Path
 
 DEFAULT_TARGET_DIR = "abanto-kernel-v8.0"
 
-BUNDLE_FILES: dict[str, tuple[int, str, str]] = {{
+BUNDLE_FILES: dict[str, tuple[int, str, str]] = {
 '''
     for rel, (size, sha, b64) in files.items():
         script_content += f"    {repr(rel)}: ({size}, {repr(sha)}, {repr(b64)}),\n"
@@ -149,5 +148,4 @@ if __name__ == "__main__":
     print(f"Successfully generated {output_path} with {len(files)} bundled files.")
 
 if __name__ == "__main__":
-    generate_script(Path("abanto-kernel-v8.0.py"))
-    generate_script(Path("public/abanto-kernel-v8.0.py"))
+    generate_script(Path("/app/applet/abanto-kernel-v8.0.py"))

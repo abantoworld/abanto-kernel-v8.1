@@ -43,10 +43,10 @@ extern "C" {
 #define ABANTO_SERVICE_NAME_MAX     ((size_t)32)
 
 /** Open flags for `abanto_fs_open`. */
-#define ABANTO_FS_O_READ            ((uint32_t)(1u << 0))
-#define ABANTO_FS_O_WRITE           ((uint32_t)(1u << 1))
-#define ABANTO_FS_O_CREATE          ((uint32_t)(1u << 2))
-#define ABANTO_FS_O_TRUNC           ((uint32_t)(1u << 3))
+#define VAULT_ACCESS_READ            ((uint32_t)(1u << 0))
+#define VAULT_ACCESS_WRITE           ((uint32_t)(1u << 1))
+#define VAULT_ACCESS_FORGE          ((uint32_t)(1u << 2))
+#define VAULT_ACCESS_TRUNC           ((uint32_t)(1u << 3))
 
 /** Standard SDK return codes. */
 #define ABANTO_SDK_OK               (0)
@@ -183,7 +183,7 @@ int32_t abanto_gui_present(int32_t win_id);
  * @brief Opens a VFS URI (`abanto://...` or `usb0://...`).
  * @param path_ptr Pointer to URI bytes (1..=96).
  * @param path_len Length of URI in bytes.
- * @param flags    Bitmask of `ABANTO_FS_O_*` flags (0 defaults to `ABANTO_FS_O_READ`).
+ * @param flags    Bitmask of `ABANTO_FS_O_*` flags (0 defaults to `VAULT_ACCESS_READ`).
  * @return File descriptor (`>= 3`) on success, or negative error code.
  */
 int32_t abanto_fs_open(const uint8_t *path_ptr, size_t path_len, uint32_t flags);
@@ -260,7 +260,7 @@ int32_t abanto_grant_revoke(uint64_t grant_id);
 typedef struct __attribute__((aligned(64))) AbantoDoorbellDesc {
     uint32_t op;
     uint32_t flags;
-    int32_t  sock_fd;
+    int32_t  conduit_slot;
     int32_t  status;
     uint64_t data_grant_id;
     uint32_t offset;
