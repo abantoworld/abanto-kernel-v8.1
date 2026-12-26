@@ -76,7 +76,8 @@ impl SurfaceGrantRegistry {
                 continue;
             }
             let still_live = (0..cnt).any(|i| {
-                act.entries[i].pkg_kind == PKG_KIND_AEP && act.entries[i].module_id == s.module_id
+                act.entries[i].pkg_kind == PKG_KIND_AEP
+                    && u32::from(act.entries[i].module_id) == s.module_id
             });
             if !still_live {
                 if s.gdi_buf.is_valid() {
@@ -91,7 +92,11 @@ impl SurfaceGrantRegistry {
             if e.pkg_kind != PKG_KIND_AEP || e.running == 0 {
                 continue;
             }
-            if self.slots.iter().any(|s| s.active && s.module_id == e.module_id) {
+            if self
+                .slots
+                .iter()
+                .any(|s| s.active && s.module_id == u32::from(e.module_id))
+            {
                 continue;
             }
             if let Some((idx, slot)) = self.slots.iter_mut().enumerate().find(|(_, s)| !s.active) {
@@ -129,7 +134,7 @@ impl SurfaceGrantRegistry {
                 let nl = name.len().min(slot.app_name.len());
                 slot.active = true;
                 slot.desc = desc;
-                slot.module_id = e.module_id;
+                slot.module_id = u32::from(e.module_id);
                 slot.gdi_buf = gdi_buf;
                 slot.mapped_pixels = map_rc > 0;
                 slot.app_name = [0; 24];
@@ -166,7 +171,7 @@ pub fn surface_grants_mut() -> &'static mut SurfaceGrantRegistry {
 /// Composites a zero-copy `SurfaceGrant` status bar & optional SWAR glyph stamp inside an `.aep` window.
 pub fn composite_aep_surface_badge(canvas: &GpuCanvas, win: &Window, body: Rect, accent: u32) {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(SURFACE_GRANTS) };
-    let slot = reg.find_for_name(win.app_name_bytes());
+    let slot = reg.find_for_name(win.app_name_bytes()).copied();
     let badge_y = body.y + body.h - 38;
     if badge_y <= body.y + 40 {
         return;
