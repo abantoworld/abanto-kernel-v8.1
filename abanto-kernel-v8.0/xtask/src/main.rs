@@ -780,6 +780,14 @@ fn run_build(root: &Path, opts: &BuildOptions) {
 
 fn run_qemu(root: &Path) {
     let img = root.join("build/abanto.img");
+    let nvme_img = root.join("build/nvme_test.img");
+    if !nvme_img.exists() {
+        if let Some(parent) = nvme_img.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = fs::File::create(&nvme_img).expect("create build/nvme_test.img");
+        file.set_len(16 * 1024 * 1024).expect("size build/nvme_test.img");
+    }
     let use_std_vga = env::var("ABANTO_QEMU_VGA")
         .map(|v| v == "std")
         .unwrap_or(false);
@@ -801,6 +809,10 @@ fn run_qemu(root: &Path) {
         "4".into(),
         "-drive".into(),
         format!("format=raw,file={}", img.display()),
+        "-drive".into(),
+        format!("file={},if=none,id=nvm,format=raw", nvme_img.display()),
+        "-device".into(),
+        "nvme,serial=ABANTO01,drive=nvm".into(),
         "-netdev".into(),
         "user,id=n0".into(),
         "-device".into(),

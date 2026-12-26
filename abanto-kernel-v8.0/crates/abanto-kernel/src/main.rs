@@ -294,7 +294,13 @@ pub extern "C" fn _start() -> ! {
 
     // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores
     if let Some(idx) = nvme_pci_idx {
-        if let Some(route) =
+        if hw::nvme::nvme_msix_active() {
+            kprintln!(
+                "[IRQ/MSI-X] NVMe per-queue MSI-X active ({} queues, base vec={:#x})",
+                nvme_q_count,
+                arch::apic::IRQ_VEC_NVME
+            );
+        } else if let Some(route) =
             arch::apic::route_pci_device_irq(&pci.devices[idx], arch::apic::IRQ_VEC_NVME, 0)
         {
             hw::nvme::arm_nvme_irq(route.vector);
@@ -309,21 +315,31 @@ pub extern "C" fn _start() -> ! {
         }
     }
     if let Some(idx) = nic_pci_idx {
-        let nic_core = u32::from(hw_header.online_cpu_count > 1);
-        if let Some(route) = arch::apic::route_pci_device_irq(
-            &pci.devices[idx],
-            arch::apic::IRQ_VEC_NIC,
-            nic_core,
-        ) {
+        if hw::nic::nic_rss_msix_active() {
             hw::nic::arm_nic_irq();
             kprintln!(
-                "[IRQ/MSI-X] NIC bound mode={:?} vec={:#x} core={} lapic={} irq={}",
-                route.mode,
-                route.vector,
-                route.target_core,
-                route.lapic_id,
-                route.legacy_irq
+                "[IRQ/MSI-X] NIC per-core RSS MSI-X active ({} queues, mq_hw={}, base vec={:#x})",
+                nic_q_count,
+                hw::nic::nic_is_multiqueue_hw(),
+                arch::apic::IRQ_VEC_NIC
             );
+        } else {
+            let nic_core = u32::from(hw_header.online_cpu_count > 1);
+            if let Some(route) = arch::apic::route_pci_device_irq(
+                &pci.devices[idx],
+                arch::apic::IRQ_VEC_NIC,
+                nic_core,
+            ) {
+                hw::nic::arm_nic_irq();
+                kprintln!(
+                    "[IRQ/MSI-X] NIC bound mode={:?} vec={:#x} core={} lapic={} irq={}",
+                    route.mode,
+                    route.vector,
+                    route.target_core,
+                    route.lapic_id,
+                    route.legacy_irq
+                );
+            }
         }
     }
     let bsp_lapic = arch::apic::current_lapic_id();

@@ -22,10 +22,36 @@ pub const IRQ_VEC_NIC: u8 = 0x31; // 49
 pub const IRQ_VEC_XHCI: u8 = 0x32; // 50
 pub const IRQ_VEC_SERIAL: u8 = 0x33; // 51
 pub const IRQ_VEC_DOORBELL: u8 = 0x34; // 52
+/// Dedicated per-core MSI-X vectors for NVMe queue pairs 2..4 (`0x35..=0x37`).
+pub const IRQ_VEC_NVME_MQ_BASE: u8 = 0x35;
+/// Dedicated per-core MSI-X vectors for NIC RSS queues 1..3 (`0x38..=0x3A`).
+pub const IRQ_VEC_NIC_RSS_BASE: u8 = 0x38;
 pub const IRQ_VEC_MSI_BASE: u8 = 0x30;
 pub const IRQ_VEC_MSI_END: u8 = 0x3F;
 pub const IPI_TLB_SHOOTDOWN_VECTOR: u8 = 0xF0; // 240
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF; // 255
+
+#[inline(always)]
+pub const fn nvme_vector_for_queue(q_idx: usize) -> u8 {
+    if q_idx == 0 {
+        IRQ_VEC_NVME
+    } else if q_idx <= 3 {
+        IRQ_VEC_NVME_MQ_BASE + ((q_idx - 1) as u8)
+    } else {
+        IRQ_VEC_NVME
+    }
+}
+
+#[inline(always)]
+pub const fn nic_vector_for_queue(q_idx: usize) -> u8 {
+    if q_idx == 0 {
+        IRQ_VEC_NIC
+    } else if q_idx <= 3 {
+        IRQ_VEC_NIC_RSS_BASE + ((q_idx - 1) as u8)
+    } else {
+        IRQ_VEC_NIC
+    }
+}
 
 const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
 const PCI_CAP_ID_MSI: u8 = 0x05;
@@ -711,6 +737,108 @@ fn resolve_target_lapic(target_core: u32) -> (u32, u32) {
     (0, current_lapic_id())
 }
 
+/// Returns the number of hardware MSI-X table entries exposed by `dev`, or `0` if absent.
+pub fn msix_table_size(dev: &PciDeviceInfo) -> u16 {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSIX) else {
+        return 0;
+    };
+    let ctrl = config_read16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2);
+    (ctrl & 0x07FF).saturating_add(1)
+}
+
+/// Programs a specific PCIe MSI-X table entry (`entry_idx`) to deliver `vector` directly
+/// to `target_core`'s LAPIC ID, enabling MSI-X and disabling legacy INTx.
+pub fn route_pci_msix_entry(
+    dev: &PciDeviceInfo,
+    entry_idx: u16,
+    vector: u8,
+    target_core: u32,
+) -> Option<PciIrqRoute> {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    let cap = find_pci_capability(dev, PCI_CAP_ID_MSIX)?;
+    let ctrl = config_read16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2);
+    let table_size = (ctrl & 0x07FF).saturating_add(1);
+    if entry_idx >= table_size {
+        return None;
+    }
+    let table_desc = config_read32(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 4);
+    let bir = (table_desc & 0x07) as u8;
+    let table_off = (table_desc & !0x07) as u64;
+    let bar_phys = pci_bar_mmio_phys(dev, bir)?;
+    let entry_phys = bar_phys
+        .saturating_add(table_off)
+        .saturating_add((entry_idx as u64) * 16);
+    let page_phys = entry_phys & !0xFFF;
+    let page_off = entry_phys & 0xFFF;
+    let page_virt = hhdm_offset().saturating_add(page_phys);
+    let kspace = AddressSpace::kernel_active();
+    let mapped = kspace.translate(page_virt).is_some()
+        || kspace
+            .map_4k(
+                page_virt,
+                page_phys,
+                FLAG_PRESENT | FLAG_WRITABLE | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE,
+            )
+            .is_ok();
+    if !mapped {
+        return None;
+    }
+
+    let (eff_core, lapic_id) = resolve_target_lapic(target_core);
+    let msg_addr_lo: u32 = 0xFEE0_0000 | ((lapic_id & 0xFF) << 12);
+    let msg_data: u32 = vector as u32;
+
+    // Mask function while updating entry only when enabling MSI-X for the first time.
+    let was_enabled = (ctrl & (1 << 15)) != 0;
+    if !was_enabled {
+        config_write16(
+            ecam,
+            dev.bus,
+            dev.device,
+            dev.function,
+            (cap as u16) + 2,
+            ctrl | (1 << 14),
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let entry_va = page_virt + page_off;
+        // Mask this individual entry before rewriting address/data.
+        let vec_ctrl = core::ptr::read_volatile((entry_va + 12) as *const u32);
+        core::ptr::write_volatile((entry_va + 12) as *mut u32, vec_ctrl | 1);
+        core::ptr::write_volatile(entry_va as *mut u32, msg_addr_lo);
+        core::ptr::write_volatile((entry_va + 4) as *mut u32, 0);
+        core::ptr::write_volatile((entry_va + 8) as *mut u32, msg_data);
+        fence(Ordering::Release);
+        core::ptr::write_volatile((entry_va + 12) as *mut u32, vec_ctrl & !1);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let _ = page_off;
+
+    disable_pci_intx(dev);
+    let new_ctrl = (ctrl & !(1 << 14)) | (1 << 15);
+    config_write16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2, new_ctrl);
+
+    Some(PciIrqRoute {
+        mode: IrqRouteMode::Msix,
+        vector,
+        target_core: eff_core,
+        lapic_id,
+        legacy_irq: 0,
+        cap_offset: cap,
+    })
+}
+
 /// Configures per-core hardware interrupt routing for a PCIe device (`dev`):
 /// 1. Prefers PCIe **MSI-X** (Cap ID `0x11`), programming Entry 0 with LAPIC MMIO message address
 ///    targeting `target_core`'s `lapic_id` and `vector`, and disabling legacy PCI INTx.
@@ -721,6 +849,9 @@ pub fn route_pci_device_irq(
     vector: u8,
     target_core: u32,
 ) -> Option<PciIrqRoute> {
+    if let Some(route) = route_pci_msix_entry(dev, 0, vector, target_core) {
+        return Some(route);
+    }
     let ecam = if dev.ecam_base_phys != 0 {
         Some(dev.ecam_base_phys)
     } else {
@@ -729,57 +860,6 @@ pub fn route_pci_device_irq(
     let (eff_core, lapic_id) = resolve_target_lapic(target_core);
     let msg_addr_lo: u32 = 0xFEE0_0000 | ((lapic_id & 0xFF) << 12);
     let msg_data: u32 = vector as u32;
-
-    // 1. Try MSI-X (Capability ID 0x11)
-    if let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSIX) {
-        let ctrl = config_read16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2);
-        let table_desc = config_read32(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 4);
-        let bir = (table_desc & 0x07) as u8;
-        let table_off = (table_desc & !0x07) as u64;
-        if let Some(bar_phys) = pci_bar_mmio_phys(dev, bir) {
-            let entry_phys = bar_phys.saturating_add(table_off);
-            let page_phys = entry_phys & !0xFFF;
-            let page_off = entry_phys & 0xFFF;
-            let page_virt = hhdm_offset().saturating_add(page_phys);
-            let kspace = AddressSpace::kernel_active();
-            let mapped = kspace.translate(page_virt).is_some()
-                || kspace
-                    .map_4k(
-                        page_virt,
-                        page_phys,
-                        FLAG_PRESENT | FLAG_WRITABLE | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE,
-                    )
-                    .is_ok();
-            if mapped {
-                // Mask all MSI-X vectors while programming Entry 0
-                config_write16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2, ctrl | (1 << 14));
-                #[cfg(all(target_arch = "x86_64", not(kani)))]
-                unsafe {
-                    let entry_va = page_virt + page_off;
-                    core::ptr::write_volatile(entry_va as *mut u32, msg_addr_lo);
-                    core::ptr::write_volatile((entry_va + 4) as *mut u32, 0);
-                    core::ptr::write_volatile((entry_va + 8) as *mut u32, msg_data);
-                    let vec_ctrl = core::ptr::read_volatile((entry_va + 12) as *const u32);
-                    core::ptr::write_volatile((entry_va + 12) as *mut u32, vec_ctrl & !1);
-                }
-                #[cfg(not(all(target_arch = "x86_64", not(kani))))]
-                let _ = page_off;
-
-                disable_pci_intx(dev);
-                // Set MSI-X Enable (bit 15), clear Function Mask (bit 14)
-                let new_ctrl = (ctrl & !(1 << 14)) | (1 << 15);
-                config_write16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2, new_ctrl);
-                return Some(PciIrqRoute {
-                    mode: IrqRouteMode::Msix,
-                    vector,
-                    target_core: eff_core,
-                    lapic_id,
-                    legacy_irq: 0,
-                    cap_offset: cap,
-                });
-            }
-        }
-    }
 
     // 2. Try MSI (Capability ID 0x05)
     if let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSI) {

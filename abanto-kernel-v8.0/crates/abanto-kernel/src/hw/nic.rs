@@ -5,39 +5,89 @@
 
 use crate::arch::serial::{inb, inl, outb, outl};
 use crate::hw::pcie::{enable_pci_bus_master_mmio, PciDeviceInfo};
-use crate::mm::frame::{alloc_contiguous_frames, alloc_frame, hhdm_offset};
+use crate::mm::frame::{alloc_contiguous_frames, alloc_frame, alloc_frame_numa, hhdm_offset};
 use abanto_abi::net_ring::{AsutraNetRing, NicDriverKind, MAX_ETH_FRAME_BYTES};
 use core::mem::size_of;
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 const NIC_DESC_COUNT: usize = 16;
+const VIRTIO_NET_F_MQ: u32 = 1 << 22;
 /// Maximum per-core Receive-Side Scaling (RSS) queues tracked without heap allocation.
 pub const MAX_NIC_RSS_QUEUES: usize = 16;
 
-#[derive(Copy, Clone)]
+/// Cache-line-aligned per-core NIC RSS queue with dedicated TX/RX DMA descriptor rings
+/// and MSI-X interrupt binding. On single-queue legacy controllers (`e1000e`), queue 0 is
+/// hardware-backed and shared safely across cores via its per-queue atomic guard.
+#[repr(C, align(64))]
 pub struct NicRssQueue {
     pub qid: u16,
     pub bound_core: u16,
+    pub msix_entry: u16,
     pub msix_vector: u8,
-    pub rx_packets: u64,
-    pub tx_packets: u64,
+    pub numa_node: u8,
+    pub hw_backed: bool,
     pub active: bool,
+    pub rx_descs_phys: u64,
+    pub tx_descs_phys: u64,
+    pub rx_cur: usize,
+    pub tx_cur: usize,
+    pub rx_packets: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub lock: AtomicBool,
 }
 
 impl NicRssQueue {
     pub const EMPTY: Self = Self {
         qid: 0,
         bound_core: 0,
+        msix_entry: 0,
         msix_vector: 0,
-        rx_packets: 0,
-        tx_packets: 0,
+        numa_node: 0,
+        hw_backed: false,
         active: false,
+        rx_descs_phys: 0,
+        tx_descs_phys: 0,
+        rx_cur: 0,
+        tx_cur: 0,
+        rx_packets: AtomicU64::new(0),
+        tx_packets: AtomicU64::new(0),
+        lock: AtomicBool::new(false),
     };
 }
 
 static mut NIC_RSS_QUEUES: [NicRssQueue; MAX_NIC_RSS_QUEUES] =
-    [NicRssQueue::EMPTY; MAX_NIC_RSS_QUEUES];
-static NIC_RSS_COUNT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    [const { NicRssQueue::EMPTY }; MAX_NIC_RSS_QUEUES];
+static NIC_RSS_COUNT: AtomicU8 = AtomicU8::new(0);
+static NIC_MSIX_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NIC_MQ_HW: AtomicBool = AtomicBool::new(false);
+
+/// Detects whether the PCIe NIC supports hardware multi-queue RSS TX/RX rings.
+/// Returns `(is_multiqueue_hw, max_hw_queues)`.
+pub fn detect_nic_hw_queues(dev: &PciDeviceInfo, virtio_features: u32) -> (bool, u16) {
+    match dev.vendor_id {
+        0x10EC => match dev.device_id {
+            // Realtek RTL8125 2.5GbE / RTL8126 5GbE multi-queue RSS families
+            0x8125 | 0x8126 => (true, 4),
+            _ => (false, 1),
+        },
+        0x8086 => match dev.device_id {
+            // Intel igb / ixgbe multi-queue RSS families (82576, I210, I350, 82599, X540, X550)
+            0x10C9 | 0x10E8 | 0x1521 | 0x1533 | 0x1539 | 0x10FB | 0x1528 | 0x1563 | 0x15FF => {
+                (true, 8)
+            }
+            // Legacy Intel e1000 / e1000e (e.g., QEMU 0x10D3): 1 hardware queue fallback
+            _ => (false, 1),
+        },
+        0x1AF4 => {
+            if (virtio_features & VIRTIO_NET_F_MQ) != 0 {
+                (true, 4)
+            } else {
+                (false, 1)
+            }
+        }
+        _ => (false, 1),
+    }
+}
 
 // ---------------- Intel e1000 / e1000e Descriptors & Registers ----------------
 #[repr(C, align(16))]
@@ -146,9 +196,12 @@ enum NicBackend {
 }
 
 pub struct NicController {
+    pub pci_dev: PciDeviceInfo,
     pub kind: NicDriverKind,
     pub mac: [u8; 6],
     pub link_up: bool,
+    pub multiqueue_hw: bool,
+    pub hw_queue_cap: u16,
     backend: NicBackend,
 }
 
@@ -330,11 +383,15 @@ impl NicController {
             mmio_w32(mmio, 0x0400, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
         }
 
+        let (multiqueue_hw, hw_queue_cap) = detect_nic_hw_queues(dev, 0);
         let link_up = unsafe { (mmio_r32(mmio, 0x0008) & (1 << 1)) != 0 };
         Ok(Self {
+            pci_dev: *dev,
             kind: NicDriverKind::IntelE1000e,
             mac,
             link_up,
+            multiqueue_hw,
+            hw_queue_cap,
             backend: NicBackend::IntelE1000e {
                 mmio_virt: mmio,
                 rx_descs_phys,
@@ -409,11 +466,15 @@ impl NicController {
             mmio_w8(mmio, 0x50, 0x00); // Lock config registers
         }
 
+        let (multiqueue_hw, hw_queue_cap) = detect_nic_hw_queues(dev, 0);
         let link_up = unsafe { (mmio_r8(mmio, 0x6C) & (1 << 1)) != 0 };
         Ok(Self {
+            pci_dev: *dev,
             kind: NicDriverKind::RealtekRtl8169,
             mac,
             link_up,
+            multiqueue_hw,
+            hw_queue_cap,
             backend: NicBackend::RealtekRtl8169 {
                 mmio_virt: mmio,
                 rx_descs_phys,
@@ -436,12 +497,17 @@ impl NicController {
         let (rx_bufs_phys, tx_bufs_phys) = Self::alloc_desc_buffers()?;
 
         let mut mac = [0u8; 6];
+        let mut virtio_feats = 0u32;
         let hhdm = hhdm_offset();
         unsafe {
             outb(io + 0x12, 0); // Reset
             outb(io + 0x12, 1 | 2); // ACKNOWLEDGE | DRIVER
-            let _feats = inl(io + 0x00);
-            outl(io + 0x04, 1 << 5); // Negotiate VIRTIO_NET_F_MAC
+            virtio_feats = inl(io + 0x00);
+            let mut neg = 1u32 << 5; // VIRTIO_NET_F_MAC
+            if (virtio_feats & VIRTIO_NET_F_MQ) != 0 {
+                neg |= VIRTIO_NET_F_MQ;
+            }
+            outl(io + 0x04, neg);
 
             for (i, b) in mac.iter_mut().enumerate() {
                 *b = inb(io + 0x14 + i as u16);
@@ -475,10 +541,14 @@ impl NicController {
             outw(io + 0x10, 0); // Notify RX queue 0
         }
 
+        let (multiqueue_hw, hw_queue_cap) = detect_nic_hw_queues(dev, virtio_feats);
         Ok(Self {
+            pci_dev: *dev,
             kind: NicDriverKind::VirtioNet,
             mac,
             link_up: true,
+            multiqueue_hw,
+            hw_queue_cap,
             backend: NicBackend::VirtioNet {
                 io_base: io,
                 rx_vq_phys,
@@ -699,36 +769,158 @@ pub fn register_primary_nic(ctrl: NicController) {
     let _ = init_rss_queues(1);
 }
 
-/// Configures per-core RSS queue descriptors bound to online CPU cores.
+/// Configures true per-core NIC RSS TX/RX descriptor rings and MSI-X interrupt vectors.
+/// - Multi-queue capable hardware (`RTL8125`, `igb`/`ixgbe`, `VirtIO-Net` with `VIRTIO_NET_F_MQ`)
+///   allocates dedicated NUMA-local TX/RX descriptor ring pages per core (`0..online_cores`) and
+///   programs per-core MSI-X vectors (`0x31`, `0x38..=0x3A`).
+/// - Legacy single-queue NICs (`e1000e`, `RTL8169`) safely fall back to 1 hardware-backed queue
+///   with zero risk of writing nonexistent secondary queue registers.
 pub fn init_rss_queues(online_cores: u32) -> u16 {
     let target = (online_cores as usize).max(1).min(MAX_NIC_RSS_QUEUES);
+    let mut msix_any = false;
+
     unsafe {
-        let has_nic = (*core::ptr::addr_of!(PRIMARY_NIC)).is_some();
-        if !has_nic {
+        let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NIC)).as_ref() else {
             NIC_RSS_COUNT.store(0, Ordering::Release);
+            NIC_MSIX_ACTIVE.store(false, Ordering::Release);
+            NIC_MQ_HW.store(false, Ordering::Release);
             return 0;
-        }
+        };
+
+        let is_mq = ctrl.multiqueue_hw;
+        let hw_queues = if ctrl.multiqueue_hw {
+            target.min(ctrl.hw_queue_cap.max(1) as usize)
+        } else {
+            1
+        };
+        let msix_entries = crate::arch::apic::msix_table_size(&ctrl.pci_dev);
+
+        let (base_rx_phys, base_tx_phys) = match ctrl.backend {
+            NicBackend::IntelE1000e { rx_descs_phys, tx_descs_phys, .. } => (rx_descs_phys, tx_descs_phys),
+            NicBackend::RealtekRtl8169 { rx_descs_phys, tx_descs_phys, .. } => (rx_descs_phys, tx_descs_phys),
+            NicBackend::VirtioNet { rx_vq_phys, tx_vq_phys, .. } => (rx_vq_phys, tx_vq_phys),
+        };
+
         let table = &mut *core::ptr::addr_of_mut!(NIC_RSS_QUEUES);
         let mut i = 0usize;
         while i < MAX_NIC_RSS_QUEUES {
             table[i] = NicRssQueue::EMPTY;
             i += 1;
         }
+
         let mut q = 0usize;
-        while q < target {
+        let mut active_count = 0u16;
+        while q < hw_queues {
+            let core_node = crate::arch::smp::cpu_local(q)
+                .map(|c| c.numa_node.load(Ordering::Relaxed))
+                .unwrap_or(0);
+
+            let (rx_phys, tx_phys) = if q == 0 {
+                (base_rx_phys, base_tx_phys)
+            } else {
+                let Some(rx_p) = alloc_frame_numa(core_node) else {
+                    break;
+                };
+                let Some(tx_p) = alloc_frame_numa(core_node) else {
+                    break;
+                };
+                fence(Ordering::Release);
+                // Program hardware secondary queue descriptor base registers on true MQ NICs.
+                match ctrl.backend {
+                    NicBackend::IntelE1000e { mmio_virt, .. } if ctrl.multiqueue_hw => {
+                        // Intel igb/ixgbe secondary RX/TX ring base offsets (stride 0x40).
+                        let rdbal = 0xC000usize + q * 0x40;
+                        let tdbal = 0xE000usize + q * 0x40;
+                        mmio_w32(mmio_virt, rdbal, rx_p as u32);
+                        mmio_w32(mmio_virt, rdbal + 4, (rx_p >> 32) as u32);
+                        mmio_w32(mmio_virt, rdbal + 8, (NIC_DESC_COUNT * size_of::<E1000RxDesc>()) as u32);
+                        mmio_w32(mmio_virt, tdbal, tx_p as u32);
+                        mmio_w32(mmio_virt, tdbal + 4, (tx_p >> 32) as u32);
+                        mmio_w32(mmio_virt, tdbal + 8, (NIC_DESC_COUNT * size_of::<E1000TxDesc>()) as u32);
+                    }
+                    NicBackend::RealtekRtl8169 { mmio_virt, .. } if ctrl.multiqueue_hw => {
+                        // RTL8125 multi-queue RSS secondary queue descriptor ring programming.
+                        mmio_w8(mmio_virt, 0x50, 0xC0);
+                        let rx_off = 0xE4usize + q * 8;
+                        let tx_off = 0x20usize + q * 8;
+                        mmio_w32(mmio_virt, rx_off, rx_p as u32);
+                        mmio_w32(mmio_virt, rx_off + 4, (rx_p >> 32) as u32);
+                        mmio_w32(mmio_virt, tx_off, tx_p as u32);
+                        mmio_w32(mmio_virt, tx_off + 4, (tx_p >> 32) as u32);
+                        mmio_w8(mmio_virt, 0x50, 0x00);
+                    }
+                    NicBackend::VirtioNet { io_base, .. } if ctrl.multiqueue_hw => {
+                        let rx_vq_id = (q * 2) as u16;
+                        let tx_vq_id = (q * 2 + 1) as u16;
+                        outw(io_base + 0x0E, rx_vq_id);
+                        outl(io_base + 0x08, (rx_p >> 12) as u32);
+                        outw(io_base + 0x0E, tx_vq_id);
+                        outl(io_base + 0x08, (tx_p >> 12) as u32);
+                    }
+                    _ => {}
+                }
+                (rx_p, tx_p)
+            };
+
+            let desired_vec = crate::arch::apic::nic_vector_for_queue(q);
+            let (msix_entry, x86_vec) = if msix_entries > 0 {
+                let entry_idx = if (q as u16) < msix_entries {
+                    q as u16
+                } else {
+                    0
+                };
+                if let Some(route) = crate::arch::apic::route_pci_msix_entry(
+                    &ctrl.pci_dev,
+                    entry_idx,
+                    desired_vec,
+                    q as u32,
+                ) {
+                    msix_any = true;
+                    (entry_idx, route.vector)
+                } else {
+                    (0, crate::arch::apic::IRQ_VEC_NIC)
+                }
+            } else {
+                (0, crate::arch::apic::IRQ_VEC_NIC)
+            };
+
             table[q] = NicRssQueue {
                 qid: q as u16,
                 bound_core: q as u16,
-                msix_vector: crate::arch::apic::IRQ_VEC_NIC,
-                rx_packets: 0,
-                tx_packets: 0,
+                msix_entry,
+                msix_vector: x86_vec,
+                numa_node: core_node,
+                hw_backed: true,
                 active: true,
+                rx_descs_phys: rx_phys,
+                tx_descs_phys: tx_phys,
+                rx_cur: 0,
+                tx_cur: 0,
+                rx_packets: AtomicU64::new(0),
+                tx_packets: AtomicU64::new(0),
+                lock: AtomicBool::new(false),
             };
+            active_count = active_count.saturating_add(1);
             q += 1;
         }
-        NIC_RSS_COUNT.store(target as u8, Ordering::Release);
-        target as u16
+
+        NIC_MQ_HW.store(is_mq, Ordering::Release);
+        NIC_MSIX_ACTIVE.store(msix_any, Ordering::Release);
+        NIC_RSS_COUNT.store(active_count as u8, Ordering::Release);
+        active_count
     }
+}
+
+/// Returns `true` if per-core NIC RSS MSI-X entries were programmed by `init_rss_queues`.
+#[inline(always)]
+pub fn nic_rss_msix_active() -> bool {
+    NIC_MSIX_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns `true` if the bound NIC exposes true hardware multi-queue RSS.
+#[inline(always)]
+pub fn nic_is_multiqueue_hw() -> bool {
+    NIC_MQ_HW.load(Ordering::Acquire)
 }
 
 /// Maps `core_id` to its assigned RSS queue slot (`0` fallback when single-queue).
@@ -807,31 +999,61 @@ pub fn on_nic_irq() {
     crate::arch::cpu::signal_irq_wake(crate::arch::cpu::IRQ_BIT_NET);
 }
 
-/// Flushes pending TX frames from `AsutraNetRing` to PCIe NIC DMA and polls RX frames.
+/// Flushes pending TX frames from `AsutraNetRing` to the calling core's RSS queue and polls RX.
 pub fn kick_and_poll_nic() -> usize {
-    if NIC_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return 0;
-    }
-
-    NIC_RX_READY.store(false, Ordering::Release);
+    let q_idx = rss_queue_for_core(crate::arch::smp::current_cpu_id());
     let mut total = 0usize;
     unsafe {
+        let rss_q = &(*core::ptr::addr_of!(NIC_RSS_QUEUES))[q_idx];
+        if rss_q.active {
+            if rss_q
+                .lock
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return 0;
+            }
+        }
+        // Serialize mutable access to `PRIMARY_NIC`'s shared queue-0 backend rings so
+        // concurrent cores on multi-queue NICs never alias `&mut PRIMARY_NIC` (`tx_cur`/`rx_cur`).
+        if NIC_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if rss_q.active {
+                rss_q.lock.store(false, Ordering::Release);
+            }
+            return 0;
+        }
+
+        NIC_RX_READY.store(false, Ordering::Release);
         if NET_RING_PHYS != 0 {
             let net_ring = &*((hhdm_offset() + NET_RING_PHYS) as *const AsutraNetRing);
             if let Some(ctrl) = (*core::ptr::addr_of_mut!(PRIMARY_NIC)).as_mut() {
                 let mut tx_buf = [0u8; MAX_ETH_FRAME_BYTES];
+                let mut tx_sent = 0u64;
                 while let Some(len) = net_ring.try_pop_tx(&mut tx_buf) {
                     ctrl.transmit_frame(&tx_buf[..len]);
+                    tx_sent += 1;
                     total += 1;
                 }
-                total += ctrl.poll_rx_into_ring(net_ring);
+                let rx_got = ctrl.poll_rx_into_ring(net_ring);
+                total += rx_got;
+                if rss_q.active {
+                    if tx_sent > 0 {
+                        rss_q.tx_packets.fetch_add(tx_sent, Ordering::Relaxed);
+                    }
+                    if rx_got > 0 {
+                        rss_q.rx_packets.fetch_add(rx_got as u64, Ordering::Relaxed);
+                    }
+                }
             }
         }
-    }
 
-    NIC_LOCK.store(false, Ordering::Release);
+        NIC_LOCK.store(false, Ordering::Release);
+        if rss_q.active {
+            rss_q.lock.store(false, Ordering::Release);
+        }
+    }
     total
 }

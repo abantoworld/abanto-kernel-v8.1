@@ -1,7 +1,7 @@
 //! Real NVMe Controller Driver (PCIe BAR0 MMIO + Admin/IO SQ+CQ + 4Kn/512B Read & Write)
 
 use crate::hw::pcie::{enable_pci_bus_master_mmio, PciDeviceInfo};
-use crate::mm::frame::{alloc_frame, hhdm_offset};
+use crate::mm::frame::{alloc_frame, alloc_frame_numa, hhdm_offset};
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 const NVME_REG_CAP: usize = 0x00;
@@ -12,34 +12,56 @@ const NVME_REG_AQA: usize = 0x24;
 const NVME_REG_ASQ: usize = 0x28;
 const NVME_REG_ACQ: usize = 0x30;
 
+const NVME_ADMIN_OP_CREATE_IO_SQ: u32 = 0x01;
+const NVME_ADMIN_OP_CREATE_IO_CQ: u32 = 0x05;
+const NVME_ADMIN_OP_IDENTIFY: u32 = 0x06;
+const NVME_ADMIN_OP_SET_FEATURES: u32 = 0x09;
+const NVME_FEAT_NUMBER_OF_QUEUES: u32 = 0x07;
+
 const QUEUE_DEPTH: u16 = 64;
 /// Maximum per-core NVMe I/O Submission/Completion Queue pairs tracked without heap allocation.
 pub const MAX_NVME_QUEUES: usize = 16;
 
-#[derive(Copy, Clone)]
+/// Cache-line-aligned per-core NVMe I/O Submission/Completion Queue pair.
+/// Each core submits and reaps on its own dedicated `sq_phys` / `cq_phys` DMA pages
+/// and MMIO doorbell offsets with zero cross-core spinlock contention.
+#[repr(C, align(64))]
 pub struct NvmeQueuePair {
     pub qid: u16,
     pub bound_core: u16,
+    pub depth: u16,
+    pub msix_entry: u16,
     pub sq_phys: u64,
     pub cq_phys: u64,
     pub sq_tail: u16,
     pub cq_head: u16,
     pub cq_phase: u16,
+    pub next_cid: u16,
     pub msix_vector: u8,
+    pub numa_node: u8,
+    pub ien_enabled: bool,
     pub active: bool,
+    /// Per-queue guard used only if single-queue fallback shares QID 1 across cores.
+    pub lock: AtomicBool,
 }
 
 impl NvmeQueuePair {
     pub const EMPTY: Self = Self {
         qid: 0,
         bound_core: 0,
+        depth: QUEUE_DEPTH,
+        msix_entry: 0,
         sq_phys: 0,
         cq_phys: 0,
         sq_tail: 0,
         cq_head: 0,
         cq_phase: 1,
+        next_cid: 1,
         msix_vector: 0,
+        numa_node: 0,
+        ien_enabled: false,
         active: false,
+        lock: AtomicBool::new(false),
     };
 }
 
@@ -87,9 +109,12 @@ pub struct NvmeCqEntry {
 }
 
 pub struct NvmeController {
+    pub pci_dev: PciDeviceInfo,
     pub mmio_virt: u64,
     pub doorbell_stride_bytes: usize,
     pub version: u32,
+    pub cap_mqes: u16,
+    pub queue_depth: u16,
     pub sector_bytes: usize,
     pub ns_size_lbas: u64,
     pub admin_sq_phys: u64,
@@ -104,68 +129,175 @@ pub struct NvmeController {
     pub io_cq_phase: u16,
     pub next_cid: u16,
     pub ready: bool,
+    pub admin_lock: AtomicBool,
 }
 
 static mut PRIMARY_NVME: Option<NvmeController> = None;
 static mut NVME_QUEUE_PAIRS: [NvmeQueuePair; MAX_NVME_QUEUES] =
-    [NvmeQueuePair::EMPTY; MAX_NVME_QUEUES];
+    [const { NvmeQueuePair::EMPTY }; MAX_NVME_QUEUES];
 static NVME_QUEUE_COUNT: AtomicU8 = AtomicU8::new(0);
+static NVME_MSIX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NVME_IRQ_SEQ: AtomicU64 = AtomicU64::new(0);
 static NVME_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
 static NVME_IRQ_VECTOR: AtomicU8 = AtomicU8::new(crate::arch::apic::IRQ_VEC_NVME);
 
-/// Initializes per-core NVMe Queue Pair descriptors bound to online CPU cores.
-/// Queue Pair 1 always mirrors the live hardware I/O SQ/CQ; additional cores either
-/// receive distinct queue slots when hardware supports `CAP.MQES`/multi-queue or cleanly
-/// fall back to Queue Pair 1 on single-queue QEMU controllers.
+/// Negotiates real hardware multi-queue I/O pairs via NVMe Admin commands on QID 0:
+/// 1. Sends `Set Features` (`opcode = 0x09`, `FID = 0x07` Number of Queues) requesting `online_cores`.
+/// 2. For each granted `qid` in `1..=max_pairs`, allocates NUMA-local 4 KiB DMA SQ (`64B` entries)
+///    and CQ (`16B` entries) pages for that core.
+/// 3. Binds each queue pair to its own MSI-X entry/vector (or legacy vector 0 fallback).
+/// 4. Issues Admin `Create I/O CQ` (`0x05`) and `Create I/O SQ` (`0x01`) with Release fences.
 pub fn init_per_core_queues(online_cores: u32) -> u16 {
-    let target = (online_cores as usize).max(1).min(MAX_NVME_QUEUES);
+    let existing = NVME_QUEUE_COUNT.load(Ordering::Acquire);
+    if existing > 0 {
+        return existing as u16;
+    }
+
+    let target_pairs = (online_cores.max(1) as u16).min(MAX_NVME_QUEUES as u16);
     let mut created = 0u16;
+    let mut msix_bound_any = false;
+
     unsafe {
-        if let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NVME)).as_ref() {
-            let cap_mqes = (ctrl.read64(NVME_REG_CAP) & 0xFFFF) as u16;
-            let hw_depth_ok = cap_mqes >= 1;
+        if let Some(ctrl) = (*core::ptr::addr_of_mut!(PRIMARY_NVME)).as_mut() {
             let table = &mut *core::ptr::addr_of_mut!(NVME_QUEUE_PAIRS);
-            let mut core_idx = 0usize;
-            while core_idx < MAX_NVME_QUEUES {
-                table[core_idx] = NvmeQueuePair::EMPTY;
-                core_idx += 1;
+            let mut idx = 0usize;
+            while idx < MAX_NVME_QUEUES {
+                table[idx] = NvmeQueuePair::EMPTY;
+                idx += 1;
             }
-            // Queue Pair 1 is always guaranteed online.
-            table[0] = NvmeQueuePair {
-                qid: 1,
-                bound_core: 0,
-                sq_phys: ctrl.io_sq_phys,
-                cq_phys: ctrl.io_cq_phys,
-                sq_tail: ctrl.io_sq_tail,
-                cq_head: ctrl.io_cq_head,
-                cq_phase: ctrl.io_cq_phase,
-                msix_vector: NVME_IRQ_VECTOR.load(Ordering::Acquire),
-                active: true,
+
+            // NVMe spec requires Set Features (FID=0x07) BEFORE creating any I/O CQ/SQ.
+            let max_pairs = match ctrl.set_features_num_queues(target_pairs) {
+                Ok((alloc_sq, alloc_cq)) => target_pairs.min(alloc_sq).min(alloc_cq).max(1),
+                Err(_) => 1,
             };
-            created = 1;
-            if hw_depth_ok {
-                let mut i = 1usize;
-                while i < target {
-                    table[i] = NvmeQueuePair {
-                        qid: (i + 1) as u16,
-                        bound_core: i as u16,
-                        sq_phys: ctrl.io_sq_phys,
-                        cq_phys: ctrl.io_cq_phys,
-                        sq_tail: 0,
-                        cq_head: 0,
-                        cq_phase: 1,
-                        msix_vector: NVME_IRQ_VECTOR.load(Ordering::Acquire),
-                        active: true,
+
+            let depth = ctrl.queue_depth.max(2).min(QUEUE_DEPTH);
+            let msix_entries = crate::arch::apic::msix_table_size(&ctrl.pci_dev);
+
+            let mut i = 0usize;
+            while i < (max_pairs as usize) {
+                let qid = (i + 1) as u16;
+                let core_node = crate::arch::smp::cpu_local(i)
+                    .map(|c| c.numa_node.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+
+                let Some(sq_phys) = alloc_frame_numa(core_node) else {
+                    break;
+                };
+                let Some(cq_phys) = alloc_frame_numa(core_node) else {
+                    break;
+                };
+                fence(Ordering::Release);
+
+                // Program dedicated per-core MSI-X entry when MSI-X capability is present.
+                let desired_vec = crate::arch::apic::nvme_vector_for_queue(i);
+                let (mut cq_msix_entry, x86_vec, mut cq_ien, arm_vec) = if msix_entries > 0 {
+                    let entry_idx = if (i as u16) < msix_entries {
+                        i as u16
+                    } else {
+                        0
                     };
-                    created = created.saturating_add(1);
-                    i += 1;
+                    if let Some(route) = crate::arch::apic::route_pci_msix_entry(
+                        &ctrl.pci_dev,
+                        entry_idx,
+                        desired_vec,
+                        i as u32,
+                    ) {
+                        msix_bound_any = true;
+                        let av = if i == 0 { Some(route.vector) } else { None };
+                        (entry_idx, route.vector, true, av)
+                    } else {
+                        (0, NVME_IRQ_VECTOR.load(Ordering::Acquire), true, None)
+                    }
+                } else {
+                    (0, NVME_IRQ_VECTOR.load(Ordering::Acquire), true, None)
+                };
+
+                // Admin Create I/O Completion Queue (0x05) -> CDW11 = (iv << 16) | [IEN + PC]
+                if ctrl
+                    .create_io_cq(qid, depth, cq_phys, cq_msix_entry, cq_ien)
+                    .is_err()
+                {
+                    if created >= 1 {
+                        break;
+                    }
+                    // Retry QID 1 with polling-only PC (0x01) if controller rejected IEN/IV.
+                    cq_msix_entry = 0;
+                    cq_ien = false;
+                    if ctrl.create_io_cq(qid, depth, cq_phys, 0, false).is_err() {
+                        break;
+                    }
                 }
+
+                // Admin Create I/O Submission Queue (0x01) -> CDW11 = (cqid << 16) | [PC]
+                if ctrl.create_io_sq(qid, depth, sq_phys, qid).is_err() {
+                    break;
+                }
+
+                if cq_ien {
+                    if let Some(vec) = arm_vec {
+                        arm_nvme_irq(vec);
+                    }
+                }
+
+                if i == 0 {
+                    ctrl.io_sq_phys = sq_phys;
+                    ctrl.io_cq_phys = cq_phys;
+                    ctrl.io_sq_tail = 0;
+                    ctrl.io_cq_head = 0;
+                    ctrl.io_cq_phase = 1;
+                }
+
+                table[i] = NvmeQueuePair {
+                    qid,
+                    bound_core: i as u16,
+                    depth,
+                    msix_entry: cq_msix_entry,
+                    sq_phys,
+                    cq_phys,
+                    sq_tail: 0,
+                    cq_head: 0,
+                    cq_phase: 1,
+                    next_cid: 1,
+                    msix_vector: x86_vec,
+                    numa_node: core_node,
+                    ien_enabled: cq_ien,
+                    active: true,
+                    lock: AtomicBool::new(false),
+                };
+                created = created.saturating_add(1);
+                i += 1;
             }
+
+            ctrl.ready = created > 0;
         }
     }
+
+    NVME_MSIX_ACTIVE.store(msix_bound_any, Ordering::Release);
     NVME_QUEUE_COUNT.store(created as u8, Ordering::Release);
     created
+}
+
+/// Returns `true` if per-queue NVMe MSI-X entries were programmed during `init_per_core_queues`.
+#[inline(always)]
+pub fn nvme_msix_active() -> bool {
+    NVME_MSIX_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns `(qid, bound_core, msix_vector, numa_node)` for an active queue slot.
+pub fn queue_pair_info(q_idx: usize) -> Option<(u16, u16, u8, u8)> {
+    if q_idx >= MAX_NVME_QUEUES {
+        return None;
+    }
+    unsafe {
+        let qp = &(*core::ptr::addr_of!(NVME_QUEUE_PAIRS))[q_idx];
+        if qp.active {
+            Some((qp.qid, qp.bound_core, qp.msix_vector, qp.numa_node))
+        } else {
+            None
+        }
+    }
 }
 
 /// Returns the active NVMe queue index for `core_id`, falling back to Queue Pair 1 (`0`).
@@ -253,19 +385,20 @@ impl NvmeController {
         let mmio_virt = hhdm + dev.bar0;
         let admin_sq_phys = alloc_frame().ok_or("No frame for NVMe ASQ")?;
         let admin_cq_phys = alloc_frame().ok_or("No frame for NVMe ACQ")?;
-        let io_sq_phys = alloc_frame().ok_or("No frame for NVMe IO SQ")?;
-        let io_cq_phys = alloc_frame().ok_or("No frame for NVMe IO CQ")?;
 
         let mut ctrl = Self {
+            pci_dev: *dev,
             mmio_virt,
             doorbell_stride_bytes: 4,
             version: 0,
+            cap_mqes: 63,
+            queue_depth: QUEUE_DEPTH,
             sector_bytes: 512,
             ns_size_lbas: 0,
             admin_sq_phys,
             admin_cq_phys,
-            io_sq_phys,
-            io_cq_phys,
+            io_sq_phys: 0,
+            io_cq_phys: 0,
             admin_sq_tail: 0,
             admin_cq_head: 0,
             admin_cq_phase: 1,
@@ -274,10 +407,16 @@ impl NvmeController {
             io_cq_phase: 1,
             next_cid: 1,
             ready: false,
+            admin_lock: AtomicBool::new(false),
         };
 
         unsafe {
             let cap = ctrl.read64(NVME_REG_CAP);
+            let cap_mqes = (cap & 0xFFFF) as u16;
+            ctrl.cap_mqes = cap_mqes;
+            ctrl.queue_depth = ((cap_mqes as u32).saturating_add(1))
+                .min(QUEUE_DEPTH as u32)
+                .max(2) as u16;
             let dstrd = ((cap >> 32) & 0xF) as u32;
             ctrl.doorbell_stride_bytes = 4usize << dstrd;
             ctrl.version = ctrl.read32(NVME_REG_VS);
@@ -322,7 +461,7 @@ impl NvmeController {
         // 1. Identify Controller (CNS = 1)
         let id_frame = alloc_frame().ok_or("No frame for Identify")?;
         let mut id_cmd = NvmeSqEntry::ZERO;
-        id_cmd.cdw0 = 0x06;
+        id_cmd.cdw0 = NVME_ADMIN_OP_IDENTIFY;
         id_cmd.prp1 = id_frame;
         id_cmd.cdw10 = 1;
         ctrl.submit_admin_sync(id_cmd)?;
@@ -330,7 +469,7 @@ impl NvmeController {
         // 2. Identify Namespace 1 (CNS = 0) to detect 4Kn (4096B) vs 512B LBA sector geometry
         let ns_frame = alloc_frame().ok_or("No frame for Identify NS")?;
         let mut ns_cmd = NvmeSqEntry::ZERO;
-        ns_cmd.cdw0 = 0x06;
+        ns_cmd.cdw0 = NVME_ADMIN_OP_IDENTIFY;
         ns_cmd.nsid = 1;
         ns_cmd.prp1 = ns_frame;
         ns_cmd.cdw10 = 0;
@@ -348,24 +487,60 @@ impl NvmeController {
             }
         }
 
-        // 3. Create I/O Completion Queue 1 (opcode 0x05)
-        let mut cq_cmd = NvmeSqEntry::ZERO;
-        cq_cmd.cdw0 = 0x05;
-        cq_cmd.prp1 = ctrl.io_cq_phys;
-        cq_cmd.cdw10 = (((QUEUE_DEPTH as u32) - 1) << 16) | 1;
-        cq_cmd.cdw11 = 1;
-        ctrl.submit_admin_sync(cq_cmd)?;
-
-        // 4. Create I/O Submission Queue 1 (opcode 0x01)
-        let mut sq_cmd = NvmeSqEntry::ZERO;
-        sq_cmd.cdw0 = 0x01;
-        sq_cmd.prp1 = ctrl.io_sq_phys;
-        sq_cmd.cdw10 = (((QUEUE_DEPTH as u32) - 1) << 16) | 1;
-        sq_cmd.cdw11 = (1 << 16) | 1;
-        ctrl.submit_admin_sync(sq_cmd)?;
-
-        ctrl.ready = true;
+        // I/O CQ/SQ pairs are deferred to `init_per_core_queues(online_cores)` so that
+        // NVMe Admin `Set Features` (FID=0x07 Number of Queues) is always issued BEFORE
+        // creating any I/O queue (required by NVMe Base Spec 2.0 & QEMU `hw/nvme`).
         Ok(ctrl)
+    }
+
+    /// Sends NVMe Admin `Set Features` (`opcode = 0x09`, `FID = 0x07` Number of Queues)
+    /// and returns `(allocated_sq_pairs, allocated_cq_pairs)`.
+    pub fn set_features_num_queues(&mut self, requested_pairs: u16) -> Result<(u16, u16), &'static str> {
+        let req = requested_pairs.max(1);
+        let nqr = (req - 1) as u32;
+        let mut cmd = NvmeSqEntry::ZERO;
+        cmd.cdw0 = NVME_ADMIN_OP_SET_FEATURES;
+        cmd.cdw10 = NVME_FEAT_NUMBER_OF_QUEUES;
+        cmd.cdw11 = (nqr << 16) | nqr;
+        let dw0 = self.submit_admin_sync(cmd)?;
+        let alloc_sq = ((dw0 & 0xFFFF) as u16).saturating_add(1);
+        let alloc_cq = (((dw0 >> 16) & 0xFFFF) as u16).saturating_add(1);
+        Ok((alloc_sq, alloc_cq))
+    }
+
+    /// Sends NVMe Admin `Create I/O Completion Queue` (`opcode = 0x05`).
+    pub fn create_io_cq(
+        &mut self,
+        qid: u16,
+        depth: u16,
+        cq_phys: u64,
+        iv: u16,
+        ien: bool,
+    ) -> Result<(), &'static str> {
+        let qsize_minus_1 = depth.max(2).saturating_sub(1) as u32;
+        let mut cmd = NvmeSqEntry::ZERO;
+        cmd.cdw0 = NVME_ADMIN_OP_CREATE_IO_CQ;
+        cmd.prp1 = cq_phys;
+        cmd.cdw10 = (qsize_minus_1 << 16) | (qid as u32);
+        cmd.cdw11 = ((iv as u32) << 16) | if ien { 0x03 } else { 0x01 };
+        self.submit_admin_sync(cmd).map(|_| ())
+    }
+
+    /// Sends NVMe Admin `Create I/O Submission Queue` (`opcode = 0x01`).
+    pub fn create_io_sq(
+        &mut self,
+        qid: u16,
+        depth: u16,
+        sq_phys: u64,
+        cqid: u16,
+    ) -> Result<(), &'static str> {
+        let qsize_minus_1 = depth.max(2).saturating_sub(1) as u32;
+        let mut cmd = NvmeSqEntry::ZERO;
+        cmd.cdw0 = NVME_ADMIN_OP_CREATE_IO_SQ;
+        cmd.prp1 = sq_phys;
+        cmd.cdw10 = (qsize_minus_1 << 16) | (qid as u32);
+        cmd.cdw11 = ((cqid as u32) << 16) | 0x01;
+        self.submit_admin_sync(cmd).map(|_| ())
     }
 
     unsafe fn wait_cqe(
@@ -374,14 +549,16 @@ impl NvmeController {
         cq_head: &mut u16,
         cq_phase: &mut u16,
         qid: u16,
+        depth: u16,
     ) -> Result<u32, &'static str> {
+        let qdepth = depth.max(2);
         // Fast check + bounded initial window before sleeping on hardware MSI-X / LAPIC interrupt
         for spin in 0..2_000_000u32 {
             let cqe = unsafe { core::ptr::read_volatile(cq_virt.add(*cq_head as usize)) };
             let phase = ((cqe.cid_status >> 16) & 1) as u16;
             if phase == *cq_phase {
                 let status = (cqe.cid_status >> 17) & 0x7FFF;
-                *cq_head = (*cq_head + 1) % QUEUE_DEPTH;
+                *cq_head = (*cq_head + 1) % qdepth;
                 if *cq_head == 0 {
                     *cq_phase ^= 1;
                 }
@@ -417,6 +594,13 @@ impl NvmeController {
     }
 
     fn submit_admin_sync(&mut self, mut cmd: NvmeSqEntry) -> Result<u32, &'static str> {
+        while self
+            .admin_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
         cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | ((cid as u32) << 16);
@@ -429,53 +613,87 @@ impl NvmeController {
         let mut phase = self.admin_cq_phase;
         let res = unsafe {
             core::ptr::write_volatile(sq_virt.add(self.admin_sq_tail as usize), cmd);
+            fence(Ordering::Release);
             self.admin_sq_tail = (self.admin_sq_tail + 1) % QUEUE_DEPTH;
             self.ring_sq_doorbell(0, self.admin_sq_tail);
-            self.wait_cqe(cq_virt, &mut head, &mut phase, 0)
+            self.wait_cqe(cq_virt, &mut head, &mut phase, 0, QUEUE_DEPTH)
         };
         self.admin_cq_head = head;
         self.admin_cq_phase = phase;
+        self.admin_lock.store(false, Ordering::Release);
         res
     }
 
-    fn submit_io_sync(&mut self, opcode: u32, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {
+    /// Submits an NVMe I/O read/write directly on the dedicated per-core queue pair `q_idx`.
+    fn submit_io_on_queue(
+        &self,
+        q_idx: usize,
+        opcode: u32,
+        nsid: u32,
+        lba: u64,
+        sector_count_minus_1: u16,
+        prp1_phys: u64,
+    ) -> Result<(), &'static str> {
         if !self.ready {
             return Err("NVMe controller not ready");
         }
-        let cid = self.next_cid;
-        self.next_cid = self.next_cid.wrapping_add(1).max(1);
+        let qcount = NVME_QUEUE_COUNT.load(Ordering::Acquire) as usize;
+        if qcount == 0 {
+            return Err("NVMe I/O queues not initialized");
+        }
+        let idx = if q_idx < qcount { q_idx } else { 0 };
+        unsafe {
+            let qp = &mut (*core::ptr::addr_of_mut!(NVME_QUEUE_PAIRS))[idx];
+            if !qp.active || qp.sq_phys == 0 || qp.cq_phys == 0 {
+                return Err("NVMe queue pair inactive");
+            }
+            while qp
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
 
-        let mut cmd = NvmeSqEntry::ZERO;
-        cmd.cdw0 = (opcode & 0xFF) | ((cid as u32) << 16);
-        cmd.nsid = nsid;
-        cmd.prp1 = prp1_phys;
-        cmd.cdw10 = lba as u32;
-        cmd.cdw11 = (lba >> 32) as u32;
-        cmd.cdw12 = sector_count_minus_1 as u32;
+            let cid = qp.next_cid;
+            qp.next_cid = qp.next_cid.wrapping_add(1).max(1);
 
-        let hhdm = hhdm_offset();
-        let sq_virt = (hhdm + self.io_sq_phys) as *mut NvmeSqEntry;
-        let cq_virt = (hhdm + self.io_cq_phys) as *const NvmeCqEntry;
+            let mut cmd = NvmeSqEntry::ZERO;
+            cmd.cdw0 = (opcode & 0xFF) | ((cid as u32) << 16);
+            cmd.nsid = nsid;
+            cmd.prp1 = prp1_phys;
+            cmd.cdw10 = lba as u32;
+            cmd.cdw11 = (lba >> 32) as u32;
+            cmd.cdw12 = sector_count_minus_1 as u32;
 
-        let mut head = self.io_cq_head;
-        let mut phase = self.io_cq_phase;
-        let res = unsafe {
-            core::ptr::write_volatile(sq_virt.add(self.io_sq_tail as usize), cmd);
-            self.io_sq_tail = (self.io_sq_tail + 1) % QUEUE_DEPTH;
-            self.ring_sq_doorbell(1, self.io_sq_tail);
-            self.wait_cqe(cq_virt, &mut head, &mut phase, 1)
-        };
-        self.io_cq_head = head;
-        self.io_cq_phase = phase;
-        res.map(|_| ())
+            let hhdm = hhdm_offset();
+            let sq_virt = (hhdm + qp.sq_phys) as *mut NvmeSqEntry;
+            let cq_virt = (hhdm + qp.cq_phys) as *const NvmeCqEntry;
+            let depth = qp.depth.max(2);
+            let qid = qp.qid;
+
+            let mut head = qp.cq_head;
+            let mut phase = qp.cq_phase;
+            core::ptr::write_volatile(sq_virt.add(qp.sq_tail as usize), cmd);
+            fence(Ordering::Release);
+            qp.sq_tail = (qp.sq_tail + 1) % depth;
+            self.ring_sq_doorbell(qid, qp.sq_tail);
+            let res = self.wait_cqe(cq_virt, &mut head, &mut phase, qid, depth);
+            qp.cq_head = head;
+            qp.cq_phase = phase;
+            qp.lock.store(false, Ordering::Release);
+            res.map(|_| ())
+        }
     }
 
     pub fn read_lba_dma(&mut self, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {
-        self.submit_io_sync(0x02, nsid, lba, sector_count_minus_1, prp1_phys)
+        let q_idx = queue_index_for_core(crate::arch::smp::current_cpu_id());
+        self.submit_io_on_queue(q_idx, 0x02, nsid, lba, sector_count_minus_1, prp1_phys)
     }
 
     pub fn write_lba_dma(&mut self, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {
-        self.submit_io_sync(0x01, nsid, lba, sector_count_minus_1, prp1_phys)
+        let q_idx = queue_index_for_core(crate::arch::smp::current_cpu_id());
+        self.submit_io_on_queue(q_idx, 0x01, nsid, lba, sector_count_minus_1, prp1_phys)
     }
 }
 

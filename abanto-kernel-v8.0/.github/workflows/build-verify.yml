@@ -122,7 +122,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -f serial.log
+          rm -f serial.log build/nvme_test.img
+          truncate -s 16M build/nvme_test.img
           set +e
           timeout 25s qemu-system-x86_64 \
             -machine pc \
@@ -131,6 +132,8 @@ jobs:
             -m 256M \
             -smp 4 \
             -drive format=raw,file=build/abanto.img \
+            -drive file=build/nvme_test.img,if=none,id=nvm,format=raw \
+            -device nvme,serial=ABANTO01,drive=nvm \
             -boot c \
             -display none \
             -serial file:serial.log \
@@ -146,7 +149,8 @@ jobs:
           cat serial.log
           echo "=== marker verification ==="
           grep -Eq "ABANTO|Ring-3|PQC|OK" serial.log
-          echo "OK: Boot markers detected in serial.log."
+          grep -Eq "\[NVMe\] MultiQueue=" serial.log
+          echo "OK: Boot and NVMe MultiQueue markers detected in serial.log."
 
       - name: Upload build image and serial boot log artifacts
         if: always()

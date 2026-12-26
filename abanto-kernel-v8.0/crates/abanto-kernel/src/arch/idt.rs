@@ -69,10 +69,10 @@ struct IdtDescriptor {
 fn hw_irq_common_dispatch(vector: u8) {
     record_hw_irq(vector);
     match vector {
-        IRQ_VEC_NVME => {
+        IRQ_VEC_NVME | 0x35..=0x37 => {
             crate::hw::nvme::on_nvme_irq();
         }
-        IRQ_VEC_NIC => {
+        IRQ_VEC_NIC | 0x38..=0x3A => {
             crate::hw::nic::on_nic_irq();
         }
         IRQ_VEC_XHCI => {
