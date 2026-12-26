@@ -182,7 +182,13 @@ pub fn page_1g_is_active() -> bool {
 pub fn enable_pcid_and_pat_on_ap() {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
-        if pcid_is_active() {
+        let max_std = core::arch::x86_64::__cpuid(0x0000_0000).eax;
+        let has_pcid = if max_std >= 1 {
+            (core::arch::x86_64::__cpuid(0x0000_0001).ecx & (1 << 17)) != 0
+        } else {
+            false
+        };
+        if pcid_is_active() && has_pcid {
             let mut raw_cr3: u64;
             core::arch::asm!("mov {}, cr3", out(reg) raw_cr3, options(nomem, nostack));
             if (raw_cr3 & CR3_PCID_MASK) != 0 {

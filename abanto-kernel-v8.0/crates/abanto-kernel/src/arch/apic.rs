@@ -172,18 +172,20 @@ unsafe fn lapic_read(offset: usize) -> u32 {
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let msr = X2APIC_MSR_BASE + ((offset >> 4) as u32);
-            rdmsr(msr) as u32
+            let cpuid1 = core::arch::x86_64::__cpuid(1);
+            if (cpuid1.ecx & (1 << 21)) != 0 {
+                let msr = X2APIC_MSR_BASE + ((offset >> 4) as u32);
+                return rdmsr(msr) as u32;
+            }
         }
         #[cfg(not(all(target_arch = "x86_64", not(kani))))]
-        0
-    } else {
-        let base = LAPIC_VIRT_BASE.load(Ordering::Acquire);
-        if base == 0 {
-            return 0;
-        }
-        unsafe { core::ptr::read_volatile((base + offset as u64) as *const u32) }
+        return 0;
     }
+    let base = LAPIC_VIRT_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+    unsafe { core::ptr::read_volatile((base + offset as u64) as *const u32) }
 }
 
 #[inline(always)]
@@ -191,16 +193,19 @@ unsafe fn lapic_write(offset: usize, val: u32) {
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let msr = X2APIC_MSR_BASE + ((offset >> 4) as u32);
-            wrmsr(msr, val as u64);
+            let cpuid1 = core::arch::x86_64::__cpuid(1);
+            if (cpuid1.ecx & (1 << 21)) != 0 {
+                let msr = X2APIC_MSR_BASE + ((offset >> 4) as u32);
+                wrmsr(msr, val as u64);
+                return;
+            }
         }
-    } else {
-        let base = LAPIC_VIRT_BASE.load(Ordering::Acquire);
-        if base == 0 {
-            return;
-        }
-        unsafe { core::ptr::write_volatile((base + offset as u64) as *mut u32, val) };
     }
+    let base = LAPIC_VIRT_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    unsafe { core::ptr::write_volatile((base + offset as u64) as *mut u32, val) };
 }
 
 #[inline(always)]
@@ -210,12 +215,14 @@ pub fn current_lapic_id() -> u32 {
     }
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
-        unsafe { rdmsr(X2APIC_REG_ID) as u32 }
-        #[cfg(not(all(target_arch = "x86_64", not(kani))))]
-        0
-    } else {
-        unsafe { (lapic_read(LAPIC_REG_ID) >> 24) & 0xFF }
+        unsafe {
+            let cpuid1 = core::arch::x86_64::__cpuid(1);
+            if (cpuid1.ecx & (1 << 21)) != 0 {
+                return rdmsr(X2APIC_REG_ID) as u32;
+            }
+        }
     }
+    unsafe { (lapic_read(LAPIC_REG_ID) >> 24) & 0xFF }
 }
 
 /// Returns `true` if the Local APIC In-Service Register (ISR) currently has `vector` set.
@@ -235,11 +242,14 @@ pub fn lapic_eoi() {
         if X2APIC_ACTIVE.load(Ordering::Acquire) {
             #[cfg(all(target_arch = "x86_64", not(kani)))]
             unsafe {
-                wrmsr(X2APIC_REG_EOI, 0);
+                let cpuid1 = core::arch::x86_64::__cpuid(1);
+                if (cpuid1.ecx & (1 << 21)) != 0 {
+                    wrmsr(X2APIC_REG_EOI, 0);
+                    return;
+                }
             }
-        } else {
-            unsafe { lapic_write(LAPIC_REG_EOI, 0) };
         }
+        unsafe { lapic_write(LAPIC_REG_EOI, 0) };
     }
 }
 
@@ -294,10 +304,18 @@ pub fn enable_lapic_on_core() {
     }
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
-        let base_msr = rdmsr(IA32_APIC_BASE_MSR);
-        if (base_msr & APIC_BASE_ENABLE) == 0 {
-            wrmsr(IA32_APIC_BASE_MSR, base_msr | APIC_BASE_ENABLE);
+        let cpuid1 = core::arch::x86_64::__cpuid(1);
+        let has_x2apic = (cpuid1.ecx & (1 << 21)) != 0;
+        let is_x2apic = X2APIC_ACTIVE.load(Ordering::Acquire) && has_x2apic;
+
+        let mut base_msr = rdmsr(IA32_APIC_BASE_MSR);
+        if is_x2apic {
+            base_msr |= APIC_BASE_ENABLE | APIC_BASE_EXTD;
+        } else {
+            base_msr = (base_msr & !APIC_BASE_EXTD) | APIC_BASE_ENABLE;
         }
+        wrmsr(IA32_APIC_BASE_MSR, base_msr);
+
         lapic_write(LAPIC_REG_TPR, 0);
         lapic_write(LAPIC_REG_ESR, 0);
         lapic_write(LAPIC_REG_SVR, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
@@ -326,7 +344,7 @@ pub fn init_bsp_apic() -> u32 {
             msr |= APIC_BASE_ENABLE | APIC_BASE_EXTD;
             X2APIC_ACTIVE.store(true, Ordering::Release);
         } else {
-            msr |= APIC_BASE_ENABLE;
+            msr = (msr & !APIC_BASE_EXTD) | APIC_BASE_ENABLE;
             let detected = msr & APIC_BASE_ADDR_MASK;
             if detected != 0 {
                 lapic_phys = detected;
@@ -370,21 +388,24 @@ pub fn send_ipi(dest_apic_id: u32, vector: u8) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         if X2APIC_ACTIVE.load(Ordering::Acquire) {
-            let icr_val = ((dest_apic_id as u64) << 32) | (1u64 << 14) | (vector as u64);
-            wrmsr(X2APIC_REG_ICR, icr_val);
-        } else {
-            // Wait briefly for any prior ICR delivery in flight
-            for _ in 0..10_000 {
-                if (lapic_read(LAPIC_REG_ICR_LO) & (1 << 12)) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
+            let cpuid1 = core::arch::x86_64::__cpuid(1);
+            if (cpuid1.ecx & (1 << 21)) != 0 {
+                let icr_val = ((dest_apic_id as u64) << 32) | (1u64 << 14) | (vector as u64);
+                wrmsr(X2APIC_REG_ICR, icr_val);
+                return;
             }
-            fence(Ordering::SeqCst);
-            lapic_write(LAPIC_REG_ICR_HI, (dest_apic_id & 0xFF) << 24);
-            // Delivery Mode = 000 (Fixed), Level = 1 (Assert), Trigger = 0 (Edge)
-            lapic_write(LAPIC_REG_ICR_LO, (1 << 14) | (vector as u32));
         }
+        // Wait briefly for any prior ICR delivery in flight
+        for _ in 0..10_000 {
+            if (lapic_read(LAPIC_REG_ICR_LO) & (1 << 12)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        fence(Ordering::SeqCst);
+        lapic_write(LAPIC_REG_ICR_HI, (dest_apic_id & 0xFF) << 24);
+        // Delivery Mode = 000 (Fixed), Level = 1 (Assert), Trigger = 0 (Edge)
+        lapic_write(LAPIC_REG_ICR_LO, (1 << 14) | (vector as u32));
     }
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     let _ = (dest_apic_id, vector);
@@ -395,11 +416,14 @@ pub fn arm_chronopulse_deadline(delta_cycles: u64) {
     if TSC_DEADLINE_ACTIVE.load(Ordering::Acquire) {
         #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
-            let mut lo: u32;
-            let mut hi: u32;
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
-            let current_tsc = ((hi as u64) << 32) | (lo as u64);
-            wrmsr(IA32_TSC_DEADLINE_MSR, current_tsc.wrapping_add(delta_cycles));
+            let cpuid1 = core::arch::x86_64::__cpuid(1);
+            if (cpuid1.ecx & (1 << 24)) != 0 {
+                let mut lo: u32;
+                let mut hi: u32;
+                core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+                let current_tsc = ((hi as u64) << 32) | (lo as u64);
+                wrmsr(IA32_TSC_DEADLINE_MSR, current_tsc.wrapping_add(delta_cycles));
+            }
         }
     }
 }

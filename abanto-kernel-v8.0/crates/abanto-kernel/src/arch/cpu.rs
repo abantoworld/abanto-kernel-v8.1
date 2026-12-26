@@ -190,8 +190,14 @@ pub fn enable_xsave_on_ap() {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         enable_sse_cr0_cr4();
+        let max_std = core::arch::x86_64::__cpuid(0).eax;
+        let has_xsave = if max_std >= 1 {
+            (core::arch::x86_64::__cpuid(1).ecx & (1 << 26)) != 0
+        } else {
+            false
+        };
         let mode = XSAVE_MODE_ATOMIC.load(Ordering::Acquire);
-        if mode != XSaveMode::FxSave as u8 {
+        if has_xsave && mode != XSaveMode::FxSave as u8 {
             let mut cr4: u64;
             core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
             if (cr4 & CR4_OSXSAVE) == 0 {
@@ -214,6 +220,9 @@ pub unsafe fn xsave_save(area: &mut XSaveArea) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         let ptr = area.bytes.as_mut_ptr() as u64;
+        if (ptr & 63) != 0 {
+            return;
+        }
         let mode = XSAVE_MODE_ATOMIC.load(Ordering::Acquire);
         let mask = XSAVE_XCR0_ATOMIC.load(Ordering::Acquire);
         let lo = mask as u32;
@@ -254,6 +263,9 @@ pub unsafe fn xsave_restore(area: &XSaveArea) {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         let ptr = area.bytes.as_ptr() as u64;
+        if (ptr & 63) != 0 {
+            return;
+        }
         let mode = XSAVE_MODE_ATOMIC.load(Ordering::Acquire);
         let mask = XSAVE_XCR0_ATOMIC.load(Ordering::Acquire);
         let lo = mask as u32;
@@ -574,7 +586,17 @@ unsafe fn load_gdt_tss_and_syscall_msrs(gdt: &GdtTable, cpu_local_ptr: u64) {
 
     unsafe {
         let efer = rdmsr(IA32_EFER);
-        wrmsr(IA32_EFER, efer | 1 | (1 << 11));
+        let ext_max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        let has_nx = if ext_max >= 0x8000_0001 {
+            (core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20)) != 0
+        } else {
+            false
+        };
+        let mut efer_val = efer | 1;
+        if has_nx {
+            efer_val |= 1 << 11;
+        }
+        wrmsr(IA32_EFER, efer_val);
         wrmsr(IA32_STAR, ((0x0010u64) << 48) | ((KERNEL_CS as u64) << 32));
         wrmsr(IA32_LSTAR, syscall_trampoline as *const () as u64);
         wrmsr(IA32_FMASK, 0x200);
