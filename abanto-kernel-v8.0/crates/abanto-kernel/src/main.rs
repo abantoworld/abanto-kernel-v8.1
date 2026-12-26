@@ -64,7 +64,15 @@ pub extern "C" fn _start() -> ! {
     );
 
     arch::cpu::init_gdt_tss_idt_and_syscall();
+    mm::frame::enable_per_core_arenas();
+    let xsave_caps = arch::cpu::init_xsave_hardware();
     kprintln!("[CPU] BSP GDT, TSS, IDT, and SYSCALL/SYSRET MSRs active.");
+    kprintln!(
+        "[CPU] XSAVE={:?} XCR0={:#x} MaxDomains={}",
+        xsave_caps.mode,
+        xsave_caps.xcr0_mask,
+        proc::domain::MAX_DOMAINS
+    );
 
     let mm_caps = mm::paging::init_pcid_and_huge_pages();
     kprintln!(
@@ -89,14 +97,24 @@ pub extern "C" fn _start() -> ! {
         .and_then(|r| hw::acpi::discover_acpi(r.address));
     if let Some(ref acpi) = acpi_info {
         kprintln!(
-            "[ACPI] RSDP rev={} phys={:#x}, MCFG ECAM regions={}",
+            "[ACPI] RSDP rev={} phys={:#x}, MCFG ECAM regions={} SRAT={}",
             acpi.revision,
             acpi.rsdp_phys,
-            acpi.ecam_count
+            acpi.ecam_count,
+            acpi.has_srat
         );
     } else {
         kprintln!("[ACPI] No RSDP found; falling back to legacy PCI Type-1 scan.");
     }
+
+    let numa_nodes = mm::frame::init_numa_from_acpi(acpi_info.as_ref());
+    arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
+    kprintln!(
+        "[MM] NUMA_nodes={} Page1GB={} PerCoreArena={}",
+        numa_nodes,
+        mm_caps.page_1g_active,
+        if mm::frame::per_core_arenas_active() { "active" } else { "fallback" }
+    );
 
     let iommu_st = hw::iommu::init_iommu(acpi_info.as_ref());
     kprintln!(
@@ -239,6 +257,7 @@ pub extern "C" fn _start() -> ! {
 
     // Wake all SMP AP cores after APIC, NIC & memory structures are initialized
     hw_header.online_cpu_count = arch::smp::init_smp_cores();
+    arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
     kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
 
     // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores

@@ -2,8 +2,8 @@
 
 use crate::arch::cpu::{
     enter_ring3_trapframe, halt_forever, halt_until_irq, irq_pending_mask, take_irq_pending,
-    timer_irq_ticks, TrapFrame, IRQ_BIT_DOORBELL, IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET,
-    IRQ_BIT_TIMER, USER_CS, USER_DS,
+    timer_irq_ticks, xsave_restore, xsave_save, TrapFrame, XSaveArea, IRQ_BIT_DOORBELL,
+    IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET, IRQ_BIT_TIMER, USER_CS, USER_DS,
 };
 use crate::arch::serial::write_bytes;
 use crate::arch::smp::{self, ADM_SANDBOX_CPU_IDX, NO_DOMAIN_IDX};
@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const ADM_SANDBOX_SENTINEL: usize = ADM_SANDBOX_CPU_IDX as usize;
 const NO_RUNNING_CPU: u32 = u32::MAX;
 
-pub const MAX_DOMAINS: usize = 8;
+pub const MAX_DOMAINS: usize = 64;
 const IPC_RING_SLOTS: usize = 16;
 const IPC_MSG_MAX: usize = 256;
 
@@ -99,6 +99,7 @@ impl IpcMailbox {
     }
 }
 
+#[repr(C, align(64))]
 pub struct DomainControlBlock {
     pub id: u64,
     pub role: ProcessRole,
@@ -111,6 +112,7 @@ pub struct DomainControlBlock {
     pub cap_count: usize,
     pub quantum_ticks: u32,
     pub enclave: crate::proc::hw_enclave::HardwareEnclaveContext,
+    pub xsave: XSaveArea,
 }
 
 impl DomainControlBlock {
@@ -126,6 +128,7 @@ impl DomainControlBlock {
         cap_count: 0,
         quantum_ticks: crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS,
         enclave: crate::proc::hw_enclave::HardwareEnclaveContext::empty(),
+        xsave: XSaveArea::ZERO,
     };
 }
 
@@ -575,7 +578,9 @@ pub fn register_domain(
             cap_count,
             quantum_ticks: crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS,
             enclave,
+            xsave: XSaveArea::ZERO,
         };
+        DOMAINS[idx].xsave.init_default();
         DOMAIN_COUNT += 1;
         let _ = smp::enqueue_on_core(idx, domain_id as u32);
         Ok(idx)
@@ -619,6 +624,7 @@ pub fn start_first_domain() -> ! {
             frame.rsp,
             DOMAINS[dom_idx].handoff_vaddr
         );
+        xsave_restore(&DOMAINS[dom_idx].xsave);
         enter_ring3_trapframe(cr3_val, smp::current_cpu_ptr(), &frame);
     }
 }
@@ -937,6 +943,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         } else {
                             wait_and_claim_adm_sandbox(&mut lock_guard);
                             DOMAINS[cur_idx].frame = *frame;
+                            xsave_save(&mut DOMAINS[cur_idx].xsave);
                             setup_adm_sandbox_dcb(&sb);
                             ADM_EXEC_PHASE = AdmExecPhase::RunningInit {
                                 caller_idx: cur_idx,
@@ -944,6 +951,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             };
                             cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                             cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                            xsave_restore(&ADM_EXEC_DCB.xsave);
                             *frame = ADM_EXEC_DCB.frame;
                             sb.space.cr3_value(true)
                         }
@@ -1024,6 +1032,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match adm_mgr::prepare_unload(old_slot) {
                     Ok(unload_sb) => {
                         DOMAINS[cur_idx].frame = *frame;
+                        xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&unload_sb);
                         ADM_EXEC_PHASE = AdmExecPhase::RunningUnloadForUpdate {
                             caller_idx: cur_idx,
@@ -1039,6 +1048,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         };
                         cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                         cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                        xsave_restore(&ADM_EXEC_DCB.xsave);
                         *frame = ADM_EXEC_DCB.frame;
                         unload_sb.space.cr3_value(true)
                     }
@@ -1083,6 +1093,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match adm_mgr::prepare_unload(slot_idx) {
                     Ok(unload_sb) => {
                         DOMAINS[cur_idx].frame = *frame;
+                        xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&unload_sb);
                         ADM_EXEC_PHASE = AdmExecPhase::RunningUnloadForRemove {
                             caller_idx: cur_idx,
@@ -1090,6 +1101,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         };
                         cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                         cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                        xsave_restore(&ADM_EXEC_DCB.xsave);
                         *frame = ADM_EXEC_DCB.frame;
                         unload_sb.space.cr3_value(true)
                     }
@@ -1186,12 +1198,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             return 0;
                         }
                         DOMAINS[cur_idx].frame = *frame;
+                        xsave_save(&mut DOMAINS[cur_idx].xsave);
                         ADM_EXEC_PHASE = AdmExecPhase::RunningInit {
                             caller_idx: cur_idx,
                             slot_idx: run_sb.slot_idx,
                         };
                         cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                         cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                        xsave_restore(&ADM_EXEC_DCB.xsave);
                         *frame = ADM_EXEC_DCB.frame;
                         run_sb.space.cr3_value(true)
                     }
@@ -1262,6 +1276,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match adm_mgr::prepare_vfs_dispatch(&req, &scratch[..in_len]) {
                     Ok(sb) => {
                         DOMAINS[cur_idx].frame = *frame;
+                        xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&sb);
                         ADM_EXEC_DCB.frame.rsi = ADM_VFS_REQ_VA;
                         ADM_EXEC_PHASE = AdmExecPhase::RunningVfsDispatch {
@@ -1273,6 +1288,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         };
                         cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                         cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                        xsave_restore(&ADM_EXEC_DCB.xsave);
                         *frame = ADM_EXEC_DCB.frame;
                         sb.space.cr3_value(true)
                     }
@@ -1306,6 +1322,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match adm_mgr::prepare_power_control() {
                     Ok(sb) => {
                         DOMAINS[cur_idx].frame = *frame;
+                        xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&sb);
                         ADM_EXEC_DCB.frame.rdi = arg1;
                         ADM_EXEC_PHASE = AdmExecPhase::RunningPowerControl {
@@ -1314,6 +1331,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         };
                         cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                         cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                        xsave_restore(&ADM_EXEC_DCB.xsave);
                         *frame = ADM_EXEC_DCB.frame;
                         sb.space.cr3_value(true)
                     }
@@ -1397,6 +1415,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match adm_mgr::prepare_net_dispatch(&req, &scratch[..in_len]) {
                     Ok(sb) => {
                         DOMAINS[cur_idx].frame = *frame;
+                        xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&sb);
                         ADM_EXEC_DCB.frame.rsi = ADM_NET_REQ_VA;
                         ADM_EXEC_PHASE = AdmExecPhase::RunningNetDispatch {
@@ -1408,6 +1427,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         };
                         cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                         cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                        xsave_restore(&ADM_EXEC_DCB.xsave);
                         *frame = ADM_EXEC_DCB.frame;
                         sb.space.cr3_value(true)
                     }
@@ -1469,6 +1489,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             match adm_mgr::prepare_gdi_dispatch(op, slot_hint, &req, &scratch[..in_len]) {
                                 Ok(sb) => {
                                     DOMAINS[cur_idx].frame = *frame;
+                                    xsave_save(&mut DOMAINS[cur_idx].xsave);
                                     setup_adm_sandbox_dcb(&sb);
                                     ADM_EXEC_DCB.frame.rsi = ADM_GDI_REQ_VA;
                                     ADM_EXEC_DCB.frame.rdx = ADM_GDI_DATA_VA;
@@ -1484,6 +1505,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                                     };
                                     cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                                     cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                                    xsave_restore(&ADM_EXEC_DCB.xsave);
                                     *frame = ADM_EXEC_DCB.frame;
                                     return sb.space.cr3_value(true);
                                 }
@@ -1672,6 +1694,7 @@ unsafe fn setup_adm_sandbox_dcb(sb: &adm_mgr::PreparedSandbox) -> bool {
         dcb.frame.rdi = sb.context_vaddr;
         dcb.frame.cs = USER_CS as u64;
         dcb.frame.ss = USER_DS as u64;
+        dcb.xsave.init_default();
         true
     }
 }
@@ -1686,6 +1709,7 @@ unsafe fn restore_caller_from_sandbox(caller_idx: usize, rax_val: u64, frame: &m
             .store(idx as u32, Ordering::Release);
         DOMAINS[idx].running_on_cpu = cpu.cpu_id;
         DOMAINS[idx].frame.rax = rax_val;
+        xsave_restore(&DOMAINS[idx].xsave);
         *frame = DOMAINS[idx].frame;
         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
         DOMAINS[idx].space.cr3_value(true)
@@ -1748,6 +1772,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut TrapFrame, exit_code: i64) -> u64 
                                         .store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                                     cpu.current_domain_idx
                                         .store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                                    xsave_restore(&ADM_EXEC_DCB.xsave);
                                     *frame = ADM_EXEC_DCB.frame;
                                     run_sb.space.cr3_value(true)
                                 }
@@ -1767,6 +1792,7 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut TrapFrame, exit_code: i64) -> u64 
                                 .store(ADM_EXEC_DCB.id as u32, Ordering::Release);
                             cpu.current_domain_idx
                                 .store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                            xsave_restore(&ADM_EXEC_DCB.xsave);
                             *frame = ADM_EXEC_DCB.frame;
                             new_sb.space.cr3_value(true)
                         }
@@ -2002,9 +2028,21 @@ pub fn claim_domain_for_dispatch(
     }
 }
 
+/// Restores the `XSaveArea` (x87/SSE/AVX vector state) for an already-claimed domain index.
+///
+/// # Safety
+/// Must only be invoked by the CPU holding exclusive ownership of `DOMAINS[dom_idx]` immediately before entering Ring-3.
+pub unsafe fn restore_domain_xsave(dom_idx: usize) {
+    unsafe {
+        if dom_idx < DOMAIN_COUNT {
+            xsave_restore(&DOMAINS[dom_idx].xsave);
+        }
+    }
+}
+
 /// Non-blocking LAPIC timer preemption swap: pops/steals another ready domain under
-/// `SCHED_LOCK`, saves `cur_frame`, returns the outgoing domain to `cpu_id`'s lock-free
-/// run-queue, and returns the claimed incoming domain's `(idx, id, frame, cr3, quantum)`.
+/// `SCHED_LOCK`, saves `cur_frame` + `XSaveArea`, returns the outgoing domain to `cpu_id`'s
+/// lock-free run-queue, restores incoming `XSaveArea`, and returns `(idx, id, frame, cr3, quantum)`.
 pub fn try_preempt_on_tick(
     cpu_id: u32,
     cur_idx: usize,
@@ -2036,10 +2074,12 @@ pub fn try_preempt_on_tick(
         }
         let (next_idx, next_frame, next_cr3, next_quantum) = claimed?;
         DOMAINS[cur_idx].frame = *cur_frame;
+        xsave_save(&mut DOMAINS[cur_idx].xsave);
         DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
         if DOMAINS[cur_idx].state == DomainState::Runnable {
             let _ = smp::enqueue_on_core(cpu_id as usize, cur_dom_id);
         }
+        xsave_restore(&DOMAINS[next_idx].xsave);
         Some((
             next_idx,
             DOMAINS[next_idx].id as u32,
@@ -2066,6 +2106,9 @@ unsafe fn switch_to_next_domain(
         };
         let prev_dom_id = DOMAINS[cur_idx].id as u32;
         DOMAINS[cur_idx].frame = *frame;
+        if !mark_exited {
+            xsave_save(&mut DOMAINS[cur_idx].xsave);
+        }
         DOMAINS[cur_idx].running_on_cpu = NO_RUNNING_CPU;
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
@@ -2099,6 +2142,7 @@ unsafe fn switch_to_next_domain(
                             cpu.current_domain_idx
                                 .store(next_idx as u32, Ordering::Release);
                             cpu.remaining_quantum.store(next_q, Ordering::Release);
+                            xsave_restore(&DOMAINS[next_idx].xsave);
                             *frame = next_frame;
                             return next_cr3;
                         }
@@ -2126,6 +2170,7 @@ unsafe fn switch_to_next_domain(
                             cpu.current_domain_idx
                                 .store(next_idx as u32, Ordering::Release);
                             cpu.remaining_quantum.store(next_q, Ordering::Release);
+                            xsave_restore(&DOMAINS[next_idx].xsave);
                             *frame = next_frame;
                             return next_cr3;
                         }

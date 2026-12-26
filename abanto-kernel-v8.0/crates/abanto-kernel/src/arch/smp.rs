@@ -5,8 +5,10 @@ use crate::arch::cpu::{
     load_ap_gdt_tss_idt_and_syscall, CpuSyscallScratch, GdtTable, TaskStateSegment,
 };
 use crate::boot::limine::{SmpInfo, SMP_REQUEST};
-use crate::mm::frame::{alloc_contiguous_frames, hhdm_offset};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::hw::acpi::AcpiDiscovery;
+use crate::mm::frame::{alloc_contiguous_frames, hhdm_offset, PerCoreFrameArena};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub const MAX_CPUS: usize = 16;
 pub const PER_CORE_QUEUE_CAP: usize = 32;
@@ -157,12 +159,16 @@ pub struct CpuLocal {
     pub tlb_flush_pending: AtomicBool,
     pub online: AtomicBool,
     pub is_bsp: bool,
+    pub numa_node: AtomicU8,
     pub rsp0_top: u64,
     pub df_ist_top: u64,
+    pub frame_arena: UnsafeCell<PerCoreFrameArena>,
     pub run_queue: LockFreeRunQueue,
     pub tss: TaskStateSegment,
     pub gdt: GdtTable,
 }
+
+unsafe impl Sync for CpuLocal {}
 
 impl CpuLocal {
     pub const fn empty() -> Self {
@@ -184,8 +190,10 @@ impl CpuLocal {
             tlb_flush_pending: AtomicBool::new(false),
             online: AtomicBool::new(false),
             is_bsp: false,
+            numa_node: AtomicU8::new(0),
             rsp0_top: 0,
             df_ist_top: 0,
+            frame_arena: UnsafeCell::new(PerCoreFrameArena::empty()),
             run_queue: LockFreeRunQueue::new(),
             tss: TaskStateSegment::new(),
             gdt: GdtTable { entries: [0; 7] },
@@ -197,6 +205,22 @@ static mut CPU_LOCALS: [CpuLocal; MAX_CPUS] = [const { CpuLocal::empty() }; MAX_
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 static TOTAL_CPUS: AtomicUsize = AtomicUsize::new(1);
 static SMP_SCHED_READY: AtomicBool = AtomicBool::new(false);
+
+/// Assigns ACPI SRAT NUMA node IDs to all populated `CpuLocal` slots based on hardware `lapic_id`.
+pub fn assign_cpu_numa_nodes(acpi: Option<&AcpiDiscovery>) {
+    let Some(info) = acpi else {
+        return;
+    };
+    if !info.has_srat {
+        return;
+    }
+    let total = TOTAL_CPUS.load(Ordering::Acquire).min(MAX_CPUS);
+    for idx in 0..total {
+        let cpu = unsafe { &*core::ptr::addr_of!(CPU_LOCALS[idx]) };
+        let node = info.numa_node_for_lapic(cpu.lapic_id);
+        cpu.numa_node.store(node, Ordering::Release);
+    }
+}
 
 /// Initializes BSP (`CPU_LOCALS[0]`) and returns mutable references to BSP's GDT/TSS + pointer.
 ///
@@ -467,6 +491,7 @@ extern "C" fn ap_core_entry(smp_info: *const SmpInfo) -> ! {
             block.df_ist_top,
         );
         crate::mm::paging::enable_pcid_and_pat_on_ap();
+        crate::arch::cpu::enable_xsave_on_ap();
         crate::arch::apic::enable_lapic_on_core();
         block.online.store(true, Ordering::Release);
     }

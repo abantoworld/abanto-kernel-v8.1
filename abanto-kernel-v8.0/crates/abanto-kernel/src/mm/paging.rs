@@ -1,5 +1,5 @@
 //! x86_64 4-Level Paging (PML4 -> PDPT -> PD -> PT) with Per-Domain CR3 Isolation,
-//! Hardware PCID / INVPCID Acceleration, and 2 MiB Huge Pages.
+//! Hardware PCID / INVPCID Acceleration, and 2 MiB / 1 GiB Huge Pages.
 
 use crate::mm::frame::{alloc_frame, hhdm_offset};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -12,8 +12,11 @@ pub const FLAG_CACHE_DISABLE: u64 = 1 << 4;
 pub const FLAG_PAT: u64 = 1 << 7;
 /// Page Size bit in a PD entry (`PDE_PS = 1 << 7`) enabling 2 MiB huge-page translation.
 pub const FLAG_HUGE_2M: u64 = 1 << 7;
-/// PAT bit inside a 2 MiB PDE (relocated to bit 12 because bit 7 holds `PDE_PS`).
+/// Page Size bit in a PDPT entry (`PDPT_PS = 1 << 7`) enabling 1 GiB huge-page translation.
+pub const FLAG_HUGE_1G: u64 = 1 << 7;
+/// PAT bit inside a 2 MiB PDE / 1 GiB PDPTE (relocated to bit 12 because bit 7 holds PS).
 pub const FLAG_PAT_2M: u64 = 1 << 12;
+pub const FLAG_PAT_1G: u64 = 1 << 12;
 /// PAT index 4 (`PAT=1, PCD=0, PWT=0`) programmed to Write-Combining (`0x01`) by `init_pat_wc()`.
 pub const FLAG_WRITE_COMBINING: u64 = FLAG_PAT;
 /// Software-defined PTE/PDE bit marking borrowed frames (e.g. zero-copy grants / shared MMIO)
@@ -33,6 +36,11 @@ pub const HUGE_PAGE_2M: u64 = 2 * 1024 * 1024;
 pub const HUGE_2M_MASK: u64 = 0x000F_FFFF_FFE0_0000;
 pub const HUGE_2M_OFFSET_MASK: u64 = HUGE_PAGE_2M - 1;
 
+/// 1 GiB huge-page span and physical/virtual alignment masks.
+pub const HUGE_PAGE_1G: u64 = 1024 * 1024 * 1024;
+pub const HUGE_1G_MASK: u64 = 0x000F_FFFF_C000_0000;
+pub const HUGE_1G_OFFSET_MASK: u64 = HUGE_PAGE_1G - 1;
+
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const IA32_PAT_MSR: u32 = 0x277;
 
@@ -43,6 +51,7 @@ const INVPCID_ALL_INCL_GLOBAL: u64 = 2;
 static PAT_WC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
 static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
+static PAGE_1G_ENABLED: AtomicBool = AtomicBool::new(false);
 static NEXT_PCID: AtomicU16 = AtomicU16::new(1);
 static PCID_WRAP_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -54,6 +63,8 @@ pub struct PagingHardwareCaps {
     pub invpcid_supported: bool,
     pub invpcid_active: bool,
     pub huge_pages_2m: bool,
+    pub page_1g_supported: bool,
+    pub page_1g_active: bool,
 }
 
 impl PagingHardwareCaps {
@@ -63,12 +74,15 @@ impl PagingHardwareCaps {
         invpcid_supported: false,
         invpcid_active: false,
         huge_pages_2m: true,
+        page_1g_supported: false,
+        page_1g_active: false,
     };
 }
 
-/// Statistics returned by mixed 2 MiB / 4 KiB region mapping helpers.
+/// Statistics returned by mixed 1 GiB / 2 MiB / 4 KiB region mapping helpers.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct HugeMapStats {
+    pub pages_1g: usize,
     pub pages_2m: usize,
     pub pages_4k: usize,
 }
@@ -98,9 +112,9 @@ pub fn init_pat_wc() {
     }
 }
 
-/// Detects CPUID `01H:ECX[17]` (`PCID`) and `07H:EBX[10]` (`INVPCID`), enables
-/// `CR4.PCIDE` when supported by hardware, and safely falls back to full `CR3`
-/// flushing on QEMU TCG when `PCID=false`.
+/// Detects CPUID `01H:ECX[17]` (`PCID`), `07H:EBX[10]` (`INVPCID`), and
+/// `8000_0001H:EDX[26]` (`Page1GB`), enables `CR4.PCIDE` when supported, and
+/// safely falls back to full `CR3` flushing + 2 MiB/4 KiB paging on QEMU TCG.
 pub fn init_pcid_and_huge_pages() -> PagingHardwareCaps {
     let mut caps = PagingHardwareCaps::FALLBACK;
 
@@ -114,6 +128,13 @@ pub fn init_pcid_and_huge_pages() -> PagingHardwareCaps {
         if max_std >= 7 {
             let leaf7 = core::arch::x86_64::__cpuid_count(0x0000_0007, 0);
             caps.invpcid_supported = (leaf7.ebx & (1 << 10)) != 0;
+        }
+
+        let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext >= 0x8000_0001 {
+            let ext1 = core::arch::x86_64::__cpuid(0x8000_0001);
+            caps.page_1g_supported = (ext1.edx & (1 << 26)) != 0;
+            caps.page_1g_active = caps.page_1g_supported;
         }
 
         if caps.pcid_supported {
@@ -137,6 +158,7 @@ pub fn init_pcid_and_huge_pages() -> PagingHardwareCaps {
 
     PCID_ENABLED.store(caps.pcid_active, Ordering::Release);
     INVPCID_ENABLED.store(caps.invpcid_active, Ordering::Release);
+    PAGE_1G_ENABLED.store(caps.page_1g_active, Ordering::Release);
     caps
 }
 
@@ -148,6 +170,11 @@ pub fn pcid_is_active() -> bool {
 #[inline(always)]
 pub fn invpcid_is_active() -> bool {
     INVPCID_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn page_1g_is_active() -> bool {
+    PAGE_1G_ENABLED.load(Ordering::Acquire)
 }
 
 /// Mirrors BSP's `CR4.PCIDE` and `IA32_PAT` Write-Combining state onto an AP core
@@ -255,10 +282,26 @@ pub fn write_combining_flags_2m() -> u64 {
     }
 }
 
+/// Returns `FLAG_PAT_1G` (bit 12, PAT4) for 1 GiB PDPTEs if active, else `FLAG_WRITE_THROUGH`.
+#[inline(always)]
+pub fn write_combining_flags_1g() -> u64 {
+    if PAT_WC_ACTIVE.load(Ordering::Acquire) {
+        FLAG_PAT_1G
+    } else {
+        FLAG_WRITE_THROUGH
+    }
+}
+
 /// Returns `true` iff `addr` is strictly 2 MiB aligned.
 #[inline(always)]
 pub const fn is_2m_aligned(addr: u64) -> bool {
     (addr & HUGE_2M_OFFSET_MASK) == 0
+}
+
+/// Returns `true` iff `addr` is strictly 1 GiB aligned.
+#[inline(always)]
+pub const fn is_1g_aligned(addr: u64) -> bool {
+    (addr & HUGE_1G_OFFSET_MASK) == 0
 }
 
 #[repr(C, align(4096))]
@@ -493,6 +536,43 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Maps a 1 GiB huge page (`PDPT_PS = 1 << 7`) after verifying CPUID `Page1GB` support
+    /// and strict 1 GiB virtual/physical alignment.
+    pub fn map_1g(&self, virt: u64, phys: u64, flags: u64) -> Result<(), ()> {
+        if !page_1g_is_active() || !is_1g_aligned(virt) || !is_1g_aligned(phys) {
+            return Err(());
+        }
+        let hhdm = hhdm_offset();
+        let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
+
+        let intermediate_flags = if (flags & FLAG_USER) != 0 {
+            FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER
+        } else {
+            FLAG_PRESENT | FLAG_WRITABLE
+        };
+
+        let eff_flags = flags | FLAG_HUGE_1G | FLAG_PRESENT;
+        let leaf_phys = if (flags & FLAG_CACHE_DISABLE) == 0 && (flags & FLAG_USER) != 0 {
+            crate::proc::enclave_protect_phys_page(phys & HUGE_1G_MASK)
+        } else {
+            phys & HUGE_1G_MASK
+        };
+
+        unsafe {
+            let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
+            let pdpt_phys = Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
+            let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
+            pdpt.entries[pdpt_idx] = (leaf_phys & HUGE_1G_MASK) | eff_flags;
+        }
+        if self.pml4_phys == read_cr3() {
+            invlpg(virt);
+        } else if self.pcid != 0 {
+            invpcid_single_addr(self.pcid, virt);
+        }
+        Ok(())
+    }
+
     /// Unmaps a single 4 KiB leaf entry, invalidating TLB / `INVPCID` for this domain.
     /// Returns the unmapped entry's raw physical base (masked) if it was present.
     pub fn unmap_4k(&self, virt: u64) -> Option<u64> {
@@ -510,7 +590,7 @@ impl AddressSpace {
             }
             let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_2M) != 0 {
+            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
                 return None;
             }
             let pd = &*((hhdm + (e3 & ADDR_MASK)) as *const PageTable);
@@ -554,7 +634,7 @@ impl AddressSpace {
             }
             let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_2M) != 0 {
+            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
                 return None;
             }
             let pd = &mut *((hhdm + (e3 & ADDR_MASK)) as *mut PageTable);
@@ -565,6 +645,39 @@ impl AddressSpace {
             pd.entries[pd_idx] = 0;
             let sev_mask = crate::proc::enclave_sev_mask();
             (e2 & HUGE_2M_MASK) & !sev_mask
+        };
+        if self.pml4_phys == read_cr3() {
+            invlpg(virt);
+        } else if self.pcid != 0 {
+            invpcid_single_addr(self.pcid, virt);
+        }
+        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
+        Some(old_phys)
+    }
+
+    /// Unmaps a single 1 GiB PDPT huge-page entry, invalidating TLB / `INVPCID`.
+    pub fn unmap_1g(&self, virt: u64) -> Option<u64> {
+        if !is_1g_aligned(virt) {
+            return None;
+        }
+        let hhdm = hhdm_offset();
+        let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
+
+        let old_phys = unsafe {
+            let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
+            let e4 = pml4.entries[pml4_idx];
+            if (e4 & FLAG_PRESENT) == 0 {
+                return None;
+            }
+            let pdpt = &mut *((hhdm + (e4 & ADDR_MASK)) as *mut PageTable);
+            let e3 = pdpt.entries[pdpt_idx];
+            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) == 0 {
+                return None;
+            }
+            pdpt.entries[pdpt_idx] = 0;
+            let sev_mask = crate::proc::enclave_sev_mask();
+            (e3 & HUGE_1G_MASK) & !sev_mask
         };
         if self.pml4_phys == read_cr3() {
             invlpg(virt);
@@ -593,6 +706,42 @@ impl AddressSpace {
             let cur_va = virt.checked_add(off).ok_or(())?;
             let cur_pa = phys.checked_add(off).ok_or(())?;
             if rem >= HUGE_PAGE_2M && is_2m_aligned(cur_va) && is_2m_aligned(cur_pa) {
+                self.map_2m(cur_va, cur_pa, flags_2m)?;
+                stats.pages_2m += 1;
+                off += HUGE_PAGE_2M;
+            } else {
+                self.map_4k(cur_va, cur_pa, flags_4k)?;
+                stats.pages_4k += 1;
+                off += 4096;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Maps `[virt, virt + byte_len)` -> `[phys, phys + byte_len)`, greedily promoting
+    /// mutually 1 GiB-aligned chunks (when `Page1GB` is active), then 2 MiB chunks, and
+    /// falling back cleanly to 4 KiB pages on unaligned edges or QEMU TCG.
+    pub fn map_region_1g_2m_or_4k(
+        &self,
+        virt: u64,
+        phys: u64,
+        byte_len: u64,
+        flags_4k: u64,
+        flags_2m: u64,
+        flags_1g: u64,
+    ) -> Result<HugeMapStats, ()> {
+        let use_1g = page_1g_is_active();
+        let mut stats = HugeMapStats::default();
+        let mut off = 0u64;
+        while off < byte_len {
+            let rem = byte_len - off;
+            let cur_va = virt.checked_add(off).ok_or(())?;
+            let cur_pa = phys.checked_add(off).ok_or(())?;
+            if use_1g && rem >= HUGE_PAGE_1G && is_1g_aligned(cur_va) && is_1g_aligned(cur_pa) {
+                self.map_1g(cur_va, cur_pa, flags_1g)?;
+                stats.pages_1g += 1;
+                off += HUGE_PAGE_1G;
+            } else if rem >= HUGE_PAGE_2M && is_2m_aligned(cur_va) && is_2m_aligned(cur_pa) {
                 self.map_2m(cur_va, cur_pa, flags_2m)?;
                 stats.pages_2m += 1;
                 off += HUGE_PAGE_2M;
@@ -636,8 +785,9 @@ impl AddressSpace {
             if (e3 & FLAG_PRESENT) == 0 {
                 return None;
             }
-            if (e3 & FLAG_HUGE_2M) != 0 {
-                return Some((e3 & 0x000F_FFFF_C000_0000) | (virt & 0x3FFF_FFFF));
+            if (e3 & FLAG_HUGE_1G) != 0 {
+                let sev_mask = crate::proc::enclave_sev_mask();
+                return Some(((e3 & HUGE_1G_MASK) & !sev_mask) | (virt & HUGE_1G_OFFSET_MASK));
             }
             let pd = &*((hhdm + (e3 & ADDR_MASK)) as *const PageTable);
             let e2 = pd.entries[pd_idx];
@@ -645,7 +795,8 @@ impl AddressSpace {
                 return None;
             }
             if (e2 & FLAG_HUGE_2M) != 0 {
-                return Some((e2 & HUGE_2M_MASK) | (virt & HUGE_2M_OFFSET_MASK));
+                let sev_mask = crate::proc::enclave_sev_mask();
+                return Some(((e2 & HUGE_2M_MASK) & !sev_mask) | (virt & HUGE_2M_OFFSET_MASK));
             }
             let pt = &*((hhdm + (e2 & ADDR_MASK)) as *const PageTable);
             let e1 = pt.entries[pt_idx];
@@ -675,7 +826,7 @@ impl AddressSpace {
                 let pdpt = &*((hhdm + pdpt_phys) as *const PageTable);
                 for i3 in 0..512 {
                     let e3 = pdpt.entries[i3];
-                    if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_2M) != 0 {
+                    if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
                         continue;
                     }
                     let pd_phys = e3 & ADDR_MASK;
@@ -740,6 +891,23 @@ pub fn map_hhdm_region_2m(phys_start: u64, byte_len: u64) -> HugeMapStats {
         .unwrap_or_default()
 }
 
+/// Maps a large HHDM direct-map span using 1 GiB huge pages when `CPUID Page1GB` is active,
+/// transparently falling back to 2 MiB huge pages and 4 KiB pages on QEMU TCG / edges.
+pub fn map_hhdm_region_1g(phys_start: u64, byte_len: u64) -> HugeMapStats {
+    if byte_len == 0 {
+        return HugeMapStats::default();
+    }
+    let hhdm = hhdm_offset();
+    let virt_start = hhdm.saturating_add(phys_start);
+    let kspace = AddressSpace::kernel_active();
+    let flags_4k = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE;
+    let flags_2m = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_HUGE_2M;
+    let flags_1g = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_HUGE_1G;
+    kspace
+        .map_region_1g_2m_or_4k(virt_start, phys_start, byte_len, flags_4k, flags_2m, flags_1g)
+        .unwrap_or_default()
+}
+
 /// Maps a large static DMA pool into the target address space using 2 MiB huge pages
 /// when aligned, with automatic 4 KiB fallback for smaller/unaligned spans.
 pub fn map_dma_pool_2m(
@@ -755,6 +923,29 @@ pub fn map_dma_pool_2m(
         | FLAG_BORROWED
         | if user_accessible { FLAG_USER } else { 0 };
     space.map_region_2m_or_4k(virt, phys, byte_len, base, base | FLAG_HUGE_2M)
+}
+
+/// Maps a large physical pool using 1 GiB -> 2 MiB -> 4 KiB automatic huge-page promotion.
+pub fn map_dma_pool_1g_or_2m(
+    space: &AddressSpace,
+    virt: u64,
+    phys: u64,
+    byte_len: u64,
+    user_accessible: bool,
+) -> Result<HugeMapStats, ()> {
+    let base = FLAG_PRESENT
+        | FLAG_WRITABLE
+        | FLAG_NO_EXECUTE
+        | FLAG_BORROWED
+        | if user_accessible { FLAG_USER } else { 0 };
+    space.map_region_1g_2m_or_4k(
+        virt,
+        phys,
+        byte_len,
+        base,
+        base | FLAG_HUGE_2M,
+        base | FLAG_HUGE_1G,
+    )
 }
 
 #[cfg(kani)]
@@ -802,5 +993,15 @@ mod kani_proofs {
         let entry = (phys & HUGE_2M_MASK) | FLAG_PRESENT | FLAG_WRITABLE | FLAG_HUGE_2M;
         assert_eq!(entry & HUGE_2M_MASK, phys);
         assert!((entry & FLAG_HUGE_2M) != 0);
+    }
+
+    #[kani::proof]
+    fn proof_1g_huge_page_mask_preserves_alignment() {
+        let phys: u64 = kani::any();
+        kani::assume((phys & HUGE_1G_OFFSET_MASK) == 0);
+        kani::assume(phys <= HUGE_1G_MASK);
+        let entry = (phys & HUGE_1G_MASK) | FLAG_PRESENT | FLAG_WRITABLE | FLAG_HUGE_1G;
+        assert_eq!(entry & HUGE_1G_MASK, phys);
+        assert!((entry & FLAG_HUGE_1G) != 0);
     }
 }

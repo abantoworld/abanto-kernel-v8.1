@@ -13,6 +13,271 @@ pub const IRQ_BIT_DOORBELL: u64 = 1 << 5;
 pub const IA32_GS_BASE: u32 = 0xC000_0101;
 pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
+pub const CR4_OSFXSR: u64 = 1 << 9;
+pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
+pub const CR4_OSXSAVE: u64 = 1 << 18;
+pub const XCR0_X87: u64 = 1 << 0;
+pub const XCR0_SSE: u64 = 1 << 1;
+pub const XCR0_AVX: u64 = 1 << 2;
+pub const XSAVE_AREA_BYTES: usize = 2048;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[repr(u8)]
+pub enum XSaveMode {
+    FxSave = 0,
+    XSave = 1,
+    XSaveOpt = 2,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct XSaveCaps {
+    pub supported: bool,
+    pub osxsave_active: bool,
+    pub xsaveopt_active: bool,
+    pub avx_active: bool,
+    pub xcr0_mask: u64,
+    pub save_size: u32,
+    pub mode: XSaveMode,
+}
+
+impl XSaveCaps {
+    pub const FALLBACK: Self = Self {
+        supported: false,
+        osxsave_active: false,
+        xsaveopt_active: false,
+        avx_active: false,
+        xcr0_mask: XCR0_X87 | XCR0_SSE,
+        save_size: 512,
+        mode: XSaveMode::FxSave,
+    };
+}
+
+/// 64-byte aligned fixed zero-heap x87/SSE/AVX vector save area stored per Ring-3 domain.
+#[repr(C, align(64))]
+#[derive(Copy, Clone)]
+pub struct XSaveArea {
+    pub bytes: [u8; XSAVE_AREA_BYTES],
+}
+
+impl XSaveArea {
+    pub const ZERO: Self = Self {
+        bytes: [0u8; XSAVE_AREA_BYTES],
+    };
+
+    /// Resets the save buffer and initializes default x87 `FCW` (`0x037F`) and `MXCSR` (`0x1F80`).
+    pub fn init_default(&mut self) {
+        self.bytes.fill(0);
+        // Legacy FXSAVE/XSAVE header offsets: FCW (+0..+2) = 0x037F, MXCSR (+24..+28) = 0x1F80
+        self.bytes[0] = 0x7F;
+        self.bytes[1] = 0x03;
+        self.bytes[24] = 0x80;
+        self.bytes[25] = 0x1F;
+    }
+}
+
+static XSAVE_MODE_ATOMIC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static XSAVE_XCR0_ATOMIC: AtomicU64 = AtomicU64::new(XCR0_X87 | XCR0_SSE);
+static XSAVE_SIZE_ATOMIC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(512);
+static XSAVE_AVX_ATOMIC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+unsafe fn enable_sse_cr0_cr4() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        // Clear EM (bit 2) & TS (bit 3); set MP (bit 1) so x87/SSE/AVX never #NM/#UD in Ring-3.
+        let new_cr0 = (cr0 & !((1u64 << 2) | (1u64 << 3))) | (1u64 << 1);
+        if new_cr0 != cr0 {
+            core::arch::asm!("mov cr0, {}", in(reg) new_cr0, options(nomem, nostack));
+        }
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        let new_cr4 = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        if new_cr4 != cr4 {
+            core::arch::asm!("mov cr4, {}", in(reg) new_cr4, options(nomem, nostack));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[inline(always)]
+unsafe fn write_xcr0(mask: u64) {
+    let lo = mask as u32;
+    let hi = (mask >> 32) as u32;
+    unsafe {
+        core::arch::asm!(
+            ".byte 0x0f, 0x01, 0xd1", // xsetbv
+            in("ecx") 0u32,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Detects CPUID `01H:ECX[26]` (`XSAVE`), `01H:ECX[28]` (`AVX`), and leaf `0DH` subleaves `0..=1`,
+/// enables `CR4.OSXSAVE` and programs `XCR0` (x87 + SSE + AVX when supported), with clean
+/// `FXSAVE`/`FXRSTOR` fallback on minimal CPUs.
+pub fn init_xsave_hardware() -> XSaveCaps {
+    let mut caps = XSaveCaps::FALLBACK;
+
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        enable_sse_cr0_cr4();
+        let max_std = core::arch::x86_64::__cpuid(0x0000_0000).eax;
+        if max_std >= 0x0D {
+            let leaf1 = core::arch::x86_64::__cpuid(0x0000_0001);
+            let has_xsave = (leaf1.ecx & (1 << 26)) != 0;
+            let has_avx = (leaf1.ecx & (1 << 28)) != 0;
+
+            if has_xsave {
+                let mut cr4: u64;
+                core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+                if (cr4 & CR4_OSXSAVE) == 0 {
+                    cr4 |= CR4_OSXSAVE;
+                    core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+                }
+
+                let leaf0d_0 = core::arch::x86_64::__cpuid_count(0x0000_000D, 0);
+                let supported_low = leaf0d_0.eax as u64;
+                let mut xcr0 = XCR0_X87 | XCR0_SSE;
+                if has_avx && (supported_low & XCR0_AVX) != 0 {
+                    xcr0 |= XCR0_AVX;
+                }
+                xcr0 &= supported_low | XCR0_X87;
+                if (xcr0 & XCR0_X87) == 0 {
+                    xcr0 |= XCR0_X87;
+                }
+                write_xcr0(xcr0);
+
+                let after_0d_0 = core::arch::x86_64::__cpuid_count(0x0000_000D, 0);
+                let mut save_size = after_0d_0.ebx;
+                if (save_size as usize) > XSAVE_AREA_BYTES {
+                    // Fallback to x87 + SSE only if extended AVX state exceeds static 2048B slot.
+                    xcr0 = (XCR0_X87 | XCR0_SSE) & (supported_low | XCR0_X87);
+                    write_xcr0(xcr0);
+                    save_size = core::arch::x86_64::__cpuid_count(0x0000_000D, 0).ebx;
+                }
+
+                let leaf0d_1 = core::arch::x86_64::__cpuid_count(0x0000_000D, 1);
+                let has_xsaveopt = (leaf0d_1.eax & 1) != 0;
+
+                caps.supported = true;
+                caps.osxsave_active = true;
+                caps.xsaveopt_active = has_xsaveopt;
+                caps.avx_active = (xcr0 & XCR0_AVX) != 0;
+                caps.xcr0_mask = xcr0;
+                caps.save_size = save_size.max(576);
+                caps.mode = if has_xsaveopt {
+                    XSaveMode::XSaveOpt
+                } else {
+                    XSaveMode::XSave
+                };
+            }
+        }
+    }
+
+    XSAVE_MODE_ATOMIC.store(caps.mode as u8, Ordering::Release);
+    XSAVE_XCR0_ATOMIC.store(caps.xcr0_mask, Ordering::Release);
+    XSAVE_SIZE_ATOMIC.store(caps.save_size, Ordering::Release);
+    XSAVE_AVX_ATOMIC.store(caps.avx_active, Ordering::Release);
+    caps
+}
+
+/// Mirrors BSP's `CR4.OSFXSR`, `CR4.OSXSAVE`, and `XCR0` vector state mask onto an AP core.
+pub fn enable_xsave_on_ap() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        enable_sse_cr0_cr4();
+        let mode = XSAVE_MODE_ATOMIC.load(Ordering::Acquire);
+        if mode != XSaveMode::FxSave as u8 {
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            if (cr4 & CR4_OSXSAVE) == 0 {
+                cr4 |= CR4_OSXSAVE;
+                core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+            }
+            let xcr0 = XSAVE_XCR0_ATOMIC.load(Ordering::Acquire);
+            write_xcr0(xcr0);
+        }
+    }
+}
+
+/// Saves the outgoing Ring-3 domain's x87/SSE/AVX register state into `area` using `XSAVEOPT`,
+/// `XSAVE`, or `FXSAVE64` fallback.
+///
+/// # Safety
+/// Caller must invoke from Ring-0 with `area` 64-byte aligned and interrupts disabled / non-preemptible.
+#[inline]
+pub unsafe fn xsave_save(area: &mut XSaveArea) {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let ptr = area.bytes.as_mut_ptr() as u64;
+        let mode = XSAVE_MODE_ATOMIC.load(Ordering::Acquire);
+        let mask = XSAVE_XCR0_ATOMIC.load(Ordering::Acquire);
+        let lo = mask as u32;
+        let hi = (mask >> 32) as u32;
+        match mode {
+            2 => core::arch::asm!(
+                ".byte 0x48, 0x0f, 0xae, 0x37", // xsaveopt64 [rdi]
+                in("rdi") ptr,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags)
+            ),
+            1 => core::arch::asm!(
+                ".byte 0x48, 0x0f, 0xae, 0x27", // xsave64 [rdi]
+                in("rdi") ptr,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags)
+            ),
+            _ => core::arch::asm!(
+                ".byte 0x48, 0x0f, 0xae, 0x07", // fxsave64 [rdi]
+                in("rdi") ptr,
+                options(nostack, preserves_flags)
+            ),
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let _ = area;
+}
+
+/// Restores the incoming Ring-3 domain's x87/SSE/AVX register state from `area` using `XRSTOR`
+/// or `FXRSTOR64` fallback.
+///
+/// # Safety
+/// Caller must invoke from Ring-0 with `area` initialized via `XSaveArea::init_default()` or `xsave_save`.
+#[inline]
+pub unsafe fn xsave_restore(area: &XSaveArea) {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let ptr = area.bytes.as_ptr() as u64;
+        let mode = XSAVE_MODE_ATOMIC.load(Ordering::Acquire);
+        let mask = XSAVE_XCR0_ATOMIC.load(Ordering::Acquire);
+        let lo = mask as u32;
+        let hi = (mask >> 32) as u32;
+        if mode != 0 {
+            core::arch::asm!(
+                ".byte 0x48, 0x0f, 0xae, 0x2f", // xrstor64 [rdi]
+                in("rdi") ptr,
+                in("eax") lo,
+                in("edx") hi,
+                options(readonly, nostack, preserves_flags)
+            );
+        } else {
+            core::arch::asm!(
+                ".byte 0x48, 0x0f, 0xae, 0x0f", // fxrstor64 [rdi]
+                in("rdi") ptr,
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let _ = area;
+}
+
 static TIMER_IRQ_TICKS: AtomicU64 = AtomicU64::new(0);
 static IRQ_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 

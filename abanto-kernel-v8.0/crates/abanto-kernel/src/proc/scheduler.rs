@@ -71,6 +71,7 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
                     .store(dom_idx as u32, Ordering::Release);
                 cpu.remaining_quantum.store(quantum, Ordering::Release);
                 unsafe {
+                    crate::proc::domain::restore_domain_xsave(dom_idx);
                     crate::arch::cpu::enter_ring3_trapframe(cr3_val, my_ptr, &frame);
                 }
             }

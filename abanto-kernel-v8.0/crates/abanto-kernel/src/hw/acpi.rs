@@ -74,6 +74,38 @@ impl AcpiPmInfo {
     };
 }
 
+pub const MAX_SRAT_CPUS: usize = 64;
+pub const MAX_SRAT_MEM_RANGES: usize = 32;
+pub const MAX_NUMA_NODES: usize = 8;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct SratCpuAffinity {
+    pub lapic_id: u32,
+    pub numa_node: u8,
+}
+
+impl SratCpuAffinity {
+    pub const EMPTY: Self = Self {
+        lapic_id: 0,
+        numa_node: 0,
+    };
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct SratMemAffinity {
+    pub base_phys: u64,
+    pub length: u64,
+    pub numa_node: u8,
+}
+
+impl SratMemAffinity {
+    pub const EMPTY: Self = Self {
+        base_phys: 0,
+        length: 0,
+        numa_node: 0,
+    };
+}
+
 pub struct AcpiDiscovery {
     pub rsdp_phys: u64,
     pub revision: u8,
@@ -82,6 +114,24 @@ pub struct AcpiDiscovery {
     pub pm_info: AcpiPmInfo,
     pub dmar_phys: u64,
     pub ivrs_phys: u64,
+    pub has_srat: bool,
+    pub numa_node_count: usize,
+    pub srat_cpu_count: usize,
+    pub srat_cpus: [SratCpuAffinity; MAX_SRAT_CPUS],
+    pub srat_mem_count: usize,
+    pub srat_mem_ranges: [SratMemAffinity; MAX_SRAT_MEM_RANGES],
+}
+
+impl AcpiDiscovery {
+    /// Returns the SRAT NUMA node ID for `lapic_id`, defaulting to node `0` under UMA.
+    pub fn numa_node_for_lapic(&self, lapic_id: u32) -> u8 {
+        for i in 0..self.srat_cpu_count {
+            if self.srat_cpus[i].lapic_id == lapic_id {
+                return self.srat_cpus[i].numa_node;
+            }
+        }
+        0
+    }
 }
 
 fn verify_checksum(ptr: *const u8, len: usize) -> bool {
@@ -127,6 +177,12 @@ pub fn discover_acpi(rsdp_ptr: *const u8) -> Option<AcpiDiscovery> {
         pm_info: AcpiPmInfo::DEFAULT,
         dmar_phys: 0,
         ivrs_phys: 0,
+        has_srat: false,
+        numa_node_count: 1,
+        srat_cpu_count: 0,
+        srat_cpus: [SratCpuAffinity::EMPTY; MAX_SRAT_CPUS],
+        srat_mem_count: 0,
+        srat_mem_ranges: [SratMemAffinity::EMPTY; MAX_SRAT_MEM_RANGES],
     };
 
     if v1.revision >= 2 {
@@ -263,7 +319,106 @@ fn inspect_sdt(sdt_phys: u64, hhdm: u64, out: &mut AcpiDiscovery) {
         out.dmar_phys = sdt_phys;
     } else if &hdr.signature == b"IVRS" {
         out.ivrs_phys = sdt_phys;
+    } else if &hdr.signature == b"SRAT" {
+        parse_srat_table(ptr, hdr.length as usize, out);
     }
+}
+
+fn map_srat_domain_to_node(seen_domains: &mut [u32; MAX_NUMA_NODES], seen_len: &mut usize, raw_domain: u32) -> u8 {
+    for idx in 0..*seen_len {
+        if seen_domains[idx] == raw_domain {
+            return idx as u8;
+        }
+    }
+    if *seen_len < MAX_NUMA_NODES {
+        let idx = *seen_len;
+        seen_domains[idx] = raw_domain;
+        *seen_len += 1;
+        idx as u8
+    } else {
+        (raw_domain as usize % MAX_NUMA_NODES) as u8
+    }
+}
+
+fn parse_srat_table(ptr: *const u8, total_len: usize, out: &mut AcpiDiscovery) {
+    // SRAT header is 36-byte AcpiSdtHeader + 4-byte reserved + 8-byte reserved = 48 bytes.
+    const SRAT_HEADER_BYTES: usize = 48;
+    if total_len <= SRAT_HEADER_BYTES {
+        return;
+    }
+    out.has_srat = true;
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, total_len) };
+    let mut seen_domains = [0u32; MAX_NUMA_NODES];
+    let mut seen_len = 0usize;
+    let mut off = SRAT_HEADER_BYTES;
+
+    while off + 2 <= bytes.len() {
+        let rec_type = bytes[off];
+        let rec_len = bytes[off + 1] as usize;
+        if rec_len < 2 || off + rec_len > bytes.len() {
+            break;
+        }
+        let rec = &bytes[off..off + rec_len];
+        match rec_type {
+            // Type 0: Processor Local APIC / SAPIC Affinity (length >= 16)
+            0 if rec_len >= 16 => {
+                let flags = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                if (flags & 1) != 0 && out.srat_cpu_count < MAX_SRAT_CPUS {
+                    let dom = (rec[2] as u32)
+                        | ((rec[9] as u32) << 8)
+                        | ((rec[10] as u32) << 16)
+                        | ((rec[11] as u32) << 24);
+                    let apic_id = rec[3] as u32;
+                    let node = map_srat_domain_to_node(&mut seen_domains, &mut seen_len, dom);
+                    out.srat_cpus[out.srat_cpu_count] = SratCpuAffinity {
+                        lapic_id: apic_id,
+                        numa_node: node,
+                    };
+                    out.srat_cpu_count += 1;
+                }
+            }
+            // Type 1: Memory Affinity (length >= 40)
+            1 if rec_len >= 40 => {
+                let flags = u32::from_le_bytes([rec[28], rec[29], rec[30], rec[31]]);
+                if (flags & 1) != 0 && out.srat_mem_count < MAX_SRAT_MEM_RANGES {
+                    let dom = u32::from_le_bytes([rec[2], rec[3], rec[4], rec[5]]);
+                    let base = u64::from_le_bytes([
+                        rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
+                    ]);
+                    let len = u64::from_le_bytes([
+                        rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23],
+                    ]);
+                    if len > 0 {
+                        let node = map_srat_domain_to_node(&mut seen_domains, &mut seen_len, dom);
+                        out.srat_mem_ranges[out.srat_mem_count] = SratMemAffinity {
+                            base_phys: base,
+                            length: len,
+                            numa_node: node,
+                        };
+                        out.srat_mem_count += 1;
+                    }
+                }
+            }
+            // Type 2: Processor Local x2APIC Affinity (length >= 24)
+            2 if rec_len >= 24 => {
+                let flags = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+                if (flags & 1) != 0 && out.srat_cpu_count < MAX_SRAT_CPUS {
+                    let dom = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                    let x2apic_id = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+                    let node = map_srat_domain_to_node(&mut seen_domains, &mut seen_len, dom);
+                    out.srat_cpus[out.srat_cpu_count] = SratCpuAffinity {
+                        lapic_id: x2apic_id,
+                        numa_node: node,
+                    };
+                    out.srat_cpu_count += 1;
+                }
+            }
+            _ => {}
+        }
+        off += rec_len;
+    }
+
+    out.numa_node_count = seen_len.max(1);
 }
 
 fn parse_aml_sleep_type(aml: &[u8], name: &[u8; 4]) -> Option<u8> {
