@@ -241,6 +241,15 @@ pub fn grant_owner_info(grant_id: u64, owner_domain: u64) -> Option<(u64, u64, u
 }
 
 #[inline]
+pub fn grant_owner_frames(
+    grant_id: u64,
+    owner_domain: u64,
+    out_frames: &mut [u64],
+) -> Option<(usize, u64, bool)> {
+    GRANT_TABLE.with_lock(|t| t.copy_owner_frames(grant_id, owner_domain, out_frames))
+}
+
+#[inline]
 pub fn grant_revoke_all_for_domain(domain_id: u64) -> usize {
     GRANT_TABLE.with_lock(|t| t.revoke_all_for_domain(domain_id))
 }

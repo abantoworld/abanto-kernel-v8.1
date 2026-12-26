@@ -18,13 +18,55 @@ const NVME_ADMIN_OP_IDENTIFY: u32 = 0x06;
 const NVME_ADMIN_OP_SET_FEATURES: u32 = 0x09;
 const NVME_FEAT_NUMBER_OF_QUEUES: u32 = 0x07;
 
+/// NVMe Command DW0 PSDT (PRP or SGL for Data Transfer) bits [15:14].
+pub const NVME_CMD_PSDT_PRP: u32 = 0 << 14;
+pub const NVME_CMD_PSDT_SGL_MPTR: u32 = 1 << 14;
+/// NVMe SGL Descriptor Types (`sgl_id >> 4`).
+pub const NVME_SGL_TYPE_DATA_BLOCK: u8 = 0x00;
+pub const NVME_SGL_TYPE_LAST_SEGMENT: u8 = 0x03;
+/// Maximum PRP entries that fit in one 4 KiB page-aligned PRP List (`4096 / 8 = 512`).
+pub const NVME_MAX_PRP_LIST_ENTRIES: usize = 512;
+/// Maximum SGL descriptors that fit in one 4 KiB page (`4096 / 16 = 256`).
+pub const NVME_MAX_SGL_LIST_ENTRIES: usize = 256;
+
+/// Hardware 16-byte NVMe Scatter-Gather List (SGL) descriptor.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct NvmeSglDesc {
+    pub addr: u64,
+    pub length: u32,
+    pub rsvd: [u8; 3],
+    pub sgl_id: u8,
+}
+
+impl NvmeSglDesc {
+    pub const fn data_block(phys: u64, byte_len: u32) -> Self {
+        Self {
+            addr: phys,
+            length: byte_len,
+            rsvd: [0; 3],
+            sgl_id: NVME_SGL_TYPE_DATA_BLOCK << 4,
+        }
+    }
+
+    pub const fn last_segment(list_phys: u64, desc_count: usize) -> Self {
+        Self {
+            addr: list_phys,
+            length: (desc_count * 16) as u32,
+            rsvd: [0; 3],
+            sgl_id: NVME_SGL_TYPE_LAST_SEGMENT << 4,
+        }
+    }
+}
+
 const QUEUE_DEPTH: u16 = 64;
 /// Maximum per-core NVMe I/O Submission/Completion Queue pairs tracked without heap allocation.
 pub const MAX_NVME_QUEUES: usize = 16;
 
 /// Cache-line-aligned per-core NVMe I/O Submission/Completion Queue pair.
-/// Each core submits and reaps on its own dedicated `sq_phys` / `cq_phys` DMA pages
-/// and MMIO doorbell offsets with zero cross-core spinlock contention.
+/// Each core submits and reaps on its own dedicated `sq_phys` / `cq_phys` DMA pages,
+/// `prp_list_phys` / `sgl_list_phys` scatter-gather pages, and MMIO doorbell offsets
+/// with zero cross-core spinlock contention.
 #[repr(C, align(64))]
 pub struct NvmeQueuePair {
     pub qid: u16,
@@ -33,6 +75,10 @@ pub struct NvmeQueuePair {
     pub msix_entry: u16,
     pub sq_phys: u64,
     pub cq_phys: u64,
+    /// Dedicated 4 KiB page-aligned PRP List page for multi-page zero-copy scatter-gather DMA.
+    pub prp_list_phys: u64,
+    /// Dedicated 4 KiB page-aligned SGL descriptor list page (used when controller advertises SGLS).
+    pub sgl_list_phys: u64,
     pub sq_tail: u16,
     pub cq_head: u16,
     pub cq_phase: u16,
@@ -53,6 +99,8 @@ impl NvmeQueuePair {
         msix_entry: 0,
         sq_phys: 0,
         cq_phys: 0,
+        prp_list_phys: 0,
+        sgl_list_phys: 0,
         sq_tail: 0,
         cq_head: 0,
         cq_phase: 1,
@@ -128,6 +176,7 @@ pub struct NvmeController {
     pub io_cq_head: u16,
     pub io_cq_phase: u16,
     pub next_cid: u16,
+    pub sgl_supported: bool,
     pub ready: bool,
     pub admin_lock: AtomicBool,
 }
@@ -137,6 +186,8 @@ static mut NVME_QUEUE_PAIRS: [NvmeQueuePair; MAX_NVME_QUEUES] =
     [const { NvmeQueuePair::EMPTY }; MAX_NVME_QUEUES];
 static NVME_QUEUE_COUNT: AtomicU8 = AtomicU8::new(0);
 static NVME_MSIX_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NVME_SGL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NVME_ZERO_COPY_IOS: AtomicU64 = AtomicU64::new(0);
 static NVME_IRQ_SEQ: AtomicU64 = AtomicU64::new(0);
 static NVME_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
 static NVME_IRQ_VECTOR: AtomicU8 = AtomicU8::new(crate::arch::apic::IRQ_VEC_NVME);
@@ -188,6 +239,9 @@ pub fn init_per_core_queues(online_cores: u32) -> u16 {
                 let Some(cq_phys) = alloc_frame_numa(core_node) else {
                     break;
                 };
+                // Dedicated NUMA-local 4 KiB scatter-gather pages for zero-copy multi-page DMA.
+                let prp_list_phys = alloc_frame_numa(core_node).unwrap_or(0);
+                let sgl_list_phys = alloc_frame_numa(core_node).unwrap_or(0);
                 fence(Ordering::Release);
 
                 // Program dedicated per-core MSI-X entry when MSI-X capability is present.
@@ -256,6 +310,8 @@ pub fn init_per_core_queues(online_cores: u32) -> u16 {
                     msix_entry: cq_msix_entry,
                     sq_phys,
                     cq_phys,
+                    prp_list_phys,
+                    sgl_list_phys,
                     sq_tail: 0,
                     cq_head: 0,
                     cq_phase: 1,
@@ -270,6 +326,7 @@ pub fn init_per_core_queues(online_cores: u32) -> u16 {
                 i += 1;
             }
 
+            NVME_SGL_ACTIVE.store(ctrl.sgl_supported, Ordering::Release);
             ctrl.ready = created > 0;
         }
     }
@@ -406,6 +463,7 @@ impl NvmeController {
             io_cq_head: 0,
             io_cq_phase: 1,
             next_cid: 1,
+            sgl_supported: false,
             ready: false,
             admin_lock: AtomicBool::new(false),
         };
@@ -465,6 +523,12 @@ impl NvmeController {
         id_cmd.prp1 = id_frame;
         id_cmd.cdw10 = 1;
         ctrl.submit_admin_sync(id_cmd)?;
+        unsafe {
+            // Identify Controller bytes 536..540: SGLS (SGL Support); bits [1:0] != 0 => SGL supported.
+            let id_ptr = (hhdm + id_frame) as *const u8;
+            let sgls = core::ptr::read_unaligned(id_ptr.add(536) as *const u32);
+            ctrl.sgl_supported = (sgls & 0x03) != 0;
+        }
 
         // 2. Identify Namespace 1 (CNS = 0) to detect 4Kn (4096B) vs 512B LBA sector geometry
         let ns_frame = alloc_frame().ok_or("No frame for Identify NS")?;
@@ -686,6 +750,159 @@ impl NvmeController {
         }
     }
 
+    /// Encodes a list of 4 KiB-aligned physical frames into NVMe `(prp1, prp2)`.
+    /// Uses `prp_list_phys` (4 KiB aligned) with a `Release` fence when `frames.len() >= 3`.
+    pub unsafe fn build_prp_pair_or_list(
+        prp_list_phys: u64,
+        frames: &[u64],
+    ) -> Result<(u64, u64), &'static str> {
+        if frames.is_empty() {
+            return Err("Empty PRP frame list");
+        }
+        if frames.len() == 1 {
+            return Ok((frames[0], 0));
+        }
+        if frames.len() == 2 {
+            return Ok((frames[0], frames[1]));
+        }
+        if prp_list_phys == 0 {
+            return Err("PRP list DMA page unavailable");
+        }
+        let tail_len = frames.len() - 1;
+        if tail_len > NVME_MAX_PRP_LIST_ENTRIES {
+            return Err("PRP list exceeds 4 KiB capacity");
+        }
+        let list_virt = (hhdm_offset() + prp_list_phys) as *mut u64;
+        for idx in 0..tail_len {
+            unsafe {
+                core::ptr::write_volatile(list_virt.add(idx), frames[idx + 1]);
+            }
+        }
+        fence(Ordering::Release);
+        Ok((frames[0], prp_list_phys))
+    }
+
+    /// Encodes physical frames into a hardware NVMe SGL descriptor (`Data Block` or `Last Segment`).
+    pub unsafe fn build_sgl_descriptor(
+        sgl_list_phys: u64,
+        frames: &[u64],
+        byte_len: usize,
+    ) -> Result<NvmeSglDesc, &'static str> {
+        if frames.is_empty() || byte_len == 0 {
+            return Err("Empty SGL frame list");
+        }
+        if frames.len() == 1 {
+            return Ok(NvmeSglDesc::data_block(frames[0], byte_len as u32));
+        }
+        if sgl_list_phys == 0 {
+            return Err("SGL list DMA page unavailable");
+        }
+        if frames.len() > NVME_MAX_SGL_LIST_ENTRIES {
+            return Err("SGL list exceeds 4 KiB capacity");
+        }
+        let list_virt = (hhdm_offset() + sgl_list_phys) as *mut NvmeSglDesc;
+        let mut remaining = byte_len;
+        for (idx, &phys) in frames.iter().enumerate() {
+            let seg_len = remaining.min(4096) as u32;
+            unsafe {
+                core::ptr::write_volatile(list_virt.add(idx), NvmeSglDesc::data_block(phys, seg_len));
+            }
+            remaining = remaining.saturating_sub(seg_len as usize);
+        }
+        fence(Ordering::Release);
+        Ok(NvmeSglDesc::last_segment(sgl_list_phys, frames.len()))
+    }
+
+    /// Submits a zero-copy multi-page scatter-gather NVMe I/O transfer directly referencing
+    /// physical DMA frames (no intermediate bounce/scratch buffer copies).
+    pub fn submit_sg_on_queue(
+        &self,
+        q_idx: usize,
+        opcode: u32,
+        nsid: u32,
+        lba: u64,
+        sector_count_minus_1: u16,
+        frames: &[u64],
+        byte_len: usize,
+        prefer_sgl: bool,
+    ) -> Result<(), &'static str> {
+        if !self.ready {
+            return Err("NVMe controller not ready");
+        }
+        let qcount = NVME_QUEUE_COUNT.load(Ordering::Acquire) as usize;
+        if qcount == 0 {
+            return Err("NVMe I/O queues not initialized");
+        }
+        let idx = if q_idx < qcount { q_idx } else { 0 };
+        unsafe {
+            let qp = &mut (*core::ptr::addr_of_mut!(NVME_QUEUE_PAIRS))[idx];
+            if !qp.active || qp.sq_phys == 0 || qp.cq_phys == 0 {
+                return Err("NVMe queue pair inactive");
+            }
+            while qp
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+
+            let cid = qp.next_cid;
+            qp.next_cid = qp.next_cid.wrapping_add(1).max(1);
+
+            let mut cmd = NvmeSqEntry::ZERO;
+            let use_sgl = prefer_sgl && self.sgl_supported && qp.sgl_list_phys != 0;
+            if use_sgl {
+                let sgl = match Self::build_sgl_descriptor(qp.sgl_list_phys, frames, byte_len) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        qp.lock.store(false, Ordering::Release);
+                        return Err(e);
+                    }
+                };
+                cmd.cdw0 = (opcode & 0xFF) | NVME_CMD_PSDT_SGL_MPTR | ((cid as u32) << 16);
+                cmd.prp1 = sgl.addr;
+                cmd.prp2 = (sgl.length as u64) | ((sgl.sgl_id as u64) << 56);
+            } else {
+                let (prp1, prp2) = match Self::build_prp_pair_or_list(qp.prp_list_phys, frames) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        qp.lock.store(false, Ordering::Release);
+                        return Err(e);
+                    }
+                };
+                cmd.cdw0 = (opcode & 0xFF) | NVME_CMD_PSDT_PRP | ((cid as u32) << 16);
+                cmd.prp1 = prp1;
+                cmd.prp2 = prp2;
+            }
+            cmd.nsid = nsid;
+            cmd.cdw10 = lba as u32;
+            cmd.cdw11 = (lba >> 32) as u32;
+            cmd.cdw12 = sector_count_minus_1 as u32;
+
+            let hhdm = hhdm_offset();
+            let sq_virt = (hhdm + qp.sq_phys) as *mut NvmeSqEntry;
+            let cq_virt = (hhdm + qp.cq_phys) as *const NvmeCqEntry;
+            let depth = qp.depth.max(2);
+            let qid = qp.qid;
+
+            let mut head = qp.cq_head;
+            let mut phase = qp.cq_phase;
+            core::ptr::write_volatile(sq_virt.add(qp.sq_tail as usize), cmd);
+            fence(Ordering::Release);
+            qp.sq_tail = (qp.sq_tail + 1) % depth;
+            self.ring_sq_doorbell(qid, qp.sq_tail);
+            let res = self.wait_cqe(cq_virt, &mut head, &mut phase, qid, depth);
+            qp.cq_head = head;
+            qp.cq_phase = phase;
+            qp.lock.store(false, Ordering::Release);
+            if res.is_ok() {
+                NVME_ZERO_COPY_IOS.fetch_add(1, Ordering::Relaxed);
+            }
+            res.map(|_| ())
+        }
+    }
+
     pub fn read_lba_dma(&mut self, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {
         let q_idx = queue_index_for_core(crate::arch::smp::current_cpu_id());
         self.submit_io_on_queue(q_idx, 0x02, nsid, lba, sector_count_minus_1, prp1_phys)
@@ -694,6 +911,94 @@ impl NvmeController {
     pub fn write_lba_dma(&mut self, nsid: u32, lba: u64, sector_count_minus_1: u16, prp1_phys: u64) -> Result<(), &'static str> {
         let q_idx = queue_index_for_core(crate::arch::smp::current_cpu_id());
         self.submit_io_on_queue(q_idx, 0x01, nsid, lba, sector_count_minus_1, prp1_phys)
+    }
+}
+
+/// Returns `true` if the bound NVMe controller advertises hardware SGL support.
+#[inline(always)]
+pub fn nvme_sgl_supported() -> bool {
+    NVME_SGL_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns total zero-copy multi-page PRP/SGL NVMe I/O completions.
+#[inline(always)]
+pub fn nvme_zero_copy_io_count() -> u64 {
+    NVME_ZERO_COPY_IOS.load(Ordering::Relaxed)
+}
+
+/// Performs a zero-copy multi-page NVMe READ directly into a Ring-3 `AbGrantForge` grant buffer
+/// using hardware PRP1+PRP2/PRP-List (or SGL when supported) with zero bounce copies.
+pub fn read_grant_zero_copy(
+    grant_id: u64,
+    owner_domain: u64,
+    lba: u64,
+    sector_count: u16,
+) -> Result<usize, &'static str> {
+    let mut frames = [0u64; abanto_abi::grant::GRANT_MAX_PAGES_4K];
+    let (page_count, byte_len, is_2m) =
+        crate::proc::grant_owner_frames(grant_id, owner_domain, &mut frames)
+            .ok_or("Invalid or unauthorized grant")?;
+    if is_2m || page_count == 0 {
+        return Err("Zero-copy NVMe grant requires 4 KiB pages");
+    }
+    unsafe {
+        let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NVME)).as_ref() else {
+            return Err("No NVMe controller bound");
+        };
+        let req_bytes = (sector_count.max(1) as usize).saturating_mul(ctrl.sector_bytes);
+        let xfer_bytes = req_bytes.min(byte_len as usize).min(page_count * 4096);
+        let xfer_sectors = (xfer_bytes / ctrl.sector_bytes).max(1) as u16;
+        let used_pages = ((xfer_bytes + 4095) / 4096).min(page_count);
+        let q_idx = queue_index_for_core(crate::arch::smp::current_cpu_id());
+        ctrl.submit_sg_on_queue(
+            q_idx,
+            0x02,
+            1,
+            lba,
+            xfer_sectors.saturating_sub(1),
+            &frames[..used_pages],
+            xfer_bytes,
+            ctrl.sgl_supported,
+        )?;
+        Ok(xfer_bytes)
+    }
+}
+
+/// Performs a zero-copy multi-page NVMe WRITE directly from a Ring-3 `AbGrantForge` grant buffer
+/// using hardware PRP1+PRP2/PRP-List (or SGL when supported) with zero bounce copies.
+pub fn write_grant_zero_copy(
+    grant_id: u64,
+    owner_domain: u64,
+    lba: u64,
+    sector_count: u16,
+) -> Result<usize, &'static str> {
+    let mut frames = [0u64; abanto_abi::grant::GRANT_MAX_PAGES_4K];
+    let (page_count, byte_len, is_2m) =
+        crate::proc::grant_owner_frames(grant_id, owner_domain, &mut frames)
+            .ok_or("Invalid or unauthorized grant")?;
+    if is_2m || page_count == 0 {
+        return Err("Zero-copy NVMe grant requires 4 KiB pages");
+    }
+    unsafe {
+        let Some(ctrl) = (*core::ptr::addr_of!(PRIMARY_NVME)).as_ref() else {
+            return Err("No NVMe controller bound");
+        };
+        let req_bytes = (sector_count.max(1) as usize).saturating_mul(ctrl.sector_bytes);
+        let xfer_bytes = req_bytes.min(byte_len as usize).min(page_count * 4096);
+        let xfer_sectors = (xfer_bytes / ctrl.sector_bytes).max(1) as u16;
+        let used_pages = ((xfer_bytes + 4095) / 4096).min(page_count);
+        let q_idx = queue_index_for_core(crate::arch::smp::current_cpu_id());
+        ctrl.submit_sg_on_queue(
+            q_idx,
+            0x01,
+            1,
+            lba,
+            xfer_sectors.saturating_sub(1),
+            &frames[..used_pages],
+            xfer_bytes,
+            ctrl.sgl_supported,
+        )?;
+        Ok(xfer_bytes)
     }
 }
 

@@ -3,10 +3,12 @@
 use crate::boot::limine::{MemoryMapResponse, MEMMAP_USABLE};
 use crate::hw::acpi::{AcpiDiscovery, SratMemAffinity, MAX_SRAT_MEM_RANGES};
 use abanto_abi::PAGE_SIZE_4K;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const HUGE_PAGE_2M_BYTES: usize = 2 * 1024 * 1024;
 pub const HUGE_2M_FRAMES: usize = HUGE_PAGE_2M_BYTES / PAGE_SIZE_4K; // 512 frames = 8 bitmap u64 words
+pub const HUGE_PAGE_1G_BYTES: usize = 1024 * 1024 * 1024;
+pub const HUGE_1G_FRAMES: usize = HUGE_PAGE_1G_BYTES / PAGE_SIZE_4K; // 262,144 frames = 4096 bitmap u64 words
 pub const ARENA_4K_CAP: usize = 64;
 pub const ARENA_4K_REFILL_BATCH: usize = 16;
 pub const ARENA_4K_DRAIN_BATCH: usize = 16;
@@ -16,6 +18,8 @@ pub const ARENA_2M_DRAIN_BATCH: usize = 4;
 
 static ALLOC_LOCK: AtomicBool = AtomicBool::new(false);
 static PER_CORE_ARENA_READY: AtomicBool = AtomicBool::new(false);
+static NUMA_LOCAL_ALLOC_HITS: AtomicU64 = AtomicU64::new(0);
+static NUMA_FALLBACK_ALLOC_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free per-CPU frame cache embedded in `CpuLocal`, eliminating global `ALLOC_LOCK`
 /// contention for common 4 KiB and 2 MiB frame allocations/frees.
@@ -235,6 +239,23 @@ pub fn current_numa_node() -> u8 {
     }
 }
 
+/// Returns the ACPI SRAT NUMA node ID bound to `core_id` (defaulting to node `0`).
+#[inline(always)]
+pub fn core_numa_node(core_id: u32) -> u8 {
+    crate::arch::smp::cpu_local(core_id as usize)
+        .map(|c| c.numa_node.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
+/// Returns `(local_node_alloc_hits, fallback_alloc_hits)`.
+#[inline(always)]
+pub fn numa_alloc_stats() -> (u64, u64) {
+    (
+        NUMA_LOCAL_ALLOC_HITS.load(Ordering::Relaxed),
+        NUMA_FALLBACK_ALLOC_HITS.load(Ordering::Relaxed),
+    )
+}
+
 #[inline(always)]
 pub const fn align_up_4k(addr: u64) -> u64 {
     (addr + (PAGE_SIZE_4K as u64 - 1)) & !(PAGE_SIZE_4K as u64 - 1)
@@ -387,6 +408,34 @@ unsafe fn bitmap_scan_4k_range(
     None
 }
 
+unsafe fn bitmap_alloc_raw_4k_in_node(
+    alloc: &mut PhysicalFrameAllocator,
+    node: u8,
+) -> Option<u64> {
+    let nm = unsafe { &*core::ptr::addr_of!(NUMA_MEM) };
+    if nm.range_count == 0 {
+        return None;
+    }
+    let max_phys = (alloc.total_frames * PAGE_SIZE_4K) as u64;
+    for i in 0..nm.range_count {
+        let r = &nm.ranges[i];
+        if r.numa_node != node || r.length == 0 {
+            continue;
+        }
+        let r_start = align_up_4k(r.base_phys.max(0x10_0000));
+        let r_end = align_down_4k(r.base_phys.saturating_add(r.length)).min(max_phys);
+        if r_end <= r_start {
+            continue;
+        }
+        let start_w = ((r_start as usize) / PAGE_SIZE_4K) / 64;
+        let end_w = (((r_end as usize) / PAGE_SIZE_4K) + 63) / 64;
+        if let Some(phys) = unsafe { bitmap_scan_4k_range(alloc, start_w, end_w) } {
+            return Some(phys);
+        }
+    }
+    None
+}
+
 unsafe fn bitmap_alloc_raw_4k(
     alloc: &mut PhysicalFrameAllocator,
     preferred_node: u8,
@@ -394,34 +443,33 @@ unsafe fn bitmap_alloc_raw_4k(
     if alloc.bitmap_virt.is_null() || alloc.total_frames == 0 {
         return None;
     }
-    // Phase 1: Prefer physical ranges assigned to `preferred_node` by ACPI SRAT.
+    // Phase 1: Strictly prefer physical ranges assigned to `preferred_node` by ACPI SRAT.
     let nm = unsafe { &*core::ptr::addr_of!(NUMA_MEM) };
     if nm.node_count > 1 && nm.range_count > 0 {
-        let max_phys = (alloc.total_frames * PAGE_SIZE_4K) as u64;
-        for i in 0..nm.range_count {
-            let r = &nm.ranges[i];
-            if r.numa_node != preferred_node || r.length == 0 {
-                continue;
-            }
-            let r_start = align_up_4k(r.base_phys.max(0x10_0000));
-            let r_end = align_down_4k(r.base_phys.saturating_add(r.length)).min(max_phys);
-            if r_end <= r_start {
-                continue;
-            }
-            let start_w = ((r_start as usize) / PAGE_SIZE_4K) / 64;
-            let end_w = (((r_end as usize) / PAGE_SIZE_4K) + 63) / 64;
-            if let Some(phys) = unsafe { bitmap_scan_4k_range(alloc, start_w, end_w) } {
+        if let Some(phys) = unsafe { bitmap_alloc_raw_4k_in_node(alloc, preferred_node) } {
+            NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(phys);
+        }
+        // Phase 2: Graceful fallback to node 0 only when the local node is exhausted.
+        if preferred_node != 0 {
+            if let Some(phys) = unsafe { bitmap_alloc_raw_4k_in_node(alloc, 0) } {
+                NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
                 return Some(phys);
             }
         }
     }
 
-    // Phase 2: Global circular bitmap scan starting at `next_hint_word`.
+    // Phase 3: Global circular bitmap scan starting at `next_hint_word`.
     for pass in 0..2 {
         let start = if pass == 0 { alloc.next_hint_word } else { 0 };
         let end = if pass == 0 { alloc.bitmap_words } else { alloc.next_hint_word };
         if let Some(phys) = unsafe { bitmap_scan_4k_range(alloc, start, end) } {
             alloc.next_hint_word = ((phys as usize) / PAGE_SIZE_4K) / 64;
+            if nm.node_count > 1 && preferred_node != 0 {
+                NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+            }
             return Some(phys);
         }
     }
@@ -482,31 +530,187 @@ unsafe fn bitmap_scan_2m_range(
     None
 }
 
+unsafe fn bitmap_alloc_raw_2m_in_node(
+    alloc: &mut PhysicalFrameAllocator,
+    node: u8,
+) -> Option<u64> {
+    let nm = unsafe { &*core::ptr::addr_of!(NUMA_MEM) };
+    if nm.range_count == 0 {
+        return None;
+    }
+    let max_phys = (alloc.total_frames * PAGE_SIZE_4K) as u64;
+    for i in 0..nm.range_count {
+        let r = &nm.ranges[i];
+        if r.numa_node != node || r.length < HUGE_PAGE_2M_BYTES as u64 {
+            continue;
+        }
+        let r_start = align_up_4k(r.base_phys.max(HUGE_PAGE_2M_BYTES as u64));
+        let r_end = align_down_4k(r.base_phys.saturating_add(r.length)).min(max_phys);
+        if r_end <= r_start {
+            continue;
+        }
+        let start_w = ((r_start as usize) / PAGE_SIZE_4K) / 64;
+        let end_w = ((r_end as usize) / PAGE_SIZE_4K) / 64;
+        if let Some(phys) = unsafe { bitmap_scan_2m_range(alloc, start_w, end_w) } {
+            return Some(phys);
+        }
+    }
+    None
+}
+
 unsafe fn bitmap_alloc_raw_2m(
     alloc: &mut PhysicalFrameAllocator,
     preferred_node: u8,
 ) -> Option<u64> {
     let nm = unsafe { &*core::ptr::addr_of!(NUMA_MEM) };
     if nm.node_count > 1 && nm.range_count > 0 {
-        let max_phys = (alloc.total_frames * PAGE_SIZE_4K) as u64;
-        for i in 0..nm.range_count {
-            let r = &nm.ranges[i];
-            if r.numa_node != preferred_node || r.length < HUGE_PAGE_2M_BYTES as u64 {
-                continue;
-            }
-            let r_start = align_up_4k(r.base_phys.max(HUGE_PAGE_2M_BYTES as u64));
-            let r_end = align_down_4k(r.base_phys.saturating_add(r.length)).min(max_phys);
-            if r_end <= r_start {
-                continue;
-            }
-            let start_w = ((r_start as usize) / PAGE_SIZE_4K) / 64;
-            let end_w = ((r_end as usize) / PAGE_SIZE_4K) / 64;
-            if let Some(phys) = unsafe { bitmap_scan_2m_range(alloc, start_w, end_w) } {
+        if let Some(phys) = unsafe { bitmap_alloc_raw_2m_in_node(alloc, preferred_node) } {
+            NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(phys);
+        }
+        if preferred_node != 0 {
+            if let Some(phys) = unsafe { bitmap_alloc_raw_2m_in_node(alloc, 0) } {
+                NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
                 return Some(phys);
             }
         }
     }
-    unsafe { bitmap_scan_2m_range(alloc, 8, alloc.bitmap_words) }
+    if let Some(phys) = unsafe { bitmap_scan_2m_range(alloc, 8, alloc.bitmap_words) } {
+        if nm.node_count > 1 && preferred_node != 0 {
+            NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        return Some(phys);
+    }
+    None
+}
+
+unsafe fn bitmap_scan_1g_range(
+    alloc: &mut PhysicalFrameAllocator,
+    start_word: usize,
+    end_word: usize,
+) -> Option<u64> {
+    const WORDS_PER_1G: usize = HUGE_1G_FRAMES / 64; // 4096 u64 words
+    if alloc.bitmap_virt.is_null() || alloc.bitmap_words < WORDS_PER_1G * 2 {
+        return None;
+    }
+    let align_mask = WORDS_PER_1G - 1;
+    let mut w = ((start_word.max(WORDS_PER_1G) + align_mask) & !align_mask).min(alloc.bitmap_words);
+    let end = end_word.min(alloc.bitmap_words);
+    while w + WORDS_PER_1G <= end && (w + WORDS_PER_1G) * 64 <= alloc.total_frames {
+        let mut all_free = true;
+        for k in 0..WORDS_PER_1G {
+            if unsafe { core::ptr::read_volatile(alloc.bitmap_virt.add(w + k)) } != 0 {
+                all_free = false;
+                break;
+            }
+        }
+        if all_free {
+            for k in 0..WORDS_PER_1G {
+                unsafe {
+                    core::ptr::write_volatile(alloc.bitmap_virt.add(w + k), u64::MAX);
+                }
+            }
+            alloc.free_frames = alloc.free_frames.saturating_sub(HUGE_1G_FRAMES);
+            return Some(((w * 64) * PAGE_SIZE_4K) as u64);
+        }
+        w += WORDS_PER_1G;
+    }
+    None
+}
+
+unsafe fn bitmap_alloc_raw_1g(
+    alloc: &mut PhysicalFrameAllocator,
+    preferred_node: u8,
+) -> Option<u64> {
+    let nm = unsafe { &*core::ptr::addr_of!(NUMA_MEM) };
+    if nm.node_count > 1 && nm.range_count > 0 {
+        let max_phys = (alloc.total_frames * PAGE_SIZE_4K) as u64;
+        for pass in 0..2 {
+            let target_node = if pass == 0 {
+                preferred_node
+            } else if preferred_node != 0 {
+                0
+            } else {
+                break;
+            };
+            for i in 0..nm.range_count {
+                let r = &nm.ranges[i];
+                if r.numa_node != target_node || r.length < HUGE_PAGE_1G_BYTES as u64 {
+                    continue;
+                }
+                let r_start = align_up_4k(r.base_phys.max(HUGE_PAGE_1G_BYTES as u64));
+                let r_end = align_down_4k(r.base_phys.saturating_add(r.length)).min(max_phys);
+                if r_end <= r_start {
+                    continue;
+                }
+                let start_w = ((r_start as usize) / PAGE_SIZE_4K) / 64;
+                let end_w = ((r_end as usize) / PAGE_SIZE_4K) / 64;
+                if let Some(phys) = unsafe { bitmap_scan_1g_range(alloc, start_w, end_w) } {
+                    if pass == 0 {
+                        NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Some(phys);
+                }
+            }
+        }
+    }
+    if let Some(phys) = unsafe { bitmap_scan_1g_range(alloc, HUGE_1G_FRAMES / 64, alloc.bitmap_words) } {
+        if nm.node_count > 1 && preferred_node != 0 {
+            NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        return Some(phys);
+    }
+    None
+}
+
+unsafe fn bitmap_scan_contiguous_range(
+    alloc: &mut PhysicalFrameAllocator,
+    start_frame: usize,
+    end_frame: usize,
+    count: usize,
+) -> Option<u64> {
+    if alloc.bitmap_virt.is_null() || count == 0 {
+        return None;
+    }
+    let lo = start_frame.max(256);
+    let hi = end_frame.min(alloc.total_frames);
+    if hi <= lo || (hi - lo) < count {
+        return None;
+    }
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    for idx in lo..hi {
+        let w = idx / 64;
+        let b = idx % 64;
+        let word = unsafe { core::ptr::read_volatile(alloc.bitmap_virt.add(w)) };
+        if (word & (1u64 << b)) == 0 {
+            if run_len == 0 {
+                run_start = idx;
+            }
+            run_len += 1;
+            if run_len == count {
+                for mark in run_start..(run_start + count) {
+                    let mw = mark / 64;
+                    let mb = mark % 64;
+                    let cur = unsafe { core::ptr::read_volatile(alloc.bitmap_virt.add(mw)) };
+                    unsafe {
+                        core::ptr::write_volatile(alloc.bitmap_virt.add(mw), cur | (1u64 << mb));
+                    }
+                }
+                alloc.free_frames = alloc.free_frames.saturating_sub(count);
+                return Some((run_start * PAGE_SIZE_4K) as u64);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    None
 }
 
 unsafe fn bitmap_free_raw_2m(alloc: &mut PhysicalFrameAllocator, phys: u64) {
@@ -677,46 +881,130 @@ pub fn alloc_2m_frame() -> Option<u64> {
     res
 }
 
-/// Allocates `count` contiguous 4 KiB physical frames (used for DMA queues and ring buffers).
-pub fn alloc_contiguous_frames(count: usize) -> Option<u64> {
-    if count == 0 {
-        return None;
-    }
-    if count == 1 {
-        return alloc_frame();
-    }
-    if count == HUGE_2M_FRAMES {
+/// Allocates a single zeroed 2 MiB-aligned physical frame targeting `numa_node` first,
+/// falling back to node `0` only if the local node is exhausted.
+pub fn alloc_2m_frame_numa(numa_node: u8) -> Option<u64> {
+    if per_core_arenas_active() && numa_node == current_numa_node() {
         return alloc_2m_frame();
     }
     lock_acquire();
     let (res, hhdm) = unsafe {
         let alloc = &mut *core::ptr::addr_of_mut!(GLOBAL_ALLOC);
-        let mut run_start = 0usize;
-        let mut run_len = 0usize;
+        (bitmap_alloc_raw_2m(alloc, numa_node), alloc.hhdm_offset)
+    };
+    lock_release();
+    if let Some(phys) = res {
+        unsafe { zero_phys_span(hhdm, phys, HUGE_PAGE_2M_BYTES) };
+    }
+    res
+}
+
+/// Allocates a single zeroed 1 GiB-aligned huge physical frame targeting `numa_node` first,
+/// falling back to node `0` only when the local node is exhausted.
+pub fn alloc_1g_frame_numa(numa_node: u8) -> Option<u64> {
+    lock_acquire();
+    let (res, hhdm) = unsafe {
+        let alloc = &mut *core::ptr::addr_of_mut!(GLOBAL_ALLOC);
+        (bitmap_alloc_raw_1g(alloc, numa_node), alloc.hhdm_offset)
+    };
+    lock_release();
+    if let Some(phys) = res {
+        unsafe { zero_phys_span(hhdm, phys, HUGE_PAGE_1G_BYTES) };
+    }
+    res
+}
+
+/// Allocates a single zeroed 1 GiB-aligned huge frame from the calling CPU's local NUMA node.
+#[inline]
+pub fn alloc_1g_frame() -> Option<u64> {
+    alloc_1g_frame_numa(current_numa_node())
+}
+
+/// Allocates a zeroed 4 KiB frame strictly from `core_id`'s local SRAT NUMA node first.
+#[inline]
+pub fn alloc_frame_for_core(core_id: u32) -> Option<u64> {
+    alloc_frame_numa(core_numa_node(core_id))
+}
+
+/// Allocates a zeroed 2 MiB huge page strictly from `core_id`'s local SRAT NUMA node first.
+#[inline]
+pub fn alloc_2m_frame_for_core(core_id: u32) -> Option<u64> {
+    alloc_2m_frame_numa(core_numa_node(core_id))
+}
+
+/// Allocates a zeroed 1 GiB huge page strictly from `core_id`'s local SRAT NUMA node first.
+#[inline]
+pub fn alloc_1g_frame_for_core(core_id: u32) -> Option<u64> {
+    alloc_1g_frame_numa(core_numa_node(core_id))
+}
+
+/// Allocates `count` contiguous 4 KiB physical frames strictly from `preferred_node` first,
+/// falling back to node `0` and finally global RAM only when the local node is exhausted.
+pub fn alloc_contiguous_frames_numa(count: usize, preferred_node: u8) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    if count == 1 {
+        return alloc_frame_numa(preferred_node);
+    }
+    if count == HUGE_2M_FRAMES {
+        return alloc_2m_frame_numa(preferred_node);
+    }
+    if count == HUGE_1G_FRAMES {
+        return alloc_1g_frame_numa(preferred_node);
+    }
+    lock_acquire();
+    let (res, hhdm) = unsafe {
+        let alloc = &mut *core::ptr::addr_of_mut!(GLOBAL_ALLOC);
+        let nm = &*core::ptr::addr_of!(NUMA_MEM);
         let mut found_phys: Option<u64> = None;
 
-        for idx in 256..alloc.total_frames {
-            let w = idx / 64;
-            let b = idx % 64;
-            let word = core::ptr::read_volatile(alloc.bitmap_virt.add(w));
-            if (word & (1u64 << b)) == 0 {
-                if run_len == 0 {
-                    run_start = idx;
-                }
-                run_len += 1;
-                if run_len == count {
-                    for mark in run_start..(run_start + count) {
-                        let mw = mark / 64;
-                        let mb = mark % 64;
-                        let cur = core::ptr::read_volatile(alloc.bitmap_virt.add(mw));
-                        core::ptr::write_volatile(alloc.bitmap_virt.add(mw), cur | (1u64 << mb));
+        if nm.node_count > 1 && nm.range_count > 0 {
+            let max_phys = (alloc.total_frames * PAGE_SIZE_4K) as u64;
+            for pass in 0..2 {
+                let target_node = if pass == 0 {
+                    preferred_node
+                } else if preferred_node != 0 {
+                    0
+                } else {
+                    break;
+                };
+                for i in 0..nm.range_count {
+                    let r = &nm.ranges[i];
+                    if r.numa_node != target_node || r.length == 0 {
+                        continue;
                     }
-                    alloc.free_frames = alloc.free_frames.saturating_sub(count);
-                    found_phys = Some((run_start * PAGE_SIZE_4K) as u64);
+                    let r_start = align_up_4k(r.base_phys.max(0x10_0000));
+                    let r_end = align_down_4k(r.base_phys.saturating_add(r.length)).min(max_phys);
+                    if r_end <= r_start {
+                        continue;
+                    }
+                    let lo = (r_start as usize) / PAGE_SIZE_4K;
+                    let hi = (r_end as usize) / PAGE_SIZE_4K;
+                    if let Some(phys) = bitmap_scan_contiguous_range(alloc, lo, hi, count) {
+                        if pass == 0 {
+                            NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        found_phys = Some(phys);
+                        break;
+                    }
+                }
+                if found_phys.is_some() {
                     break;
                 }
-            } else {
-                run_len = 0;
+            }
+        }
+
+        if found_phys.is_none() {
+            found_phys = bitmap_scan_contiguous_range(alloc, 256, alloc.total_frames, count);
+            if found_phys.is_some() {
+                if nm.node_count > 1 && preferred_node != 0 {
+                    NUMA_FALLBACK_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    NUMA_LOCAL_ALLOC_HITS.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         (found_phys, alloc.hhdm_offset)
@@ -726,6 +1014,19 @@ pub fn alloc_contiguous_frames(count: usize) -> Option<u64> {
         unsafe { zero_phys_span(hhdm, phys, count * PAGE_SIZE_4K) };
     }
     res
+}
+
+/// Allocates `count` contiguous 4 KiB physical frames from `core_id`'s local NUMA node first.
+#[inline]
+pub fn alloc_contiguous_frames_for_core(count: usize, core_id: u32) -> Option<u64> {
+    alloc_contiguous_frames_numa(count, core_numa_node(core_id))
+}
+
+/// Allocates `count` contiguous 4 KiB physical frames (used for DMA queues and ring buffers)
+/// from the calling CPU's local ACPI SRAT NUMA node first.
+#[inline]
+pub fn alloc_contiguous_frames(count: usize) -> Option<u64> {
+    alloc_contiguous_frames_numa(count, current_numa_node())
 }
 
 /// Frees a 4 KiB physical frame back to the calling CPU's lock-free arena, draining a batch

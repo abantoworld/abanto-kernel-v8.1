@@ -115,6 +115,7 @@ pub extern "C" fn _start() -> ! {
         mm_caps.page_1g_active,
         if mm::frame::per_core_arenas_active() { "active" } else { "fallback" }
     );
+    kprintln!("[MM] NUMA-local allocation active (per-core arena -> local node)");
 
     let iommu_st = hw::iommu::init_iommu(acpi_info.as_ref());
     kprintln!(
@@ -273,6 +274,12 @@ pub extern "C" fn _start() -> ! {
     let nic_q_count = hw::nic::init_rss_queues(hw_header.online_cpu_count);
     kprintln!("[NVMe] MultiQueue={} pairs bound across {} core(s)", nvme_q_count, hw_header.online_cpu_count);
     kprintln!("[NIC] RSSQueues={} queues bound across {} core(s)", nic_q_count, hw_header.online_cpu_count);
+    kprintln!(
+        "[DMA] ZeroCopy PRP/SGL={} NICPools={} LockFreeMQ={}",
+        if hw::nvme::nvme_sgl_supported() { "SGL+PRP" } else { "PRP-List" },
+        hw::nic::nic_pool_queue_count(),
+        hw::nic::nic_is_multiqueue_hw()
+    );
 
     proc::watchdog::init_watchdog();
     kprintln!("[WATCHDOG] Self-Healing Domain Watchdog online (OS-independent nucleus)");

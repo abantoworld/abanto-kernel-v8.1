@@ -317,6 +317,30 @@ impl GrantTable {
         }
     }
 
+    /// Copies the physical DMA frame addresses backing an active owner grant into `out_frames`
+    /// for zero-copy NVMe PRP/SGL or NIC scatter-gather descriptor programming.
+    /// Returns `(page_count, byte_len, is_2m)`.
+    pub fn copy_owner_frames(
+        &self,
+        grant_id: u64,
+        owner_domain: u64,
+        out_frames: &mut [u64],
+    ) -> Option<(usize, u64, bool)> {
+        let idx = self.find_index(grant_id)?;
+        let g = &self.entries[idx];
+        if !g.active || g.owner_domain != owner_domain || g.page_count == 0 {
+            return None;
+        }
+        let count = g.page_count as usize;
+        if count > out_frames.len() || count > GRANT_MAX_PAGES_4K {
+            return None;
+        }
+        for i in 0..count {
+            out_frames[i] = g.frames[i];
+        }
+        Some((count, g.byte_len, g.is_2m))
+    }
+
     /// Revokes an active grant owned by `caller_domain`, unmapping peer PTEs/PDEs
     /// and issuing targeted `INVPCID` (`invlpg` fallback).
     pub fn revoke(&mut self, caller_domain: u64, grant_id: u64) -> Result<(), SyscallError> {

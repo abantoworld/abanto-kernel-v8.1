@@ -503,7 +503,10 @@ pub fn register_domain(
         let domain_id = (idx + 1) as u64;
         crate::proc::shield_register_domain(domain_id);
 
-        let handoff_phys = alloc_frame().ok_or("OOM handoff page")?;
+        let online_cores = hw_info.online_cpu_count.max(1);
+        let pinned_core = (idx as u32) % online_cores;
+        let handoff_phys = crate::mm::frame::alloc_frame_for_core(pinned_core)
+            .ok_or("OOM handoff page")?;
         space
             .map_4k(
                 handoff_vaddr,
