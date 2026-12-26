@@ -50,6 +50,7 @@ pub enum SyscallNumber {
     DoorbellRegister = 30,
     /// Rings an async doorbell channel to wake the peer domain after enqueuing batched descriptors.
     DoorbellRing = 31,
+    PinDomainCore = 32,
     ExitDomain = 60,
 }
 
@@ -58,6 +59,7 @@ pub const SYS_GRANT_MAP: u64 = SyscallNumber::GrantMap as u64;
 pub const SYS_GRANT_REVOKE: u64 = SyscallNumber::GrantRevoke as u64;
 pub const SYS_DOORBELL_REGISTER: u64 = SyscallNumber::DoorbellRegister as u64;
 pub const SYS_DOORBELL_RING: u64 = SyscallNumber::DoorbellRing as u64;
+pub const SYS_PIN_DOMAIN_CORE: u64 = SyscallNumber::PinDomainCore as u64;
 
 #[repr(i64)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -110,6 +112,7 @@ impl SyscallNumber {
             29 => Some(Self::GrantRevoke),
             30 => Some(Self::DoorbellRegister),
             31 => Some(Self::DoorbellRing),
+            32 => Some(Self::PinDomainCore),
             60 => Some(Self::ExitDomain),
             _ => None,
         }

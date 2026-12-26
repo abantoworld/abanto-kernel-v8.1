@@ -1,3 +1,4 @@
+pub mod epoch;
 pub mod hw_enclave;
 pub mod ai_shield;
 pub mod pqc_seal;

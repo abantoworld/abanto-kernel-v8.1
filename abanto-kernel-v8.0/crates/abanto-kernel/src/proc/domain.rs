@@ -113,6 +113,7 @@ pub struct DomainControlBlock {
     pub quantum_ticks: u32,
     pub enclave: crate::proc::hw_enclave::HardwareEnclaveContext,
     pub xsave: XSaveArea,
+    pub affinity_core: Option<u32>,
 }
 
 impl DomainControlBlock {
@@ -129,6 +130,7 @@ impl DomainControlBlock {
         quantum_ticks: crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS,
         enclave: crate::proc::hw_enclave::HardwareEnclaveContext::empty(),
         xsave: XSaveArea::ZERO,
+        affinity_core: None,
     };
 }
 
@@ -1623,6 +1625,11 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     }
                     Err(e) => frame.rax = e as i64 as u64,
                 }
+                0
+            }
+            SyscallNumber::PinDomainCore => {
+                dom.affinity_core = Some(arg0 as u32);
+                frame.rax = 0;
                 0
             }
             SyscallNumber::QueryClock => {

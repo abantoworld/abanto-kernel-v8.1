@@ -990,3 +990,26 @@ pub extern "C" fn abanto_doorbell_ring(doorbell_id: u64, batch_count: u64) -> is
     }
     abanto_abi::syscall::sys_doorbell_ring(doorbell_id, batch_count) as isize
 }
+
+/// Core-pinned zero-syscall Ring-3 <-> Ring-3 fastpath push.
+#[no_mangle]
+pub extern "C" fn abanto_doorbell_push_fastpath(
+    ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
+    desc: *const abanto_abi::doorbell::DoorbellDesc,
+) -> i32 {
+    abanto_doorbell_push(ring_ptr, desc)
+}
+
+/// Pins the calling domain to a specific AP core ID for zero-syscall core-affinity IPC.
+#[no_mangle]
+pub extern "C" fn abanto_domain_pin_core(core_id: u64) -> isize {
+    unsafe {
+        abanto_abi::syscall::syscall3(
+            abanto_abi::syscall::SyscallNumber::PinDomainCore,
+            core_id,
+            0,
+            0,
+        ) as isize
+    }
+}
+

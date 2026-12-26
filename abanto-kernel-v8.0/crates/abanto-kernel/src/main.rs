@@ -260,6 +260,9 @@ pub extern "C" fn _start() -> ! {
     arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
     kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
 
+    proc::epoch::init_epoch_engine();
+    kprintln!("[FASTPATH] Core-Pinned Ring-3<->Ring-3 Doorbell active");
+
     // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores
     if let Some(idx) = nvme_pci_idx {
         if let Some(route) =

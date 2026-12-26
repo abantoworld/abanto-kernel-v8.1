@@ -373,6 +373,9 @@ int32_t abanto_doorbell_pop(
 );
 
 ptrdiff_t abanto_doorbell_ring(uint64_t doorbell_id, uint64_t batch_count);
+int32_t abanto_doorbell_push_fastpath(const AbantoDoorbellRingHeader *ring_ptr, const AbantoDoorbellDesc *desc);
+ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
+
 
 #ifdef __cplusplus
 } /* extern "C" */
