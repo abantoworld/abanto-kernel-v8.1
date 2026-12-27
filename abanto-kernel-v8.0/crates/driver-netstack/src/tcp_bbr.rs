@@ -629,7 +629,7 @@ pub fn build_http1_get(out: &mut [u8], host: &[u8], path: &[u8]) -> usize {
     let mut o = 0usize;
     let p1 = b"GET ";
     let p2 = b" HTTP/1.1\r\nHost: ";
-    let p3 = b"\r\nUser-Agent: AbantoNetstack/8.0-PQC\r\nConnection: close\r\n\r\n";
+    let p3 = b"\r\nUser-Agent: AbantoNetstack/8.0\r\nAccept: text/html,text/plain;q=0.9,*/*;q=0.8\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
     let path_use: &[u8] = if path.is_empty() { b"/" } else { path };
     let need = p1.len() + path_use.len() + p2.len() + host.len() + p3.len();
     if out.len() < need {

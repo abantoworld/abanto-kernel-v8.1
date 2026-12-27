@@ -80,6 +80,7 @@ const K256: [u32; 64] = [
     0x90BE_FFFA, 0xA450_6CEB, 0xBEF9_A3F7, 0xC671_78F2,
 ];
 
+#[derive(Copy, Clone)]
 pub struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
@@ -1384,6 +1385,142 @@ pub fn derive_hybrid_tls13_keys(
         server_seq: 0,
         resumption_master,
     }
+}
+
+/// TLS 1.3 handshake traffic keys (`c hs traffic` / `s hs traffic`) used to decrypt
+/// `EncryptedExtensions`, `Certificate`, `CertificateVerify`, and `Finished` and to
+/// encrypt the client `Finished` message.
+#[derive(Copy, Clone)]
+pub struct Tls13HsKeys {
+    pub handshake_secret: [u8; 32],
+    pub c_hs_key: [u8; 32],
+    pub c_hs_iv: [u8; 12],
+    pub s_hs_key: [u8; 32],
+    pub s_hs_iv: [u8; 12],
+    pub c_fin_key: [u8; 32],
+    pub c_hs_seq: u64,
+    pub s_hs_seq: u64,
+}
+
+impl Tls13HsKeys {
+    pub const EMPTY: Self = Self {
+        handshake_secret: [0; 32],
+        c_hs_key: [0; 32],
+        c_hs_iv: [0; 12],
+        s_hs_key: [0; 32],
+        s_hs_iv: [0; 12],
+        c_fin_key: [0; 32],
+        c_hs_seq: 0,
+        s_hs_seq: 0,
+    };
+}
+
+/// Derives RFC 8446 TLS 1.3 handshake keys (`CH || SH` transcript hash).
+pub fn derive_tls13_hs_keys(
+    x25519_ss: &[u8; 32],
+    mlkem_ss: &[u8; 32],
+    has_mlkem: bool,
+    psk: Option<&[u8; 32]>,
+    ch_sh_transcript: &[u8; 32],
+) -> Tls13HsKeys {
+    let zero32 = [0u8; 32];
+    let early_ikm = match psk {
+        Some(p) => &p[..],
+        None => &zero32[..],
+    };
+    let early_secret = hkdf_extract(&zero32, early_ikm);
+    let empty_hash = sha256(&[]);
+    let mut derived1 = [0u8; 32];
+    hkdf_expand_label(&early_secret, b"derived", &empty_hash, &mut derived1);
+
+    let handshake_secret = if has_mlkem {
+        let mut hybrid_ikm = [0u8; 64];
+        hybrid_ikm[..32].copy_from_slice(x25519_ss);
+        hybrid_ikm[32..64].copy_from_slice(mlkem_ss);
+        hkdf_extract(&derived1, &hybrid_ikm)
+    } else {
+        hkdf_extract(&derived1, x25519_ss)
+    };
+
+    let mut c_hs_secret = [0u8; 32];
+    let mut s_hs_secret = [0u8; 32];
+    hkdf_expand_label(&handshake_secret, b"c hs traffic", ch_sh_transcript, &mut c_hs_secret);
+    hkdf_expand_label(&handshake_secret, b"s hs traffic", ch_sh_transcript, &mut s_hs_secret);
+
+    let mut c_hs_key = [0u8; 32];
+    let mut c_hs_iv = [0u8; 12];
+    let mut s_hs_key = [0u8; 32];
+    let mut s_hs_iv = [0u8; 12];
+    let mut c_fin_key = [0u8; 32];
+    hkdf_expand_label(&c_hs_secret, b"key", &[], &mut c_hs_key);
+    hkdf_expand_label(&c_hs_secret, b"iv", &[], &mut c_hs_iv);
+    hkdf_expand_label(&s_hs_secret, b"key", &[], &mut s_hs_key);
+    hkdf_expand_label(&s_hs_secret, b"iv", &[], &mut s_hs_iv);
+    hkdf_expand_label(&c_hs_secret, b"finished", &[], &mut c_fin_key);
+
+    Tls13HsKeys {
+        handshake_secret,
+        c_hs_key,
+        c_hs_iv,
+        s_hs_key,
+        s_hs_iv,
+        c_fin_key,
+        c_hs_seq: 0,
+        s_hs_seq: 0,
+    }
+}
+
+/// Derives RFC 8446 application traffic keys (`CH .. ServerFinished` transcript hash).
+pub fn derive_tls13_ap_keys_from_hs(
+    handshake_secret: &[u8; 32],
+    full_transcript: &[u8; 32],
+) -> Tls13Keys {
+    let zero32 = [0u8; 32];
+    let empty_hash = sha256(&[]);
+    let mut derived2 = [0u8; 32];
+    hkdf_expand_label(handshake_secret, b"derived", &empty_hash, &mut derived2);
+    let master_secret = hkdf_extract(&derived2, &zero32);
+
+    let mut c_ap_secret = [0u8; 32];
+    let mut s_ap_secret = [0u8; 32];
+    let mut resumption_master = [0u8; 32];
+    hkdf_expand_label(&master_secret, b"c ap traffic", full_transcript, &mut c_ap_secret);
+    hkdf_expand_label(&master_secret, b"s ap traffic", full_transcript, &mut s_ap_secret);
+    hkdf_expand_label(&master_secret, b"res master", full_transcript, &mut resumption_master);
+
+    let mut client_key = [0u8; 32];
+    let mut server_key = [0u8; 32];
+    let mut client_iv = [0u8; 12];
+    let mut server_iv = [0u8; 12];
+    hkdf_expand_label(&c_ap_secret, b"key", &[], &mut client_key);
+    hkdf_expand_label(&c_ap_secret, b"iv", &[], &mut client_iv);
+    hkdf_expand_label(&s_ap_secret, b"key", &[], &mut server_key);
+    hkdf_expand_label(&s_ap_secret, b"iv", &[], &mut server_iv);
+
+    Tls13Keys {
+        master_secret,
+        client_key,
+        server_key,
+        client_iv,
+        server_iv,
+        client_seq: 0,
+        server_seq: 0,
+        resumption_master,
+    }
+}
+
+/// Builds a 36-byte TLS 1.3 `Finished` handshake message (`type = 20`, `len = 32`, `verify_data`).
+pub fn build_tls13_client_finished(
+    c_fin_key: &[u8; 32],
+    transcript_hash: &[u8; 32],
+    out: &mut [u8; 36],
+) {
+    let verify_data = hmac_sha256(c_fin_key, transcript_hash);
+    out[0] = 20; // HandshakeType::Finished
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 32;
+    out[4..36].copy_from_slice(&verify_data);
 }
 
 // ---------------- 0-RTT Session Ticket Cache ----------------

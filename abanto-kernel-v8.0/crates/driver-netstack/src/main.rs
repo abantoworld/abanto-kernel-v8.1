@@ -16,6 +16,7 @@
 mod dhcp_dns;
 mod dma_pool;
 mod firewall;
+mod http_client;
 mod pqc_tls13;
 mod tcp_bbr;
 
@@ -50,10 +51,15 @@ use crate::dma_pool::{
 use crate::firewall::{
     CheriBounds, ZeroTrustFirewall, CHERI_PERM_READ, CHERI_PERM_RW, CHERI_PERM_WRITE,
 };
+use crate::http_client::{
+    is_redirect_status, parse_http_response_head, resolve_redirect_location, strip_and_decode_http,
+    MAX_REDIRECT_HOPS,
+};
 use crate::pqc_tls13::{
-    aead_open, aead_seal, build_tls13_hybrid_client_hello, derive_hybrid_tls13_keys,
-    mlkem768_decaps, mlkem768_keygen, parse_new_session_ticket, parse_tls13_server_hello,
-    sha256, tls13_record_nonce, x25519, x25519_public_key, Tls13Keys, TlsTicketCache,
+    aead_open, aead_seal, build_tls13_client_finished, build_tls13_hybrid_client_hello,
+    derive_hybrid_tls13_keys, derive_tls13_ap_keys_from_hs, derive_tls13_hs_keys, mlkem768_decaps,
+    mlkem768_keygen, parse_new_session_ticket, parse_tls13_server_hello, sha256,
+    tls13_record_nonce, x25519, x25519_public_key, Sha256, Tls13HsKeys, Tls13Keys, TlsTicketCache,
     MLKEM768_CT_BYTES, MLKEM768_DK_BYTES, MLKEM768_EK_BYTES, TLS_CIPHER_CHACHA20_POLY1305_SHA256,
     TLS_GROUP_X25519_MLKEM768, TLS_VERSION_13,
 };
@@ -77,7 +83,16 @@ static ADM_EXPORTS: [AdmFn; 2] = [module_init, module_unload];
 
 // ---------------- Static .bss State (Zero Heap, Tiny Stack) ----------------
 
-const RX_BUF_CAP: usize = 2048;
+const RX_BUF_CAP: usize = 16384;
+const TLS_SCRATCH_CAP: usize = 16640;
+const POLL_BUDGET_DNS: usize = 65_536;
+const POLL_BUDGET_SYN: usize = 65_536;
+const POLL_BUDGET_TLS: usize = 65_536;
+const POLL_BUDGET_RX: usize = 65_536;
+const DNS_TIMEOUT_US: u64 = 2_500_000;
+const SYN_TIMEOUT_US: u64 = 2_500_000;
+const TLS_TIMEOUT_US: u64 = 3_000_000;
+const RX_TIMEOUT_US: u64 = 4_000_000;
 
 #[derive(Copy, Clone)]
 struct MlKemKeySlot {
@@ -99,8 +114,11 @@ struct SocketSlot {
     in_use: bool,
     proto: u8,
     tcp_state: TcpConnState,
+    tls_hs_ready: bool,
     tls_established: bool,
     tls_hybrid_pqc: bool,
+    tls_alert: bool,
+    rx_fin: bool,
     local_port: u16,
     peer_port: u16,
     peer_mss: u16,
@@ -117,6 +135,8 @@ struct SocketSlot {
     x25519_pub: [u8; 32],
     client_random: [u8; 32],
     transcript_hash: [u8; 32],
+    transcript: Sha256,
+    tls_hs_keys: Tls13HsKeys,
     tls_keys: Tls13Keys,
     rx_len: usize,
     rx_buf: [u8; RX_BUF_CAP],
@@ -130,8 +150,11 @@ impl SocketSlot {
         in_use: false,
         proto: NetProto::Tcp as u8,
         tcp_state: TcpConnState::Closed,
+        tls_hs_ready: false,
         tls_established: false,
         tls_hybrid_pqc: false,
+        tls_alert: false,
+        rx_fin: false,
         local_port: 0,
         peer_port: 0,
         peer_mss: TCP_MSS_DEFAULT,
@@ -148,6 +171,8 @@ impl SocketSlot {
         x25519_pub: [0; 32],
         client_random: [0; 32],
         transcript_hash: [0; 32],
+        transcript: Sha256::new(),
+        tls_hs_keys: Tls13HsKeys::EMPTY,
         tls_keys: Tls13Keys::EMPTY,
         rx_len: 0,
         rx_buf: [0; RX_BUF_CAP],
@@ -213,7 +238,11 @@ static mut NET_STATE: NetStackState = NetStackState {
 
 static mut MLKEM_KEYS: [MlKemKeySlot; NET_MAX_SOCKETS] = [MlKemKeySlot::EMPTY; NET_MAX_SOCKETS];
 static mut TX_SCRATCH: [u8; 2048] = [0u8; 2048];
-static mut TLS_SCRATCH: [u8; 2048] = [0u8; 2048];
+static mut TLS_SCRATCH: [u8; TLS_SCRATCH_CAP] = [0u8; TLS_SCRATCH_CAP];
+static mut HTTP_DECODE_SCRATCH: [u8; RX_BUF_CAP] = [0u8; RX_BUF_CAP];
+static mut TLS_REASM_BUF: [u8; TLS_SCRATCH_CAP] = [0u8; TLS_SCRATCH_CAP];
+static mut TLS_REASM_LEN: usize = 0;
+static mut TLS_REASM_SOCK: usize = NET_MAX_SOCKETS;
 static mut REPLY_SCRATCH: [u8; 512] = [0u8; 512];
 
 // ---------------- Small Helpers ----------------
@@ -343,7 +372,16 @@ fn count_active_sockets(st: &NetStackState) -> u32 {
 
 fn zero_socket_secrets(idx: usize, s: &mut SocketSlot) {
     s.x25519_priv.fill(0);
+    s.tls_hs_keys = Tls13HsKeys::EMPTY;
     s.tls_keys = Tls13Keys::EMPTY;
+    s.tls_hs_ready = false;
+    s.tls_established = false;
+    unsafe {
+        if *core::ptr::addr_of!(TLS_REASM_SOCK) == idx {
+            *core::ptr::addr_of_mut!(TLS_REASM_LEN) = 0;
+            *core::ptr::addr_of_mut!(TLS_REASM_SOCK) = NET_MAX_SOCKETS;
+        }
+    }
     let keys = unsafe { &mut *core::ptr::addr_of_mut!(MLKEM_KEYS) };
     if idx < NET_MAX_SOCKETS {
         keys[idx].active = false;
@@ -431,13 +469,18 @@ fn resolve_host_ipv4(st: &mut NetStackState, host: &[u8]) -> Option<[u8; 4]> {
         DnsLookup::Miss => {}
     }
     emit_dns_query(st, host);
-    // Poll briefly in case QEMU slirp answers within microseconds.
+    // Time-bounded polling loop for QEMU slirp and real internet round-trips.
+    let start_us = now_us();
     let mut spin = 0usize;
-    while spin < 32 {
+    while spin < POLL_BUDGET_DNS {
         pump_rx_frames(st);
         if let DnsLookup::Fresh(ip) = st.dns.lookup(host, now_us()) {
             return Some(ip);
         }
+        if (spin & 0x3F) == 0 && now_us().saturating_sub(start_us) >= DNS_TIMEOUT_US {
+            break;
+        }
+        core::hint::spin_loop();
         spin += 1;
     }
     None
@@ -508,94 +551,161 @@ fn send_tls13_app_data(st: &mut NetStackState, sock_idx: usize, plaintext: &[u8]
     }
 }
 
-fn handle_tls13_inbound(st: &mut NetStackState, sock_idx: usize, payload: &[u8]) {
-    if payload.len() < 5 {
+fn send_tls13_client_finished_record(st: &mut NetStackState, sock_idx: usize) -> bool {
+    if sock_idx >= NET_MAX_SOCKETS {
+        return false;
+    }
+    let mut fin_msg = [0u8; 36];
+    let th = st.sockets[sock_idx].transcript.finalize();
+    build_tls13_client_finished(&st.sockets[sock_idx].tls_hs_keys.c_fin_key, &th, &mut fin_msg);
+
+    let inner_len = fin_msg.len() + 1;
+    let rec_len = inner_len + 16;
+    let mut rec = [0u8; 5 + 37 + 16];
+    rec[0] = 0x17;
+    rec[1] = 0x03;
+    rec[2] = 0x03;
+    rec[3..5].copy_from_slice(&(rec_len as u16).to_be_bytes());
+    rec[5..5 + fin_msg.len()].copy_from_slice(&fin_msg);
+    rec[5 + fin_msg.len()] = 0x16; // inner ContentType::Handshake
+
+    let aad = [0x17, 0x03, 0x03, ((rec_len >> 8) & 0xFF) as u8, (rec_len & 0xFF) as u8];
+    let (dst_ip, src_port, dst_port, seq, ack) = {
+        let s = &mut st.sockets[sock_idx];
+        let nonce = tls13_record_nonce(&s.tls_hs_keys.c_hs_iv, s.tls_hs_keys.c_hs_seq);
+        let tag = aead_seal(&s.tls_hs_keys.c_hs_key, &nonce, &aad, &mut rec[5..5 + inner_len]);
+        rec[5 + inner_len..5 + rec_len].copy_from_slice(&tag);
+        s.tls_hs_keys.c_hs_seq = s.tls_hs_keys.c_hs_seq.wrapping_add(1);
+        let cur_seq = s.seq_tx;
+        s.seq_tx = s.seq_tx.wrapping_add((5 + rec_len) as u32);
+        s.last_tx_us = now_us();
+        (s.peer_ip, s.local_port, s.peer_port, cur_seq, s.ack_rx)
+    };
+    let dst_mac = lookup_arp_mac(st, dst_ip);
+    let id = next_ip_id(st);
+    let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
+    let flen = build_tcp_ipv4_frame(
+        tx,
+        dst_mac,
+        st.mac,
+        st.dhcp.local_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        TCP_WINDOW_DEFAULT,
+        id,
+        &rec[..5 + rec_len],
+    );
+    flen > 0 && tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen])
+}
+
+fn handle_tls13_record(st: &mut NetStackState, sock_idx: usize, record: &[u8]) {
+    if record.len() < 5 {
         return;
     }
-    let rec_type = payload[0];
-    let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    if 5 + rec_len > payload.len() {
+    let rec_type = record[0];
+    let rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    if 5 + rec_len > record.len() {
         return;
     }
     let t = now_us();
 
-    // 1. ServerHello (strictly enforces TLS 1.3 + hybrid X25519MLKEM768)
+    // Ignore middlebox compatibility ChangeCipherSpec records.
+    if rec_type == 0x14 {
+        return;
+    }
+
+    // Fatal/close alert record.
+    if rec_type == 0x15 {
+        st.sockets[sock_idx].tls_alert = true;
+        st.sockets[sock_idx].rx_fin = true;
+        return;
+    }
+
+    // 1. ServerHello (strictly enforces TLS 1.3 + derives handshake traffic keys)
     if rec_type == 0x16 {
-        let Some(sh) = parse_tls13_server_hello(payload) else {
-            // Reject TLS < 1.3 downgrade attempts silently and reset socket.
+        let Some(sh) = parse_tls13_server_hello(record) else {
             st.firewall.tls_downgrade_blocks = st.firewall.tls_downgrade_blocks.wrapping_add(1);
+            st.sockets[sock_idx].tls_alert = true;
+            st.sockets[sock_idx].tls_hs_ready = false;
             st.sockets[sock_idx].tls_established = false;
             return;
         };
         if sh.cipher_suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
+            st.sockets[sock_idx].tls_alert = true;
             return;
         }
         let x25519_ss = x25519(&st.sockets[sock_idx].x25519_priv, &sh.server_x25519_pub);
-        let mlkem_ss = if sh.has_mlkem768_ct
+        let (has_mlkem, mlkem_ss) = if sh.has_mlkem768_ct
             && sh.mlkem768_ct_len == MLKEM768_CT_BYTES
-            && sh.mlkem768_ct_off + MLKEM768_CT_BYTES <= payload.len()
+            && sh.mlkem768_ct_off + MLKEM768_CT_BYTES <= record.len()
         {
             let keys = unsafe { &*core::ptr::addr_of!(MLKEM_KEYS) };
             if keys[sock_idx].active {
                 let mut ct = [0u8; MLKEM768_CT_BYTES];
-                ct.copy_from_slice(&payload[sh.mlkem768_ct_off..sh.mlkem768_ct_off + MLKEM768_CT_BYTES]);
+                ct.copy_from_slice(&record[sh.mlkem768_ct_off..sh.mlkem768_ct_off + MLKEM768_CT_BYTES]);
                 st.sockets[sock_idx].tls_hybrid_pqc = true;
-                mlkem768_decaps(&keys[sock_idx].dk, &ct)
+                (true, mlkem768_decaps(&keys[sock_idx].dk, &ct))
             } else {
-                [0u8; 32]
+                (false, [0u8; 32])
             }
         } else {
             st.sockets[sock_idx].tls_hybrid_pqc = false;
-            [0u8; 32]
+            (false, [0u8; 32])
         };
 
-        // Update transcript hash with ServerHello bytes.
-        let mut th_in = [0u8; 64];
-        th_in[..32].copy_from_slice(&st.sockets[sock_idx].transcript_hash);
-        let sh_hash = sha256(&payload[5..5 + rec_len]);
-        th_in[32..64].copy_from_slice(&sh_hash);
-        let transcript = sha256(&th_in);
-        st.sockets[sock_idx].transcript_hash = transcript;
+        // Update exact streaming SHA-256 transcript with ServerHello handshake bytes.
+        st.sockets[sock_idx].transcript.update(&record[5..5 + rec_len]);
+        let ch_sh_hash = st.sockets[sock_idx].transcript.finalize();
+        st.sockets[sock_idx].transcript_hash = ch_sh_hash;
 
         let hlen = st.sockets[sock_idx].host_len as usize;
         let host_copy = st.sockets[sock_idx].host;
         let psk = st.tickets.lookup(&host_copy[..hlen], t).map(|(p, _)| p);
-        let keys = derive_hybrid_tls13_keys(&x25519_ss, &mlkem_ss, psk.as_ref(), &transcript);
-        st.sockets[sock_idx].tls_keys = keys;
-        st.sockets[sock_idx].tls_established = true;
+        let hs_keys = derive_tls13_hs_keys(&x25519_ss, &mlkem_ss, has_mlkem, psk.as_ref(), &ch_sh_hash);
+        st.sockets[sock_idx].tls_hs_keys = hs_keys;
+        st.sockets[sock_idx].tls_hs_ready = true;
         st.sockets[sock_idx].zero_rtt_resumed = psk.is_some();
         return;
     }
 
-    // 2. Encrypted ApplicationData record (AEAD ChaCha20-Poly1305)
-    if rec_type == 0x17 && st.sockets[sock_idx].tls_established && rec_len > 16 {
+    // 2. Encrypted handshake or application data record (AEAD ChaCha20-Poly1305)
+    if rec_type == 0x17 && rec_len > 16 {
+        let use_ap = st.sockets[sock_idx].tls_established;
+        if !use_ap && !st.sockets[sock_idx].tls_hs_ready {
+            return;
+        }
         let ct_len = rec_len - 16;
         let tls_buf = unsafe { &mut *core::ptr::addr_of_mut!(TLS_SCRATCH) };
         if ct_len > tls_buf.len() {
             return;
         }
-        tls_buf[..ct_len].copy_from_slice(&payload[5..5 + ct_len]);
+        tls_buf[..ct_len].copy_from_slice(&record[5..5 + ct_len]);
         let mut tag = [0u8; 16];
-        tag.copy_from_slice(&payload[5 + ct_len..5 + rec_len]);
-        let aad = &payload[..5];
-        let nonce = tls13_record_nonce(
-            &st.sockets[sock_idx].tls_keys.server_iv,
-            st.sockets[sock_idx].tls_keys.server_seq,
-        );
-        if !aead_open(
-            &st.sockets[sock_idx].tls_keys.server_key,
-            &nonce,
-            aad,
-            &mut tls_buf[..ct_len],
-            &tag,
-        ) {
-            // AEAD authentication failed — drop tampered record immediately.
+        tag.copy_from_slice(&record[5 + ct_len..5 + rec_len]);
+        let aad = &record[..5];
+        let (key, nonce) = if use_ap {
+            let s = &st.sockets[sock_idx];
+            (s.tls_keys.server_key, tls13_record_nonce(&s.tls_keys.server_iv, s.tls_keys.server_seq))
+        } else {
+            let s = &st.sockets[sock_idx];
+            (s.tls_hs_keys.s_hs_key, tls13_record_nonce(&s.tls_hs_keys.s_hs_iv, s.tls_hs_keys.s_hs_seq))
+        };
+        if !aead_open(&key, &nonce, aad, &mut tls_buf[..ct_len], &tag) {
+            st.sockets[sock_idx].tls_alert = true;
             return;
         }
-        st.sockets[sock_idx].tls_keys.server_seq =
-            st.sockets[sock_idx].tls_keys.server_seq.wrapping_add(1);
+        if use_ap {
+            st.sockets[sock_idx].tls_keys.server_seq =
+                st.sockets[sock_idx].tls_keys.server_seq.wrapping_add(1);
+        } else {
+            st.sockets[sock_idx].tls_hs_keys.s_hs_seq =
+                st.sockets[sock_idx].tls_hs_keys.s_hs_seq.wrapping_add(1);
+        }
 
-        // Strip trailing zero padding and read TLSInnerPlaintext content type.
         let mut end = ct_len;
         while end > 0 && tls_buf[end - 1] == 0 {
             end -= 1;
@@ -606,9 +716,44 @@ fn handle_tls13_inbound(st: &mut NetStackState, sock_idx: usize, payload: &[u8])
         let inner_type = tls_buf[end - 1];
         let inner_data = &tls_buf[..end - 1];
         match inner_type {
+            0x15 => {
+                // Close_notify or fatal alert inside encrypted wrapper.
+                st.sockets[sock_idx].rx_fin = true;
+                if inner_data.len() >= 1 && inner_data[0] >= 2 {
+                    st.sockets[sock_idx].tls_alert = true;
+                }
+            }
             0x16 => {
-                // Post-handshake NewSessionTicket (0-RTT ticket cache).
-                if let Some((lifetime, t_start, t_end)) = parse_new_session_ticket(inner_data) {
+                if !use_ap {
+                    // Process coalesced handshake messages (EE, Certificate, CertificateVerify, Finished).
+                    let mut hpos = 0usize;
+                    let mut saw_server_fin = false;
+                    while hpos + 4 <= inner_data.len() {
+                        let ht = inner_data[hpos];
+                        let hlen_msg = ((inner_data[hpos + 1] as usize) << 16)
+                            | ((inner_data[hpos + 2] as usize) << 8)
+                            | (inner_data[hpos + 3] as usize);
+                        let msg_end = (hpos + 4 + hlen_msg).min(inner_data.len());
+                        st.sockets[sock_idx].transcript.update(&inner_data[hpos..msg_end]);
+                        if ht == 20 {
+                            saw_server_fin = true;
+                            break;
+                        }
+                        if msg_end <= hpos + 4 && hlen_msg > 0 {
+                            break;
+                        }
+                        hpos = msg_end;
+                    }
+                    if saw_server_fin {
+                        let full_th = st.sockets[sock_idx].transcript.finalize();
+                        let hs_sec = st.sockets[sock_idx].tls_hs_keys.handshake_secret;
+                        let ap_keys = derive_tls13_ap_keys_from_hs(&hs_sec, &full_th);
+                        let _ = send_tls13_client_finished_record(st, sock_idx);
+                        st.sockets[sock_idx].transcript_hash = full_th;
+                        st.sockets[sock_idx].tls_keys = ap_keys;
+                        st.sockets[sock_idx].tls_established = true;
+                    }
+                } else if let Some((lifetime, t_start, t_end)) = parse_new_session_ticket(inner_data) {
                     let hlen = st.sockets[sock_idx].host_len as usize;
                     let host_copy = st.sockets[sock_idx].host;
                     let res_psk = st.sockets[sock_idx].tls_keys.resumption_master;
@@ -617,7 +762,6 @@ fn handle_tls13_inbound(st: &mut NetStackState, sock_idx: usize, payload: &[u8])
                 }
             }
             0x17 => {
-                // Decrypted DoT DNS response or HTTP/application payload.
                 if st.sockets[sock_idx].dot_channel {
                     let dns_ip = st.sockets[sock_idx].peer_ip;
                     let _ = st.dns.on_dot_response(inner_data, dns_ip, t);
@@ -632,6 +776,44 @@ fn handle_tls13_inbound(st: &mut NetStackState, sock_idx: usize, payload: &[u8])
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn handle_tls13_inbound(st: &mut NetStackState, sock_idx: usize, payload: &[u8]) {
+    if payload.is_empty() {
+        return;
+    }
+    unsafe {
+        let reasm = &mut *core::ptr::addr_of_mut!(TLS_REASM_BUF);
+        let rlen_ptr = core::ptr::addr_of_mut!(TLS_REASM_LEN);
+        let rsock_ptr = core::ptr::addr_of_mut!(TLS_REASM_SOCK);
+        if *rsock_ptr != sock_idx {
+            *rlen_ptr = 0;
+            *rsock_ptr = sock_idx;
+        }
+        let avail = reasm.len().saturating_sub(*rlen_ptr);
+        let copy = payload.len().min(avail);
+        if copy > 0 {
+            reasm[*rlen_ptr..*rlen_ptr + copy].copy_from_slice(&payload[..copy]);
+            *rlen_ptr += copy;
+        }
+        let mut off = 0usize;
+        while off + 5 <= *rlen_ptr {
+            let rec_len = u16::from_be_bytes([reasm[off + 3], reasm[off + 4]]) as usize;
+            let total = 5 + rec_len;
+            if total > reasm.len() || off + total > *rlen_ptr {
+                break;
+            }
+            handle_tls13_record(st, sock_idx, &reasm[off..off + total]);
+            off += total;
+        }
+        if off > 0 {
+            let rem = (*rlen_ptr).saturating_sub(off);
+            if rem > 0 {
+                reasm.copy_within(off..*rlen_ptr, 0);
+            }
+            *rlen_ptr = rem;
         }
     }
 }
@@ -742,6 +924,7 @@ fn process_rx_frame(st: &mut NetStackState, frame: &[u8]) {
             if let Some(idx) = match_idx {
                 if (flags & TCP_FLAG_RST) != 0 {
                     zero_socket_secrets(idx, &mut st.sockets[idx]);
+                    st.sockets[idx].rx_fin = true;
                     st.sockets[idx].tcp_state = TcpConnState::Closed;
                     st.sockets[idx].tls_established = false;
                     return;
@@ -836,6 +1019,7 @@ fn process_rx_frame(st: &mut NetStackState, frame: &[u8]) {
                     let (local_p, peer_p, sq, ak) = {
                         let s = &mut st.sockets[idx];
                         s.ack_rx = s.ack_rx.wrapping_add(1);
+                        s.rx_fin = true;
                         s.tcp_state = TcpConnState::TimeWait;
                         (s.local_port, s.peer_port, s.seq_tx, s.ack_rx)
                     };
@@ -1016,7 +1200,12 @@ fn start_hybrid_tls13_handshake(st: &mut NetStackState, idx: usize) -> bool {
     s.x25519_priv = x_priv;
     s.x25519_pub = x_pub;
     s.client_random = c_rand;
-    s.transcript_hash = sha256(&tls_buf[5..ch_len]);
+    s.transcript = Sha256::new();
+    s.transcript.update(&tls_buf[5..ch_len]);
+    s.transcript_hash = s.transcript.finalize();
+    s.tls_hs_ready = false;
+    s.tls_established = false;
+    s.tls_alert = false;
     s.tls_hybrid_pqc = true;
     s.zero_rtt_resumed = ticket_idx.is_some();
     s.last_tx_us = t;
@@ -1762,36 +1951,46 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         }
 
         x if x == NetSocketOp::HttpFetch as u32 => {
-            let mut host_copy = [0u8; 256];
-            let host_copy_len = {
+            let mut cur_host = [0u8; 256];
+            let mut cur_host_len = {
                 let h = req.host_bytes();
                 let l = h.len().min(256);
-                host_copy[..l].copy_from_slice(&h[..l]);
+                cur_host[..l].copy_from_slice(&h[..l]);
                 l
             };
-            let host = &host_copy[..host_copy_len];
-            let mut path_copy = [0u8; 256];
-            let path_copy_len = {
+            let mut cur_path = [0u8; 256];
+            let mut cur_path_len = {
                 let p = req.path_bytes();
                 let l = p.len().min(256);
-                path_copy[..l].copy_from_slice(&p[..l]);
+                cur_path[..l].copy_from_slice(&p[..l]);
                 l
             };
-            let path = &path_copy[..path_copy_len];
-            let port = if req.port == 0 { 443 } else { req.port };
-            let target_ip = resolve_host_ipv4(st, host).unwrap_or([0; 4]);
-            req.peer_ip = NetIpAddr::v4(target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
-            if target_ip == [0; 4] {
-                req.status_code = -3;
-                req.set_summary(b"DNS unresolved for HttpFetch");
-                -3
+            let mut cur_port = if req.port == 0 { 80 } else { req.port };
+            let cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX);
+            if !st.firewall.check_data_window(req.data_ptr, cap, CHERI_PERM_WRITE) {
+                req.status_code = -14;
+                -14
             } else {
-                let cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX);
-                if !st.firewall.check_data_window(req.data_ptr, cap, CHERI_PERM_WRITE) {
-                    req.status_code = -14;
-                    -14
-                } else {
-                    // Use a dedicated ephemeral socket slot for HTTP/HTTPS fetch.
+                let mut hop = 0usize;
+                let mut final_rc: i32 = -6;
+                loop {
+                    let host = &cur_host[..cur_host_len];
+                    let path = &cur_path[..cur_path_len];
+                    let target_ip = match resolve_host_ipv4(st, host) {
+                        Some(ip) => ip,
+                        None => {
+                            req.peer_ip = NetIpAddr::ZERO_V4;
+                            req.status_code = -3;
+                            req.http_status = 0;
+                            req.bytes_transferred = 0;
+                            req.data_len = 0;
+                            req.set_summary(b"ERR: DNS FAILED");
+                            final_rc = -3;
+                            break;
+                        }
+                    };
+                    req.peer_ip = NetIpAddr::v4(target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
+
                     let mut chosen = 0usize;
                     let mut i = 0usize;
                     while i < NET_MAX_SOCKETS {
@@ -1805,41 +2004,20 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                     st.sockets[chosen] = SocketSlot::EMPTY;
                     st.sockets[chosen].in_use = true;
                     st.sockets[chosen].local_port = alloc_port(st);
-                    st.sockets[chosen].peer_port = port;
+                    st.sockets[chosen].peer_port = cur_port;
                     st.sockets[chosen].peer_ip = target_ip;
+                    st.sockets[chosen].alpn_proto = 1; // default http/1.1
                     let hlen = host.len().min(96);
                     st.sockets[chosen].host[..hlen].copy_from_slice(&host[..hlen]);
                     st.sockets[chosen].host_len = hlen as u8;
-                    st.sockets[chosen].proto = if port == 443 {
+                    st.sockets[chosen].proto = if cur_port == 443 {
                         NetProto::Tls13 as u8
                     } else {
                         NetProto::Http1 as u8
                     };
 
-                    let mut cbuf = [0u8; 16];
-                    let clen = match st.tfo.lookup(target_ip) {
-                        Some((c, l)) => {
-                            cbuf = c;
-                            l as usize
-                        }
-                        None => 0,
-                    };
-                    let mut http_buf = [0u8; 320];
-                    let hreq_len = if req.alpn_proto == 2 {
-                        let mut o = 0usize;
-                        let p = HTTP2_PREFACE.len().min(http_buf.len());
-                        http_buf[..p].copy_from_slice(&HTTP2_PREFACE[..p]);
-                        o += p;
-                        o += write_http2_frame(&mut http_buf[o..], 0x4, 0, 0, &[]);
-                        o
-                    } else {
-                        build_http1_get(&mut http_buf, host, path)
-                    };
-                    let early = if port != 443 && clen > 0 {
-                        &http_buf[..hreq_len]
-                    } else {
-                        &[]
-                    };
+                    let mut http_buf = [0u8; 512];
+                    let hreq_len = build_http1_get(&mut http_buf, host, path);
                     let dst_mac = lookup_arp_mac(st, target_ip);
                     let id = next_ip_id(st);
                     let sq = st.sockets[chosen].seq_tx;
@@ -1854,78 +2032,207 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                         st.dhcp.local_ip,
                         target_ip,
                         lp,
-                        port,
+                        cur_port,
                         sq,
                         id,
-                        &cbuf[..clen],
-                        early,
+                        &[],
+                        &[],
                     );
                     if flen > 0 {
                         let _ = tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx[..flen]);
                     }
+
+                    // 1. Wait for TCP SYN-ACK (time-bounded multi-thousand poll loop)
+                    let syn_start = now_us();
                     let mut spin = 0usize;
-                    while spin < 48 && st.sockets[chosen].tcp_state == TcpConnState::SynSent {
+                    while spin < POLL_BUDGET_SYN && st.sockets[chosen].tcp_state == TcpConnState::SynSent {
                         pump_rx_frames(st);
+                        if (spin & 0x3F) == 0 && now_us().saturating_sub(syn_start) >= SYN_TIMEOUT_US {
+                            break;
+                        }
+                        core::hint::spin_loop();
                         spin += 1;
                     }
-                    if port == 443 {
+                    if st.sockets[chosen].tcp_state != TcpConnState::Established {
+                        req.status_code = -4;
+                        req.http_status = 0;
+                        req.bytes_transferred = 0;
+                        req.data_len = 0;
+                        req.set_summary(b"ERR: TCP TIMEOUT");
+                        zero_socket_secrets(chosen, &mut st.sockets[chosen]);
+                        st.sockets[chosen] = SocketSlot::EMPTY;
+                        final_rc = -4;
+                        break;
+                    }
+
+                    // 2. Handshake + send HTTP/1.1 GET (plain TCP or TLS 1.3 ClientFinished + AppData)
+                    if cur_port == 443 {
                         req.tls_version = 13;
                         req.cipher_suite = TLS_CIPHER_CHACHA20_POLY1305_SHA256;
-                        if st.sockets[chosen].tcp_state == TcpConnState::Established {
-                            let _ = start_hybrid_tls13_handshake(st, chosen);
+                        if !start_hybrid_tls13_handshake(st, chosen) {
+                            req.status_code = -5;
+                            req.http_status = 0;
+                            req.bytes_transferred = 0;
+                            req.data_len = 0;
+                            req.set_summary(b"ERR: TLS HANDSHAKE");
+                            zero_socket_secrets(chosen, &mut st.sockets[chosen]);
+                            st.sockets[chosen] = SocketSlot::EMPTY;
+                            final_rc = -5;
+                            break;
                         }
+                        let tls_start = now_us();
+                        let mut tspin = 0usize;
+                        while tspin < POLL_BUDGET_TLS
+                            && !st.sockets[chosen].tls_established
+                            && !st.sockets[chosen].tls_alert
+                            && !st.sockets[chosen].rx_fin
+                            && st.sockets[chosen].tcp_state != TcpConnState::Closed
+                        {
+                            pump_rx_frames(st);
+                            if (tspin & 0x3F) == 0 && now_us().saturating_sub(tls_start) >= TLS_TIMEOUT_US {
+                                break;
+                            }
+                            core::hint::spin_loop();
+                            tspin += 1;
+                        }
+                        if !st.sockets[chosen].tls_established {
+                            req.status_code = -5;
+                            req.http_status = 0;
+                            req.bytes_transferred = 0;
+                            req.data_len = 0;
+                            req.set_summary(b"ERR: TLS HANDSHAKE");
+                            zero_socket_secrets(chosen, &mut st.sockets[chosen]);
+                            st.sockets[chosen] = SocketSlot::EMPTY;
+                            final_rc = -5;
+                            break;
+                        }
+                        let _ = send_tls13_app_data(st, chosen, &http_buf[..hreq_len]);
                     } else {
                         req.tls_version = 0;
-                        if st.sockets[chosen].tcp_state == TcpConnState::Established && clen == 0 {
-                            let sq2 = st.sockets[chosen].seq_tx;
-                            let ak2 = st.sockets[chosen].ack_rx;
-                            let id2 = next_ip_id(st);
-                            let tx2 = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
-                            let f2 = build_tcp_ipv4_frame(
-                                tx2,
-                                dst_mac,
-                                st.mac,
-                                st.dhcp.local_ip,
-                                target_ip,
-                                lp,
-                                port,
-                                sq2,
-                                ak2,
-                                TCP_FLAG_PSH | TCP_FLAG_ACK,
-                                TCP_WINDOW_DEFAULT,
-                                id2,
-                                &http_buf[..hreq_len],
-                            );
-                            if f2 > 0 {
-                                let _ = tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx2[..f2]);
+                        let sq2 = st.sockets[chosen].seq_tx;
+                        let ak2 = st.sockets[chosen].ack_rx;
+                        let id2 = next_ip_id(st);
+                        st.sockets[chosen].seq_tx = sq2.wrapping_add(hreq_len as u32);
+                        st.sockets[chosen].last_tx_us = now_us();
+                        let tx2 = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
+                        let f2 = build_tcp_ipv4_frame(
+                            tx2,
+                            dst_mac,
+                            st.mac,
+                            st.dhcp.local_ip,
+                            target_ip,
+                            lp,
+                            cur_port,
+                            sq2,
+                            ak2,
+                            TCP_FLAG_PSH | TCP_FLAG_ACK,
+                            TCP_WINDOW_DEFAULT,
+                            id2,
+                            &http_buf[..hreq_len],
+                        );
+                        if f2 > 0 {
+                            let _ = tx_raw_frame(st.net_ring_va, st.net_ring_cap, &tx2[..f2]);
+                        }
+                    }
+
+                    // 3. Accumulate multiple TCP data segments until FIN/close or RX buffer full.
+                    let rx_start = now_us();
+                    let mut last_rx_us = rx_start;
+                    let mut prev_len = 0usize;
+                    let mut rspin = 0usize;
+                    let target_cap = cap.min(RX_BUF_CAP);
+                    while rspin < POLL_BUDGET_RX
+                        && st.sockets[chosen].rx_len < target_cap
+                        && !st.sockets[chosen].rx_fin
+                        && st.sockets[chosen].tcp_state != TcpConnState::Closed
+                    {
+                        pump_rx_frames(st);
+                        let cur_len = st.sockets[chosen].rx_len;
+                        if cur_len != prev_len {
+                            prev_len = cur_len;
+                            last_rx_us = now_us();
+                        }
+                        if (rspin & 0x3F) == 0 {
+                            let tnow = now_us();
+                            if tnow.saturating_sub(rx_start) >= RX_TIMEOUT_US {
+                                break;
+                            }
+                            if cur_len > 0 && tnow.saturating_sub(last_rx_us) >= 350_000 {
+                                break;
+                            }
+                        }
+                        core::hint::spin_loop();
+                        rspin += 1;
+                    }
+
+                    let raw_len = st.sockets[chosen].rx_len;
+                    if raw_len == 0 {
+                        req.status_code = -6;
+                        req.http_status = 0;
+                        req.bytes_transferred = 0;
+                        req.data_len = 0;
+                        req.set_summary(b"ERR: EMPTY RESPONSE");
+                        zero_socket_secrets(chosen, &mut st.sockets[chosen]);
+                        st.sockets[chosen] = SocketSlot::EMPTY;
+                        final_rc = -6;
+                        break;
+                    }
+
+                    // 4. Inspect HTTP headers for 301/302/303/307/308 redirects (up to 3 hops).
+                    let maybe_head = parse_http_response_head(&st.sockets[chosen].rx_buf[..raw_len]);
+                    if let Some(head) = maybe_head {
+                        if is_redirect_status(head.status_code)
+                            && head.loc_len > 0
+                            && hop < MAX_REDIRECT_HOPS
+                        {
+                            let mut next_h = [0u8; 256];
+                            let mut next_p = [0u8; 256];
+                            if let Some((nhl, npl, nport, _ntls)) = resolve_redirect_location(
+                                head.location_bytes(),
+                                host,
+                                cur_port,
+                                &mut next_h,
+                                &mut next_p,
+                            ) {
+                                zero_socket_secrets(chosen, &mut st.sockets[chosen]);
+                                st.sockets[chosen] = SocketSlot::EMPTY;
+                                cur_host[..nhl].copy_from_slice(&next_h[..nhl]);
+                                cur_host_len = nhl;
+                                cur_path[..npl].copy_from_slice(&next_p[..npl]);
+                                cur_path_len = npl;
+                                cur_port = nport;
+                                hop += 1;
+                                continue;
                             }
                         }
                     }
-                    let mut spin2 = 0usize;
-                    while spin2 < 32 && st.sockets[chosen].rx_len == 0 {
-                        pump_rx_frames(st);
-                        spin2 += 1;
-                    }
-                    let got = st.sockets[chosen].rx_len.min(cap);
+
+                    // 5. Strip HTTP headers and unchunk Transfer-Encoding: chunked into caller buffer.
+                    let decoded = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_DECODE_SCRATCH) };
+                    let (http_status, body_len) =
+                        strip_and_decode_http(&st.sockets[chosen].rx_buf[..raw_len], decoded);
+                    let got = body_len.min(cap);
                     if got > 0 {
                         let dst = unsafe {
                             core::slice::from_raw_parts_mut(req.data_ptr as *mut u8, got)
                         };
-                        dst.copy_from_slice(&st.sockets[chosen].rx_buf[..got]);
+                        dst.copy_from_slice(&decoded[..got]);
                     }
                     req.bytes_transferred = got as u32;
                     req.data_len = got as u32;
-                    req.http_status = 0;
-                    req.status_code = 0;
-                    req.set_summary(if port == 443 {
-                        b"HTTPS fetch initiated (TLS 1.3 X25519+ML-KEM-768 + TFO/BBR)"
+                    req.http_status = http_status;
+                    req.status_code = if got > 0 { 0 } else { -6 };
+                    req.set_summary(if cur_port == 443 {
+                        b"HTTPS HTTP/1.1 fetched (TLS 1.3 + header/chunk decode)"
                     } else {
-                        b"HTTP fetch initiated (TCP TFO + BBR)"
+                        b"HTTP/1.1 fetched (TCP + header/chunk decode)"
                     });
                     zero_socket_secrets(chosen, &mut st.sockets[chosen]);
                     st.sockets[chosen] = SocketSlot::EMPTY;
-                    0
+                    final_rc = if got > 0 { 0 } else { -6 };
+                    break;
                 }
+                final_rc
             }
         }
 

@@ -5,6 +5,7 @@ pub mod chrome;
 pub mod explorer;
 pub mod firefox;
 pub mod firefox_dl;
+pub mod firefox_html;
 pub mod osk;
 pub mod terminal;
 
@@ -13,6 +14,7 @@ pub use chrome::*;
 pub use explorer::*;
 pub use firefox::*;
 pub use firefox_dl::*;
+pub use firefox_html::*;
 pub use osk::*;
 pub use terminal::*;
 
@@ -31,7 +33,7 @@ use crate::window::{win_ref, IconAction, WindowKind, WindowManager};
 pub static mut ACTIVE_LIST: AdmModuleListResponse = AdmModuleListResponse::EMPTY;
 pub static mut CATALOG_LIST: AdmCatalogResponse = AdmCatalogResponse::EMPTY;
 pub static mut VFS_SCRATCH: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
-pub static mut CHROME_NET_SCRATCH: [u8; 4096] = [0; 4096];
+pub static mut CHROME_NET_SCRATCH: [u8; 16384] = [0; 16384];
 
 pub fn active_list_ref() -> &'static AdmModuleListResponse {
     unsafe { &*core::ptr::addr_of!(ACTIVE_LIST) }
@@ -304,12 +306,33 @@ pub fn split_url_host_path(raw: &[u8]) -> (&[u8], &[u8], u16, bool) {
     } else if raw.starts_with(b"http://") {
         (false, &raw[7..])
     } else {
-        (true, raw)
+        (false, raw)
     };
-    let port = if tls { 443 } else { 80 };
-    if let Some(slash) = rest.iter().position(|&b| b == b'/') {
-        (&rest[..slash], &rest[slash..], port, tls)
+    let default_port = if tls { 443 } else { 80 };
+    let (auth, path) = if let Some(slash) = rest.iter().position(|&b| b == b'/') {
+        (&rest[..slash], &rest[slash..])
     } else {
-        (rest, b"/".as_slice(), port, tls)
+        (rest, b"/".as_slice())
+    };
+    if let Some(colon) = auth.iter().rposition(|&b| b == b':') {
+        let port_bytes = &auth[colon + 1..];
+        let mut p = 0u32;
+        let mut valid = !port_bytes.is_empty();
+        for &b in port_bytes {
+            if b.is_ascii_digit() {
+                p = p * 10 + (b - b'0') as u32;
+                if p > 65535 {
+                    valid = false;
+                    break;
+                }
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if valid && p > 0 {
+            return (&auth[..colon], path, p as u16, tls);
+        }
     }
+    (auth, path, default_port, tls)
 }

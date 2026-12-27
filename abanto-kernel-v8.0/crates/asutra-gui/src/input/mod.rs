@@ -21,8 +21,8 @@ use crate::shell_modes::{WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS};
 use crate::widgets::{
     dispatch_power_action, handle_aep_window_click, handle_apm_click, handle_chrome_click,
     handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_firefox_click,
-    handle_firefox_key, handle_osk_click, handle_terminal_key, handle_terminal_scroll,
-    launch_explorer_at, launch_icon_action, refresh_adm_state,
+    handle_firefox_key, handle_firefox_scroll, handle_osk_click, handle_terminal_key,
+    handle_terminal_scroll, launch_explorer_at, launch_icon_action, refresh_adm_state,
 };
 use crate::window::{
     win_mut, win_ref, IconAction, InteractionState, LayoutMode, ResizeEdge, SnapMode, WindowKind,
@@ -401,6 +401,7 @@ pub fn process_input_frame(
                 match win_ref(hit).kind {
                     WindowKind::Terminal => handle_terminal_scroll(hit, ev.wheel),
                     WindowKind::Explorer => handle_explorer_scroll(hit, ev.wheel),
+                    WindowKind::Firefox => handle_firefox_scroll(hit, ev.wheel),
                     _ => {}
                 }
                 if win_ref(hit).active {

@@ -23,6 +23,9 @@ use crate::widgets::firefox_dl::{
     ff_is_downloadable_url, handle_downloads_click, handle_downloads_key, render_downloads_drawer,
     start_firefox_download, FirefoxDownloads,
 };
+use crate::widgets::firefox_html::{
+    extract_html_title, hit_test_html_link, render_streaming_html,
+};
 use crate::widgets::{split_url_host_path, CHROME_NET_SCRATCH};
 use crate::window::{win_mut, win_ref, Window, WindowKind, WindowManager, MAX_WINDOWS};
 
@@ -32,7 +35,7 @@ pub const FF_MAX_TITLE: usize = 20;
 pub const FF_MAX_HISTORY: usize = 4;
 pub const FF_MAX_LINES: usize = 9;
 pub const FF_MAX_LINE_LEN: usize = 74;
-pub const FF_MAX_PAGE_BUF: usize = 768;
+pub const FF_MAX_PAGE_BUF: usize = 16384;
 pub const FF_MAX_FIND: usize = 24;
 pub const FF_EMBER_TTL_SECS: u32 = 120;
 
@@ -162,7 +165,7 @@ fn ff_autocomplete_url(raw: &[u8], ctrl_enter: bool, out: &mut [u8; FF_MAX_URL])
         return n;
     }
     if ctrl_enter && !s.iter().any(|&b| b == b'.') {
-        let p = b"https://www.";
+        let p = b"http://www.";
         let sf = b".com/";
         let mut pos = 0usize;
         out[..p.len()].copy_from_slice(p);
@@ -174,7 +177,7 @@ fn ff_autocomplete_url(raw: &[u8], ctrl_enter: bool, out: &mut [u8; FF_MAX_URL])
         pos += sf.len();
         return pos;
     }
-    let p = b"https://";
+    let p = b"http://";
     let mut pos = 0usize;
     out[..p.len()].copy_from_slice(p);
     pos += p.len();
@@ -190,7 +193,10 @@ pub struct FirefoxTab {
     pub ember: bool,
     pub sleeping: bool,
     pub blocked: bool,
+    pub is_error: bool,
     pub is_home: bool,
+    pub scroll_y: i32,
+    pub content_h: i32,
     pub ember_ttl: u32,
     pub url: [u8; FF_MAX_URL],
     pub url_len: u8,
@@ -212,7 +218,10 @@ impl FirefoxTab {
         ember: false,
         sleeping: false,
         blocked: false,
+        is_error: false,
         is_home: false,
+        scroll_y: 0,
+        content_h: 0,
         ember_ttl: 0,
         url: [0; FF_MAX_URL],
         url_len: 0,
@@ -312,7 +321,10 @@ impl FirefoxTab {
         self.ember = false;
         self.sleeping = false;
         self.blocked = false;
+        self.is_error = false;
         self.is_home = false;
+        self.scroll_y = 0;
+        self.content_h = 0;
     }
 
     #[inline]
@@ -475,13 +487,19 @@ impl FirefoxState {
             return 0;
         }
         let tab = &self.tabs[self.active_tab];
-        let mut hits = 0u32;
-        for i in 0..(tab.line_count as usize).min(FF_MAX_LINES) {
-            let ln = &tab.lines[i][..(tab.line_lens[i] as usize).min(FF_MAX_LINE_LEN)];
-            if find_bytes(ln, q).is_some() {
-                hits += 1;
-            }
-        }
+        let view = Rect { x: 0, y: 0, w: 620, h: 320 };
+        let (_, hits) = render_streaming_html(
+            None,
+            &tab.page_buf[..(tab.page_len as usize).min(FF_MAX_PAGE_BUF)],
+            view,
+            0,
+            0xFFFB_923C,
+            0xFFF1_F5F9,
+            0xFF94_A3B8,
+            tab.is_error,
+            true,
+            q,
+        );
         hits
     }
 
@@ -538,10 +556,28 @@ impl FirefoxState {
             return;
         }
 
+        if find_bytes(url, b"abanto://docs").is_some() {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.is_home = false;
+            tab.blocked = false;
+            tab.is_error = false;
+            tab.scroll_y = 0;
+            tab.set_url(url);
+            tab.set_title(b"Abanto Docs");
+            tab.set_page_text(
+                b"ABANTO DOCS - Zero-HW Ring-3 Browser Architecture\nPackage: abanto://samples/firefox.aep (AEP8)\nCaps: AFS + NetClient + AsutraSurfaceGrant ONLY\nNetworking: HTTP/1.1 + TLS 1.3 + 16 KiB RX + Streaming HTML\nShortcuts: Ctrl+F Find | Ctrl+J Downloads | Ctrl+Enter www.<name>.com",
+            );
+            win_mut(win_slot).set_status(b"Local docs loaded (abanto://docs)");
+            return;
+        }
+
         let (host, path, port, tls) = split_url_host_path(url);
         let tab = &mut self.tabs[self.active_tab];
         tab.is_home = false;
         tab.blocked = false;
+        tab.is_error = false;
+        tab.scroll_y = 0;
+        tab.content_h = 0;
         tab.set_url(url);
         tab.push_history(url);
 
@@ -554,44 +590,74 @@ impl FirefoxState {
             req.dns_ipv4 = self.dns.ipv4();
             req.proto = if tls { NetProto::Tls13 as u8 } else { NetProto::Http1 as u8 };
             req.tls_version = if tls { 13 } else { 0 };
-            req.alpn_proto = if tls { 2 } else { 1 };
+            req.alpn_proto = 1; // Default HTTP/1.1 for real live web fetch
             req.data_ptr = scratch.as_mut_ptr() as u64;
             req.data_cap = scratch.len() as u32;
-            if sys_net_send(nc, &mut req) >= 0 && req.bytes_transferred > 0 {
-                let blen = (req.bytes_transferred as usize).min(scratch.len());
-                tab.set_title(host);
-                tab.set_page_text(&scratch[..blen]);
-                win_mut(win_slot).set_status(b"Fetched via netstack.adm + Encrypted DoT");
+            let rc = sys_net_send(nc, &mut req);
+            let blen = (req.bytes_transferred as usize).min(scratch.len());
+            if rc >= 0 && blen > 0 {
+                let page_slice = &scratch[..blen];
+                let mut tbuf = [0u8; FF_MAX_TITLE];
+                let tlen = extract_html_title(page_slice, &mut tbuf);
+                if tlen > 0 {
+                    tab.set_title(&tbuf[..tlen]);
+                } else {
+                    tab.set_title(host);
+                }
+                tab.set_page_text(page_slice);
+                let mut sf = LineFmt::new();
+                if req.http_status > 0 {
+                    sf.push_str("HTTP ");
+                    sf.push_u64(req.http_status as u64);
+                } else {
+                    sf.push_str("Fetched");
+                }
+                sf.push_str(" | ");
+                sf.push_u64(blen as u64);
+                sf.push_str("B | ");
+                sf.push_bytes(host);
+                win_mut(win_slot).set_status(sf.as_bytes());
                 return;
             }
+
+            // Honest diagnostic error banners (NO fake/hardcoded fallback websites)
+            let code = if rc < 0 { rc as i32 } else if req.status_code < 0 { req.status_code } else { -6 };
+            let (err_title, err_detail): (&[u8], &[u8]) = match code {
+                -3 => (
+                    b"ERR: DNS FAILED",
+                    b"ERR: DNS FAILED\nCould not resolve host IPv4 via netstack.adm.\nCheck QEMU -netdev user,id=n0 and DNS reachability.",
+                ),
+                -4 => (
+                    b"ERR: TCP TIMEOUT",
+                    b"ERR: TCP TIMEOUT\nTCP SYN-ACK timed out waiting for remote server.\nVerify outbound network access from QEMU guest.",
+                ),
+                -5 => (
+                    b"ERR: TLS HANDSHAKE",
+                    b"ERR: TLS HANDSHAKE\nTLS 1.3 handshake failed or cipher rejected.\nTry http:// instead of https:// (e.g. http://example.com).",
+                ),
+                _ => (
+                    b"ERR: EMPTY RESPONSE",
+                    b"ERR: EMPTY RESPONSE\nServer closed connection or returned 0 body bytes.\nCheck URL path or try http://example.com or http://neverssl.com.",
+                ),
+            };
+            tab.is_error = true;
+            tab.set_title(err_title);
+            let mut msg = LineFmt::new();
+            msg.push_bytes(err_detail);
+            msg.push_str("\nURL: ");
+            msg.push_bytes(url);
+            tab.set_page_text(msg.as_bytes());
+            win_mut(win_slot).set_status(err_title);
+            return;
         }
 
-        if find_bytes(url, b"abanto://docs").is_some() {
-            tab.set_title(b"Abanto Docs");
-            tab.set_page_text(
-                b"ABANTO DOCS - Zero-HW Ring-3 Browser Architecture\nPackage: abanto://samples/firefox.aep (AEP8)\nCaps: AFS + NetClient + AsutraSurfaceGrant ONLY\nShortcuts: Ctrl+F Find | Ctrl+Enter www.<name>.com\nEmber Tabs: auto zero-fill on close or TTL expiry",
-            );
-        } else if find_bytes(url, b"example.com").is_some() {
-            tab.set_title(b"example.com");
-            tab.set_page_text(
-                b"Example Domain\nResolved via encrypted DoT DNS over netstack.adm.\nToggle DARKEN in the toolbar for high-contrast reading.\nUse Ctrl+F to search & highlight matching lines here.",
-            );
-        } else if find_bytes(url, b"google.com").is_some() {
-            tab.set_title(b"google.com");
-            tab.set_page_text(
-                b"Private Search Gateway (google.com)\nTrackers blocked by static ROM Shield before egress.\nHint: test blocking with doubleclick.net in URL bar.\nEncrypted DoT DNS active in netstack.adm.",
-            );
-        } else {
-            tab.set_title(host);
-            let mut body_fmt = LineFmt::new();
-            body_fmt.push_str("Loaded: ");
-            body_fmt.push_bytes(url);
-            body_fmt.push_str("\nDoT DNS: ");
-            body_fmt.push_bytes(self.dns.label());
-            body_fmt.push_str("\nZero-Heap static arena | Trackers filtered.");
-            tab.set_page_text(body_fmt.as_bytes());
-        }
-        win_mut(win_slot).set_status(b"200 OK | Shield Clean | Zero-Heap Arena");
+        tab.is_error = true;
+        tab.set_title(b"ERR: NO NET CAP");
+        let mut msg = LineFmt::new();
+        msg.push_str("ERR: NO NET CAPABILITY\nMissing NetSocketEndpoint capability from kernel.\nURL: ");
+        msg.push_bytes(url);
+        tab.set_page_text(msg.as_bytes());
+        win_mut(win_slot).set_status(b"ERR: NO NET CAPABILITY");
     }
 
     pub fn cycle_dns(&mut self, win_slot: usize, net_sock_cap: Option<u64>) {
@@ -670,6 +736,17 @@ pub fn tick_firefox_ember_1hz(wm: &mut WindowManager) {
     }
 }
 
+pub fn handle_firefox_scroll(_win_slot: usize, wheel: i8) {
+    let ff = ff_mut();
+    let tab = &mut ff.tabs[ff.active_tab];
+    if tab.is_home || tab.content_h <= 0 {
+        return;
+    }
+    let delta = -(wheel as i32) * 32;
+    let max_s = (tab.content_h - 140).max(0);
+    tab.scroll_y = (tab.scroll_y + delta).clamp(0, max_s);
+}
+
 pub fn handle_firefox_key(
     win_slot: usize,
     action: KeyAction,
@@ -719,6 +796,17 @@ pub fn handle_firefox_key(
         return;
     }
     if !ff.url_focused {
+        let tab = &mut ff.tabs[ff.active_tab];
+        if !tab.is_home {
+            let max_s = (tab.content_h - 140).max(0);
+            match action {
+                KeyAction::Up => tab.scroll_y = (tab.scroll_y - 24).max(0),
+                KeyAction::Down => tab.scroll_y = (tab.scroll_y + 24).min(max_s),
+                KeyAction::PageUp => tab.scroll_y = (tab.scroll_y - 140).max(0),
+                KeyAction::PageDown => tab.scroll_y = (tab.scroll_y + 140).min(max_s),
+                _ => {}
+            }
+        }
         return;
     }
     match action {
@@ -912,9 +1000,9 @@ pub fn handle_firefox_click(
         let d2 = Rect { x: body.x + 260, y: by + 84, w: 104, h: 20 };
         let theme_pill = Rect { x: body.x + 20, y: by + 56, w: 224, h: 22 };
         if b0.contains(cx, cy) {
-            ff.navigate(win_slot, b"https://example.com/", false, volume, net_sock_cap);
+            ff.navigate(win_slot, b"http://example.com/", false, volume, net_sock_cap);
         } else if b1.contains(cx, cy) {
-            ff.navigate(win_slot, b"https://google.com/", false, volume, net_sock_cap);
+            ff.navigate(win_slot, b"http://neverssl.com/", false, volume, net_sock_cap);
         } else if b2.contains(cx, cy) {
             ff.navigate(win_slot, b"abanto://docs", false, volume, net_sock_cap);
         } else if theme_pill.contains(cx, cy) {
@@ -924,11 +1012,22 @@ pub fn handle_firefox_click(
             sf.push_bytes(ff.theme().name);
             win_mut(win_slot).set_status(sf.as_bytes());
         } else if d0.contains(cx, cy) {
-            ff.navigate(win_slot, b"https://example.com/release.txt", false, volume, net_sock_cap);
+            ff.navigate(win_slot, b"http://example.com/release.txt", false, volume, net_sock_cap);
         } else if d1.contains(cx, cy) {
-            ff.navigate(win_slot, b"https://example.com/config.json", false, volume, net_sock_cap);
+            ff.navigate(win_slot, b"http://example.com/config.json", false, volume, net_sock_cap);
         } else if d2.contains(cx, cy) {
             ff.navigate(win_slot, b"abanto://docs/notes.xml", false, volume, net_sock_cap);
+        }
+    } else {
+        // Clickable <a href="..."> links inside rendered live HTML
+        let mut base = [0u8; FF_MAX_URL];
+        let bl = ff.tabs[ff.active_tab].url_len as usize;
+        base[..bl].copy_from_slice(&ff.tabs[ff.active_tab].url[..bl]);
+        let mut target = [0u8; FF_MAX_URL];
+        let tlen = hit_test_html_link(cx, cy, &base[..bl], &mut target);
+        if tlen > 0 {
+            ff.navigate(win_slot, &target[..tlen], false, volume, net_sock_cap);
+            return;
         }
     }
     ff.url_focused = false;
@@ -1157,7 +1256,7 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
             canvas.panel(body.x + 20, by, 108, 24, surf, th.accent, 0, 5, 245);
             canvas.text(body.x + 30, by + 8, fg, 1, b"example.com");
             canvas.panel(body.x + 136, by, 108, 24, surf, th.accent, 0, 5, 245);
-            canvas.text(body.x + 150, by + 8, fg, 1, b"google.com");
+            canvas.text(body.x + 144, by + 8, fg, 1, b"neverssl.com");
             canvas.panel(body.x + 252, by, 120, 24, surf, th.accent, 0, 5, 245);
             canvas.text(body.x + 264, by + 8, fg, 1, b"abanto://docs");
 
@@ -1197,27 +1296,27 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
             canvas.text(body.x + 268, by + 90, 0xFFE0_F2FE, 1, b"notes.xml");
         } else {
             let fq = &ff.find_query[..(ff.find_len as usize).min(FF_MAX_FIND)];
-            let lc = (active_tab.line_count as usize).min(FF_MAX_LINES);
-            for i in 0..lc {
-                let ly = page_y + 14 + (i as i32) * 18;
-                if ly + 14 > page_y + page_h {
-                    break;
-                }
-                let ln = &active_tab.lines[i][..(active_tab.line_lens[i] as usize).min(FF_MAX_LINE_LEN)];
-                let is_hit = ff.find_open && !fq.is_empty() && find_bytes(ln, fq).is_some();
-                if is_hit {
-                    canvas.panel(body.x + 12, ly - 2, body.w - 28, 15, 0xFF85_4D0E, 0xFFFB_BF24, 0, 3, 220);
-                }
-                let col = if active_tab.blocked && i == 0 {
-                    0xFFF8_7171
-                } else if i == 0 {
-                    th.accent
-                } else if is_hit {
-                    0xFFFE_F3C7
-                } else {
-                    fg
-                };
-                canvas.text_fit(body.x + 18, ly, body.w - 36, col, 1, ln);
+            let view = Rect {
+                x: body.x + 8,
+                y: page_y + 2,
+                w: (body.w - 16).max(120),
+                h: (page_h - 4).max(60),
+            };
+            let (ch, _) = render_streaming_html(
+                Some(canvas),
+                &active_tab.page_buf[..(active_tab.page_len as usize).min(FF_MAX_PAGE_BUF)],
+                view,
+                active_tab.scroll_y,
+                th.accent,
+                fg,
+                muted,
+                active_tab.is_error || active_tab.blocked,
+                ff.find_open,
+                fq,
+            );
+            unsafe {
+                let st = &mut *core::ptr::addr_of_mut!(FF_STATE);
+                st.tabs[st.active_tab].content_h = ch;
             }
         }
     }
