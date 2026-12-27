@@ -57,17 +57,17 @@ use crate::http_client::{
 };
 use crate::pqc_tls13::{
     aead_open, aead_seal, build_tls13_client_finished, build_tls13_hybrid_client_hello,
-    derive_hybrid_tls13_keys, derive_tls13_ap_keys_from_hs, derive_tls13_hs_keys, mlkem768_decaps,
-    mlkem768_keygen, parse_new_session_ticket, parse_tls13_server_hello, sha256,
-    tls13_record_nonce, x25519, x25519_public_key, Sha256, Tls13HsKeys, Tls13Keys, TlsTicketCache,
-    MLKEM768_CT_BYTES, MLKEM768_DK_BYTES, MLKEM768_EK_BYTES, TLS_CIPHER_CHACHA20_POLY1305_SHA256,
+    derive_tls13_ap_keys_from_hs, derive_tls13_hs_keys, mlkem768_decaps, mlkem768_keygen,
+    parse_new_session_ticket, parse_tls13_server_hello, sha256, tls13_record_nonce, x25519,
+    x25519_public_key, Sha256, Tls13HsKeys, Tls13Keys, TlsTicketCache, MLKEM768_CT_BYTES,
+    MLKEM768_DK_BYTES, MLKEM768_EK_BYTES, TLS_CIPHER_CHACHA20_POLY1305_SHA256,
     TLS_GROUP_X25519_MLKEM768, TLS_VERSION_13,
 };
 use crate::tcp_bbr::{
     build_http1_get, build_quic_initial_packet, build_tcp_ipv4_frame, build_tcp_ipv4_syn_tfo,
-    parse_tcp_mss, parse_tcp_tfo_cookie, write_http2_frame, BbrState, SynCookieEngine,
-    TcpConnState, TfoCache, HTTP2_PREFACE, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH,
-    TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MSS_DEFAULT, TCP_WINDOW_DEFAULT,
+    parse_tcp_mss, parse_tcp_tfo_cookie, BbrState, SynCookieEngine, TcpConnState, TfoCache,
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MSS_DEFAULT,
+    TCP_WINDOW_DEFAULT,
 };
 
 #[panic_handler]
@@ -2232,7 +2232,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                     final_rc = if got > 0 { 0 } else { -6 };
                     break;
                 }
-                final_rc
+                i64::from(final_rc)
             }
         }
 
