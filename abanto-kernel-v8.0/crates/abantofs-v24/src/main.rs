@@ -2018,7 +2018,7 @@ pub extern "C" fn vfs_dispatch(ctx: *mut DriverContext, req: *mut VfsOpRequest) 
             };
             let mut w = ByteWriter::new(data_buf);
             let mut uri_fmt = [0u8; 96];
-            let scheme_id = parsed_scheme.scheme_id();
+            let scheme_id = parsed_scheme.wire_scheme_id();
             let res = vfs.for_each_inode(&dev, |node| {
                 let p = node.path_bytes();
                 let show = abs_path == b"/"
