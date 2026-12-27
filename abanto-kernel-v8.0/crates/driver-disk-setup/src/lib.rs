@@ -167,24 +167,24 @@ impl BootCfg {
 
     pub fn format_text(&self, out: &mut [u8; 256]) -> usize {
         let mut pos = 0usize;
-        let mut push = |s: &[u8]| {
-            let take = s.len().min(out.len().saturating_sub(pos));
-            out[pos..pos + take].copy_from_slice(&s[..take]);
-            pos += take;
+        let mut push = |s: &[u8], out: &mut [u8], pos: &mut usize| {
+            let take = s.len().min(out.len().saturating_sub(*pos));
+            out[*pos..*pos + take].copy_from_slice(&s[..take]);
+            *pos += take;
         };
-        push(b"# ABANTO-OS Boot & Root Volume Configuration\nVERSION=1\nTARGET_GUID=");
+        push(b"# ABANTO-OS Boot & Root Volume Configuration\nVERSION=1\nTARGET_GUID=", out, &mut pos);
         if self.has_guid {
             let mut gbuf = [0u8; 36];
             format_guid_ascii(&self.target_guid, &mut gbuf);
-            push(&gbuf);
+            push(&gbuf, out, &mut pos);
         } else {
-            push(b"00000000-0000-0000-0000-000000000000");
+            push(b"00000000-0000-0000-0000-000000000000", out, &mut pos);
         }
-        push(b"\nTARGET_PART=");
+        push(b"\nTARGET_PART=", out, &mut pos);
         push_u64_into(self.target_part as u64, out, &mut pos);
-        push(b"\nTARGET_LBA=");
+        push(b"\nTARGET_LBA=", out, &mut pos);
         push_u64_into(self.target_lba, out, &mut pos);
-        push(b"\n");
+        push(b"\n", out, &mut pos);
         pos
     }
 
