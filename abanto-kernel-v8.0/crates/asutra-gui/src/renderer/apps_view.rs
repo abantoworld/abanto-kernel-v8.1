@@ -361,70 +361,8 @@ pub fn render_apm_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
     canvas.text_fit(body.x + 10, body.y + body.h - 18, body.w - 20, 0xFF38_BDF8, 1, win.status_bytes());
 }
 
-pub fn render_firefox_body(canvas: &GpuCanvas, win: &Window, volume: &GuiVfsClient, body: Rect) {
-    let r = win.rect;
-    let tab_y = r.y + TITLE_H + 8;
-    let pages: [(i32, i32, &[u8], u8); 3] = [
-        (r.x + 14, 120, b"Mesh Home", 0),
-        (r.x + 140, 130, b"AppData Sandbox", 1),
-        (r.x + 276, 130, b"Drivers Info", 2),
-    ];
-    for &(px, pw, lbl, idx) in &pages {
-        let act = win.app_page == idx;
-        canvas.panel(
-            px,
-            tab_y,
-            pw,
-            24,
-            if act { 0xFFEA_580C } else { 0xFF1E_293B },
-            if act { 0xFFFD_BA74 } else { 0xFF47_5569 },
-            0,
-            5,
-            235,
-        );
-        canvas.text(px + 8, tab_y + 8, 0xFFF8_FAFC, 1, lbl);
-    }
-
-    let addr_y = tab_y + 32;
-    canvas.panel(body.x + 8, addr_y, body.w - 16, 22, 0xFF0F_172A, 0xFF60_A5FA, 0, 4, 245);
-    let url = match win.app_page {
-        1 => b"URL: abanto://users/appdata/firefox/session.dat".as_slice(),
-        2 => b"URL: abanto://system/drivers/status".as_slice(),
-        _ => b"URL: abanto://mesh.local/v8".as_slice(),
-    };
-    canvas.text_fit(body.x + 16, addr_y + 7, body.w - 32, 0xFF93_C5FD, 1, url);
-
-    let page_y = addr_y + 30;
-    canvas.panel(body.x + 8, page_y, body.w - 16, (body.h - 106).max(70), 0xFF0D_1628, 0xFF33_4155, 0, 6, 245);
-    match win.app_page {
-        1 => {
-            canvas.text(body.x + 20, page_y + 16, 0xFF34_D399, 1, b"FIREFOX AEP8 SANDBOX STORAGE");
-            canvas.text(body.x + 20, page_y + 40, 0xFFE2_E8F0, 1, b"RW Allowed: abanto://users/appdata/firefox/");
-            canvas.text(body.x + 20, page_y + 62, 0xFFF8_7171, 1, b"System/Kernel Folders: BLOCKED (Capability Ring-3)");
-        }
-        2 => {
-            canvas.text(body.x + 20, page_y + 16, 0xFF38_BDF8, 1, b"ABANTO VFS & KERNEL MESH STATUS");
-            let mut f = LineFmt::new();
-            f.push_str("VFS Driver: ");
-            f.push_bytes(volume.driver_label_bytes());
-            f.push_str(" | Epoch: ");
-            f.push_u64(volume.active_epoch);
-            canvas.text_fit(body.x + 20, page_y + 42, body.w - 40, 0xFFE2_E8F0, 1, f.as_bytes());
-            let mut f2 = LineFmt::new();
-            f2.push_str("Inodes: ");
-            f2.push_u64(volume.inode_count as u64);
-            f2.push_str(" | Snapshots: ");
-            f2.push_u64(volume.snap_count as u64);
-            canvas.text_fit(body.x + 20, page_y + 64, body.w - 40, 0xFF34_D399, 1, f2.as_bytes());
-        }
-        _ => {
-            canvas.text(body.x + 20, page_y + 16, 0xFFFB_923C, 2, b"ABANTO WEBMESH v8.0");
-            canvas.text(body.x + 20, page_y + 48, 0xFFE2_E8F0, 1, b"Firefox.aep running in isolated AEP8 Ring-3 CR3");
-            canvas.text(body.x + 20, page_y + 70, 0xFF34_D399, 1, b"Zero-HW Sandbox: Heap + AFS AppData + AsutraRing");
-        }
-    }
-    composite_aep_surface_badge(canvas, win, body, personalize_ref().theme.accent);
-    canvas.text_fit(body.x + 12, body.y + body.h - 18, body.w - 24, 0xFF38_BDF8, 1, win.status_bytes());
+pub fn render_firefox_body(canvas: &GpuCanvas, win: &Window, _volume: &GuiVfsClient, body: Rect) {
+    crate::widgets::render_madify_firefox_body(canvas, win, body);
 }
 
 pub fn render_video_body(canvas: &GpuCanvas, win: &Window, body: Rect) {

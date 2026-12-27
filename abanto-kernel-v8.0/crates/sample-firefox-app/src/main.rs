@@ -1,20 +1,26 @@
-//! Sample Sandboxed User Application: `firefox.aep` (`AEP8`)
+//! Sample Sandboxed User Application: `firefox.aep` (`AEP8` — Madify-Inspired Privacy Browser)
 //!
-//! 100% `#![no_std]` Ring-3 `.aep` browser shell with strictly ZERO hardware
-//! privileges (no MMIO, no DMA, no IRQ, no raw NVMe block I/O). Receives ONLY:
-//! - Isolated user-space heap RAM (`ctx.user_heap_vaddr`)
+//! 100% `#![no_std]`, Zero-Heap, and Zero-POSIX Ring-3 `.aep` browser shell with strictly
+//! ZERO hardware privileges (no MMIO, no DMA, no IRQ, no raw NVMe block I/O). Receives ONLY:
+//! - Isolated user-space static arena (`ctx.user_heap_vaddr`)
 //! - Scoped AFS v30 user file capability (`ctx.afs_file_cap`)
-//! - `AsutraCommandRing` window drawing capability (`ctx.gpu_ring_cap`)
+//! - `AsutraCommandRing` / `SurfaceGrant` window drawing capability (`ctx.gpu_ring_cap`)
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
+mod browser;
+
+use abanto_abi::asutra_ring::AsutraCommandRing;
 use abanto_abi::module_lifecycle::{AepAppFn, AppContext};
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_gpu_submit};
+use abanto_abi::syscall::{sys_console_write, sys_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
+
+use crate::browser::{autocomplete_ctrl_enter, MadifyBrowser, MAX_URL_LEN};
+
+static mut BROWSER: MadifyBrowser = MadifyBrowser::new();
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -36,13 +42,23 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         return -2;
     }
 
-    // Seed isolated DOM tab table inside user-space heap
+    let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
+    browser.init_home();
+
+    // Seed isolated DOM tab table signature inside user-space arena
     if a.user_heap_vaddr != 0 && a.user_heap_bytes >= 16 {
         let heap = a.user_heap_vaddr as *mut u64;
         unsafe {
-            core::ptr::write_volatile(heap, 0x4145_5038_B200_0001);
+            core::ptr::write_volatile(heap, 0x4145_5038_B200_0002);
         }
     }
+
+    // Verify Ctrl+Enter URL autocomplete & static ROM blocklist + DoT config without heap
+    let mut ac_buf = [0u8; MAX_URL_LEN];
+    let _ac_len = autocomplete_ctrl_enter(b"example", &mut ac_buf);
+    let _ = crate::browser::is_blocked_url(b"https://doubleclick.net/ads.js");
+    let _dot_req = browser.build_dot_config_request();
+    browser.init_home();
 
     a.status_flags = 0x1;
     a.frame_counter = a.frame_counter.wrapping_add(1);
@@ -74,34 +90,15 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
     if a.gpu_ring_cap.is_valid() && a.gpu_ring_cap.base_vaddr != 0 {
         let ring = unsafe { &*(a.gpu_ring_cap.base_vaddr as *const AsutraCommandRing) };
         if ring.magic == AsutraCommandRing::RING_MAGIC {
-            let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+            browser.render_active_to_ring(
+                ring,
+                a.gpu_ring_cap.handle,
                 a.window_x,
                 a.window_y,
                 a.window_w,
                 a.window_h,
-                0xFF1E_1B4B,
-                0xFFFB_923C,
-                0,
-                12,
-                240,
-            ));
-            let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                a.window_x + 16,
-                a.window_y + 18,
-                0xFFF8_FAFC,
-                1,
-                b"firefox.aep [AEP8] - abanto://mesh.local/v8",
-            ));
-            if appdata_ready {
-                let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                    a.window_x + 16,
-                    a.window_y + 42,
-                    0xFF34_D399,
-                    1,
-                    b"AppData: abanto://users/appdata/firefox/",
-                ));
-            }
-            let _ = sys_gpu_submit(a.gpu_ring_cap.handle);
+                appdata_ready,
+            );
             a.status_flags |= 0x2;
         }
     }
@@ -110,7 +107,7 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         a.status_flags |= 0x4;
         let _ = sys_console_write(
             a.console_cap.handle,
-            b"[AEP:firefox] Sandbox Cap: RW ONLY abanto://users/appdata/firefox/ (other folders blocked).\n",
+            b"[AEP:firefox] Madify-inspired zero-heap browser ready (Shield + DoT + Ember + 12 themes).\n",
         );
     } else {
         let _ = sys_console_write(
@@ -128,13 +125,15 @@ pub extern "C" fn app_close(ctx: *mut AppContext) -> i64 {
         return -1;
     }
     let a = unsafe { &mut *ctx };
+    let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
+    browser.wipe_all_ember_tabs();
     a.status_flags = 0;
     if a.user_heap_vaddr != 0 && a.user_heap_bytes >= 8 {
         unsafe { core::ptr::write_volatile(a.user_heap_vaddr as *mut u64, 0) };
     }
     let _ = sys_console_write(
         a.console_cap.handle,
-        b"[AEP:firefox] app_close() cleanly terminated browser sandbox.\n",
+        b"[AEP:firefox] app_close() zero-wiped Ember tabs and cleanly exited sandbox.\n",
     );
     0
 }

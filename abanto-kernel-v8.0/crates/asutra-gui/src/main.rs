@@ -18,6 +18,7 @@ mod core;
 mod font8x8;
 mod input;
 mod layout;
+mod occlusion;
 mod personalize;
 mod renderer;
 mod shell_modes;
@@ -53,7 +54,7 @@ use crate::layout::Rect;
 use crate::personalize::personalize_ref;
 use crate::renderer::compose_frame;
 use crate::surface_grant::surface_grants_mut;
-use crate::widgets::refresh_adm_state;
+use crate::widgets::{refresh_adm_state, tick_firefox_ember_1hz};
 use crate::window::{win_ref, WindowKind, WindowManager};
 
 #[panic_handler]
@@ -304,6 +305,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         if wm.dragging_win.is_none() && !wm.overview_open && clock_sec != prev_clock_sec {
             prev_clock_sec = clock_sec;
             wm.damage.mark_dirty(wm.topbar_clock_rect());
+            tick_firefox_ember_1hz(wm);
         }
 
         // Strict dirty-only rendering: zero scene redraws when idle

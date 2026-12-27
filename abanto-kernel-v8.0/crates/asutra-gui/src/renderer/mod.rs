@@ -10,6 +10,7 @@ use crate::compositor::{clip_window_rect, GpuCanvas, WINDOW_SURFACE_CACHE};
 use crate::core::{GuiVfsClient, LineFmt};
 use crate::font8x8::{clip_text_fit, format_clock_fps, measure_text_px};
 use crate::layout::{DockTarget, Rect, DOCK_ITEMS, MAX_DOCK_ITEMS, TITLE_H, TOPBAR_H};
+use crate::occlusion::{compute_occluded_mask, MAX_PANELS};
 use crate::personalize::{personalize_ref, render_personalize_body};
 use crate::shell_modes::{ShellParadigm, WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS, WIN11_TASKBAR_H};
 use crate::surface_grant::surface_grants_ref;
@@ -97,6 +98,8 @@ pub fn compose_frame(
         wm.hit_test_window(cx, cy)
     };
 
+    let occluded = compute_occluded_mask(wm, glass_on);
+
     let mut dmg_rects = [Rect::ZERO; MAX_GUI_DAMAGE];
     let (dmg_count, full_dirty) = wm.damage.snapshot_into(&mut dmg_rects);
 
@@ -110,6 +113,7 @@ pub fn compose_frame(
             glass_on,
             corner_r,
             top_hit,
+            &occluded,
             None,
             cx,
             cy,
@@ -138,6 +142,7 @@ pub fn compose_frame(
                     glass_on,
                     corner_r,
                     top_hit,
+                    &occluded,
                     Some(clamped_r),
                     cx,
                     cy,
@@ -168,6 +173,7 @@ fn render_scene_region(
     glass_on: bool,
     corner_r: u8,
     top_hit: Option<usize>,
+    occluded: &[bool; MAX_PANELS],
     clip_opt: Option<Rect>,
     cx: i32,
     cy: i32,
@@ -240,6 +246,9 @@ fn render_scene_region(
             let slot = wm.z_order[i];
             let win = win_ref(slot);
             if !win.active || win.minimized {
+                continue;
+            }
+            if slot < MAX_PANELS && occluded[slot] {
                 continue;
             }
             let r = win.rect;

@@ -10,6 +10,7 @@ use abanto_abi::syscall::{sys_gpu_submit, sys_query_clock, sys_yield};
 
 use crate::api::GdiClient;
 use crate::layout::{dock_container_rect, Rect, TOPBAR_H};
+use crate::occlusion::{compute_occluded_mask, MAX_PANELS};
 use crate::personalize::personalize_ref;
 use crate::window::{win_ref, WindowManager, MAX_GUI_DAMAGE};
 
@@ -877,8 +878,12 @@ pub fn commit_gdi_compositor_pass(
                 }
             }
 
+            let occluded = compute_occluded_mask(wm, personalize_ref().glass_enabled);
             for i in 0..wm.z_count {
                 let slot = wm.z_order[i];
+                if slot < MAX_PANELS && occluded[slot] {
+                    continue;
+                }
                 let win = win_ref(slot);
                 if win.active && !win.minimized && win.rect.intersects(dirty_bounds) {
                     gdi.push_border_rect(
@@ -1126,8 +1131,12 @@ pub fn prepare_gdi_shadow_pass(
             }
         }
 
+        let occluded = compute_occluded_mask(wm, personalize_ref().glass_enabled);
         for i in 0..wm.z_count {
             let slot = wm.z_order[i];
+            if slot < MAX_PANELS && occluded[slot] {
+                continue;
+            }
             let win = win_ref(slot);
             if win.active && !win.minimized && win.rect.intersects(dirty_bounds) {
                 gdi.push_border_rect(

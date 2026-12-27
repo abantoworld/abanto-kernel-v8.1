@@ -20,9 +20,9 @@ use crate::personalize::handle_personalize_click;
 use crate::shell_modes::{WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS};
 use crate::widgets::{
     dispatch_power_action, handle_aep_window_click, handle_apm_click, handle_chrome_click,
-    handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_osk_click,
-    handle_terminal_key, handle_terminal_scroll, launch_explorer_at, launch_icon_action,
-    refresh_adm_state,
+    handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_firefox_click,
+    handle_firefox_key, handle_osk_click, handle_terminal_key, handle_terminal_scroll,
+    launch_explorer_at, launch_icon_action, refresh_adm_state,
 };
 use crate::window::{
     win_mut, win_ref, IconAction, InteractionState, LayoutMode, ResizeEdge, SnapMode, WindowKind,
@@ -351,6 +351,9 @@ pub fn process_input_frame(
                 wm.damage.mark_full();
                 continue;
             }
+            let is_ctrl = (ev.modifiers & 0x11) != 0;
+            let ff_ctrl_f = (is_ctrl && (ev.ascii == b'f' || ev.ascii == b'F' || ev.hid_usage == 0x09))
+                || ev.ascii == 0x06;
             if let Some(fw) = wm.focused_window() {
                 match win_ref(fw).kind {
                     WindowKind::Terminal => handle_terminal_key(
@@ -364,6 +367,10 @@ pub fn process_input_frame(
                         net_sock_cap,
                     ),
                     WindowKind::Chrome => handle_chrome_key(fw, act, net_sock_cap),
+                    WindowKind::Firefox => {
+                        let ff_act = if ff_ctrl_f { KeyAction::Char(b'f') } else { act };
+                        handle_firefox_key(fw, ff_act, is_ctrl || ff_ctrl_f, net_sock_cap);
+                    }
                     _ => {}
                 }
                 if win_ref(fw).active {
@@ -1068,6 +1075,7 @@ fn handle_window_press(
     }
     if r.btn_min().contains(cx, cy) {
         win_mut(slot).minimized = true;
+        wm.damage.mark_dirty(WindowManager::padded_shadow_rect(r));
         return;
     }
 
@@ -1124,9 +1132,8 @@ fn handle_window_press(
         WindowKind::ApmCenter => handle_apm_click(slot, cx, cy, wm, volume, mod_cap, net_sock_cap),
         WindowKind::Chrome => handle_chrome_click(slot, cx, cy, net_sock_cap),
         WindowKind::Keyboard => handle_osk_click(slot, cx, cy, wm, volume, input_cap),
-        WindowKind::Firefox | WindowKind::VideoPlayer => {
-            handle_aep_window_click(slot, cx, cy, volume)
-        }
+        WindowKind::Firefox => handle_firefox_click(slot, cx, cy, net_sock_cap),
+        WindowKind::VideoPlayer => handle_aep_window_click(slot, cx, cy, volume),
         WindowKind::Personalize => handle_personalize_click(slot, wm, cx, cy),
         _ => {}
     }
