@@ -354,6 +354,7 @@ pub fn process_input_frame(
             let is_ctrl = (ev.modifiers & 0x11) != 0;
             let ff_ctrl_f = (is_ctrl && (ev.ascii == b'f' || ev.ascii == b'F' || ev.hid_usage == 0x09))
                 || ev.ascii == 0x06;
+            let ff_ctrl_j = is_ctrl && (ev.ascii == b'j' || ev.ascii == b'J' || ev.hid_usage == 0x0D);
             if let Some(fw) = wm.focused_window() {
                 match win_ref(fw).kind {
                     WindowKind::Terminal => handle_terminal_key(
@@ -368,8 +369,20 @@ pub fn process_input_frame(
                     ),
                     WindowKind::Chrome => handle_chrome_key(fw, act, net_sock_cap),
                     WindowKind::Firefox => {
-                        let ff_act = if ff_ctrl_f { KeyAction::Char(b'f') } else { act };
-                        handle_firefox_key(fw, ff_act, is_ctrl || ff_ctrl_f, net_sock_cap);
+                        let ff_act = if ff_ctrl_f {
+                            KeyAction::Char(b'f')
+                        } else if ff_ctrl_j {
+                            KeyAction::Char(b'j')
+                        } else {
+                            act
+                        };
+                        handle_firefox_key(
+                            fw,
+                            ff_act,
+                            is_ctrl || ff_ctrl_f || ff_ctrl_j,
+                            volume,
+                            net_sock_cap,
+                        );
                     }
                     _ => {}
                 }
@@ -1132,7 +1145,7 @@ fn handle_window_press(
         WindowKind::ApmCenter => handle_apm_click(slot, cx, cy, wm, volume, mod_cap, net_sock_cap),
         WindowKind::Chrome => handle_chrome_click(slot, cx, cy, net_sock_cap),
         WindowKind::Keyboard => handle_osk_click(slot, cx, cy, wm, volume, input_cap),
-        WindowKind::Firefox => handle_firefox_click(slot, cx, cy, net_sock_cap),
+        WindowKind::Firefox => handle_firefox_click(slot, cx, cy, volume, net_sock_cap),
         WindowKind::VideoPlayer => handle_aep_window_click(slot, cx, cy, volume),
         WindowKind::Personalize => handle_personalize_click(slot, wm, cx, cy),
         _ => {}

@@ -11,6 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod browser;
+mod downloads;
 
 use abanto_abi::asutra_ring::AsutraCommandRing;
 use abanto_abi::module_lifecycle::{AepAppFn, AppContext};
@@ -53,11 +54,16 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         }
     }
 
-    // Verify Ctrl+Enter URL autocomplete & static ROM blocklist + DoT config without heap
+    // Verify Ctrl+Enter URL autocomplete, static ROM blocklist, DoT & Download helpers without heap
     let mut ac_buf = [0u8; MAX_URL_LEN];
     let _ac_len = autocomplete_ctrl_enter(b"example", &mut ac_buf);
     let _ = crate::browser::is_blocked_url(b"https://doubleclick.net/ads.js");
     let _dot_req = browser.build_dot_config_request();
+    let mut dl_name = [0u8; crate::downloads::MAX_FILE_NAME];
+    let mut dl_dir = [0u8; crate::downloads::MAX_SAVE_DIR];
+    let _ = crate::downloads::is_downloadable_url(b"https://example.com/release.txt");
+    let _ = crate::downloads::extract_file_name(b"https://example.com/release.txt", &mut dl_name);
+    let _ = crate::downloads::verify_dest_dir(a, crate::downloads::DEFAULT_SAVE_DIR, &mut dl_dir);
     browser.init_home();
 
     a.status_flags = 0x1;
@@ -107,7 +113,7 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         a.status_flags |= 0x4;
         let _ = sys_console_write(
             a.console_cap.handle,
-            b"[AEP:firefox] Madify-inspired zero-heap browser ready (Shield + DoT + Ember + 12 themes).\n",
+            b"[AEP:firefox] Madify zero-heap browser ready (Shield + DoT + Ember + Downloads + 12 themes).\n",
         );
     } else {
         let _ = sys_console_write(

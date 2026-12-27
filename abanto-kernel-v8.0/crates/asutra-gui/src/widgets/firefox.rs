@@ -13,12 +13,16 @@ use abanto_abi::net_socket::{NetIpAddr, NetProto, NetSocketOp, NetSocketRequest}
 use abanto_abi::syscall::sys_net_send;
 
 use crate::compositor::GpuCanvas;
-use crate::core::{find_bytes, trim_ascii, LineFmt};
+use crate::core::{find_bytes, trim_ascii, GuiVfsClient, LineFmt};
 use crate::font8x8::measure_text_px;
 use crate::input::KeyAction;
 use crate::layout::Rect;
 use crate::personalize::personalize_ref;
 use crate::surface_grant::composite_aep_surface_badge;
+use crate::widgets::firefox_dl::{
+    ff_is_downloadable_url, handle_downloads_click, handle_downloads_key, render_downloads_drawer,
+    start_firefox_download, FirefoxDownloads,
+};
 use crate::widgets::{split_url_host_path, CHROME_NET_SCRATCH};
 use crate::window::{win_mut, win_ref, Window, WindowKind, WindowManager, MAX_WINDOWS};
 
@@ -335,6 +339,7 @@ pub struct FirefoxState {
     pub find_open: bool,
     pub find_query: [u8; FF_MAX_FIND],
     pub find_len: u8,
+    pub downloads: FirefoxDownloads,
 }
 
 impl FirefoxState {
@@ -353,12 +358,14 @@ impl FirefoxState {
             find_open: false,
             find_query: [0; FF_MAX_FIND],
             find_len: 0,
+            downloads: FirefoxDownloads::new(),
         }
     }
 
     pub fn ensure_init(&mut self) {
         if !self.initialized {
             self.initialized = true;
+            self.downloads.ensure_init();
             self.load_home(0, false);
             self.active_tab = 0;
         }
@@ -445,7 +452,7 @@ impl FirefoxState {
     }
 
     pub fn arena_bytes(&self) -> usize {
-        let mut sum = 192usize;
+        let mut sum = 192usize + self.downloads.arena_bytes();
         for t in &self.tabs {
             sum += t.active_bytes();
         }
@@ -478,7 +485,14 @@ impl FirefoxState {
         hits
     }
 
-    pub fn navigate(&mut self, win_slot: usize, raw_url: &[u8], ctrl_enter: bool, net_sock_cap: Option<u64>) {
+    pub fn navigate(
+        &mut self,
+        win_slot: usize,
+        raw_url: &[u8],
+        ctrl_enter: bool,
+        volume: &mut GuiVfsClient,
+        net_sock_cap: Option<u64>,
+    ) {
         self.ensure_init();
         let mut full = [0u8; FF_MAX_URL];
         let flen = ff_autocomplete_url(raw_url, ctrl_enter, &mut full);
@@ -493,6 +507,12 @@ impl FirefoxState {
             let is_ember = self.tabs[self.active_tab].ember;
             self.load_home(self.active_tab, is_ember);
             win_mut(win_slot).set_status(b"Living Crater Home | Zero-Heap Privacy Mode");
+            return;
+        }
+
+        // Auto-trigger built-in Download Manager for downloadable file links
+        if ff_is_downloadable_url(url) {
+            start_firefox_download(self, win_slot, url, volume, net_sock_cap);
             return;
         }
 
@@ -650,13 +670,33 @@ pub fn tick_firefox_ember_1hz(wm: &mut WindowManager) {
     }
 }
 
-pub fn handle_firefox_key(win_slot: usize, action: KeyAction, is_ctrl: bool, net_sock_cap: Option<u64>) {
+pub fn handle_firefox_key(
+    win_slot: usize,
+    action: KeyAction,
+    is_ctrl: bool,
+    volume: &mut GuiVfsClient,
+    net_sock_cap: Option<u64>,
+) {
     let ff = ff_mut();
+    if is_ctrl && matches!(action, KeyAction::Char(b'j') | KeyAction::Char(b'J')) {
+        ff.downloads.open = !ff.downloads.open;
+        if ff.downloads.open {
+            ff.url_focused = false;
+            ff.find_open = false;
+        } else {
+            ff.downloads.dir_focused = false;
+        }
+        return;
+    }
     if is_ctrl && matches!(action, KeyAction::Char(b'f') | KeyAction::Char(b'F')) {
         ff.find_open = !ff.find_open;
         if ff.find_open {
             ff.url_focused = false;
+            ff.downloads.dir_focused = false;
         }
+        return;
+    }
+    if handle_downloads_key(win_slot, action, volume) {
         return;
     }
     if ff.find_open {
@@ -699,13 +739,19 @@ pub fn handle_firefox_key(win_slot: usize, action: KeyAction, is_ctrl: bool, net
             let mut tmp = [0u8; FF_MAX_URL];
             let n = ff.url_len as usize;
             tmp[..n].copy_from_slice(&ff.url_input[..n]);
-            ff.navigate(win_slot, &tmp[..n], is_ctrl, net_sock_cap);
+            ff.navigate(win_slot, &tmp[..n], is_ctrl, volume, net_sock_cap);
         }
         _ => {}
     }
 }
 
-pub fn handle_firefox_click(win_slot: usize, cx: i32, cy: i32, net_sock_cap: Option<u64>) {
+pub fn handle_firefox_click(
+    win_slot: usize,
+    cx: i32,
+    cy: i32,
+    volume: &mut GuiVfsClient,
+    net_sock_cap: Option<u64>,
+) {
     let r = win_ref(win_slot).rect;
     let body = Rect {
         x: r.x + 6,
@@ -759,34 +805,44 @@ pub fn handle_firefox_click(win_slot: usize, cx: i32, cy: i32, net_sock_cap: Opt
         }
     }
 
-    // Toolbar row 1: URL + Shield + GO
+    // Toolbar row 1: URL + Shield + SAVE + GO
     let row1_y = body.y + 30;
-    let url_r = Rect { x: body.x + 6, y: row1_y, w: (body.w - 148).max(100), h: 22 };
     let go_r = Rect { x: body.x + body.w - 38, y: row1_y, w: 32, h: 22 };
-    let shield_r = Rect { x: go_r.x - 98, y: row1_y, w: 94, h: 22 };
+    let save_r = Rect { x: go_r.x - 46, y: row1_y, w: 42, h: 22 };
+    let shield_r = Rect { x: save_r.x - 88, y: row1_y, w: 84, h: 22 };
+    let url_r = Rect { x: body.x + 6, y: row1_y, w: (shield_r.x - (body.x + 12)).max(80), h: 22 };
     if url_r.contains(cx, cy) {
         ff.url_focused = true;
         ff.find_open = false;
+        ff.downloads.dir_focused = false;
         return;
     }
     if shield_r.contains(cx, cy) {
-        ff.navigate(win_slot, b"https://doubleclick.net/test", false, net_sock_cap);
+        ff.navigate(win_slot, b"https://doubleclick.net/test", false, volume, net_sock_cap);
+        return;
+    }
+    if save_r.contains(cx, cy) {
+        let mut tmp = [0u8; FF_MAX_URL];
+        let n = ff.url_len as usize;
+        tmp[..n].copy_from_slice(&ff.url_input[..n]);
+        start_firefox_download(ff, win_slot, &tmp[..n], volume, net_sock_cap);
         return;
     }
     if go_r.contains(cx, cy) {
         let mut tmp = [0u8; FF_MAX_URL];
         let n = ff.url_len as usize;
         tmp[..n].copy_from_slice(&ff.url_input[..n]);
-        ff.navigate(win_slot, &tmp[..n], false, net_sock_cap);
+        ff.navigate(win_slot, &tmp[..n], false, volume, net_sock_cap);
         return;
     }
 
-    // Toolbar row 2: Fire Meter + DNS + DARKEN + Theme + Find
+    // Toolbar row 2: Fire Meter + DNS + DARKEN + Theme + Find + [DL]
     let row2_y = body.y + 56;
-    let dns_r = Rect { x: body.x + 116, y: row2_y, w: 66, h: 20 };
-    let dark_r = Rect { x: body.x + 186, y: row2_y, w: 58, h: 20 };
-    let theme_r = Rect { x: body.x + 248, y: row2_y, w: 92, h: 20 };
-    let find_r = Rect { x: body.x + 344, y: row2_y, w: 46, h: 20 };
+    let dns_r = Rect { x: body.x + 104, y: row2_y, w: 56, h: 20 };
+    let dark_r = Rect { x: body.x + 164, y: row2_y, w: 52, h: 20 };
+    let theme_r = Rect { x: body.x + 220, y: row2_y, w: 78, h: 20 };
+    let find_r = Rect { x: body.x + 302, y: row2_y, w: 42, h: 20 };
+    let dl_r = Rect { x: body.x + 348, y: row2_y, w: 58, h: 20 };
     if dns_r.contains(cx, cy) {
         ff.cycle_dns(win_slot, net_sock_cap);
         return;
@@ -812,6 +868,17 @@ pub fn handle_firefox_click(win_slot: usize, cx: i32, cy: i32, net_sock_cap: Opt
         ff.find_open = !ff.find_open;
         if ff.find_open {
             ff.url_focused = false;
+            ff.downloads.dir_focused = false;
+        }
+        return;
+    }
+    if dl_r.contains(cx, cy) {
+        ff.downloads.open = !ff.downloads.open;
+        if ff.downloads.open {
+            ff.url_focused = false;
+            ff.find_open = false;
+        } else {
+            ff.downloads.dir_focused = false;
         }
         return;
     }
@@ -827,29 +894,45 @@ pub fn handle_firefox_click(win_slot: usize, cx: i32, cy: i32, net_sock_cap: Opt
     } else {
         body.y + 82
     };
+    let page_h = (body.y + body.h - page_y - 20).max(70);
 
-    // Living Crater home page interactive pills
+    // Downloads drawer panel consumes clicks when open
+    if handle_downloads_click(win_slot, cx, cy, body, page_y, page_h, volume) {
+        return;
+    }
+
+    // Living Crater home page interactive pills + downloadable sample links
     if ff.tabs[ff.active_tab].is_home {
         let by = page_y + 72;
         let b0 = Rect { x: body.x + 20, y: by, w: 108, h: 24 };
         let b1 = Rect { x: body.x + 136, y: by, w: 108, h: 24 };
         let b2 = Rect { x: body.x + 252, y: by, w: 120, h: 24 };
+        let d0 = Rect { x: body.x + 20, y: by + 84, w: 112, h: 20 };
+        let d1 = Rect { x: body.x + 140, y: by + 84, w: 112, h: 20 };
+        let d2 = Rect { x: body.x + 260, y: by + 84, w: 104, h: 20 };
         let theme_pill = Rect { x: body.x + 20, y: by + 56, w: 224, h: 22 };
         if b0.contains(cx, cy) {
-            ff.navigate(win_slot, b"https://example.com/", false, net_sock_cap);
+            ff.navigate(win_slot, b"https://example.com/", false, volume, net_sock_cap);
         } else if b1.contains(cx, cy) {
-            ff.navigate(win_slot, b"https://google.com/", false, net_sock_cap);
+            ff.navigate(win_slot, b"https://google.com/", false, volume, net_sock_cap);
         } else if b2.contains(cx, cy) {
-            ff.navigate(win_slot, b"abanto://docs", false, net_sock_cap);
+            ff.navigate(win_slot, b"abanto://docs", false, volume, net_sock_cap);
         } else if theme_pill.contains(cx, cy) {
             ff.theme_idx = (ff.theme_idx + 1) % (FF_THEMES.len() as u8);
             let mut sf = LineFmt::new();
             sf.push_str("Theme: ");
             sf.push_bytes(ff.theme().name);
             win_mut(win_slot).set_status(sf.as_bytes());
+        } else if d0.contains(cx, cy) {
+            ff.navigate(win_slot, b"https://example.com/release.txt", false, volume, net_sock_cap);
+        } else if d1.contains(cx, cy) {
+            ff.navigate(win_slot, b"https://example.com/config.json", false, volume, net_sock_cap);
+        } else if d2.contains(cx, cy) {
+            ff.navigate(win_slot, b"abanto://docs/notes.xml", false, volume, net_sock_cap);
         }
     }
     ff.url_focused = false;
+    ff.downloads.dir_focused = false;
 }
 
 pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
@@ -913,9 +996,12 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
     canvas.panel(body.x + body.w - 30, tab_y, 24, 22, 0xFF9A_3412, 0xFFFB_BF24, 0, 4, 245);
     canvas.text(body.x + body.w - 22, tab_y + 7, 0xFFFE_F3C7, 1, b"E");
 
-    // 2. Toolbar row 1: URL bar + Shield + GO
+    // 2. Toolbar row 1: URL bar + Shield + SAVE + GO
     let row1_y = body.y + 30;
-    let url_w = (body.w - 148).max(100);
+    let go_x = body.x + body.w - 38;
+    let save_x = go_x - 46;
+    let shield_x = save_x - 88;
+    let url_w = (shield_x - (body.x + 12)).max(80);
     canvas.panel(
         body.x + 6,
         row1_y,
@@ -930,16 +1016,14 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
     let ubytes = &ff.url_input[..(ff.url_len as usize).min(FF_MAX_URL)];
     canvas.text_fit(body.x + 12, row1_y + 7, url_w - 14, fg, 1, ubytes);
 
-    let go_x = body.x + body.w - 38;
-    let shield_x = go_x - 98;
     let mut sh = LineFmt::new();
-    sh.push_str("SHIELD:");
+    sh.push_str("SHLD:");
     sh.push_u64(ff.blocked_count as u64);
     sh.push_str(" BLK");
     canvas.panel(
         shield_x,
         row1_y,
-        94,
+        84,
         22,
         if ff.blocked_count > 0 { 0xFF7C_2D12 } else { 0xFF06_4E3B },
         if ff.blocked_count > 0 { 0xFFFB_923C } else { 0xFF34_D399 },
@@ -947,29 +1031,31 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
         4,
         242,
     );
-    canvas.text_fit(shield_x + 6, row1_y + 7, 84, 0xFFF8_FAFC, 1, sh.as_bytes());
+    canvas.text_fit(shield_x + 5, row1_y + 7, 74, 0xFFF8_FAFC, 1, sh.as_bytes());
+    canvas.panel(save_x, row1_y, 42, 22, 0xFF0C_4A6E, 0xFF38_BDF8, 0, 4, 244);
+    canvas.text(save_x + 5, row1_y + 7, 0xFFE0_F2FE, 1, b"SAVE");
     canvas.panel(go_x, row1_y, 32, 22, th.accent, th.accent, 0, 4, 245);
     canvas.text(go_x + 9, row1_y + 7, 0xFF0F_172A, 1, b"GO");
 
-    // 3. Toolbar row 2: Fire Meter + DNS pill + DARKEN + Theme + Find
+    // 3. Toolbar row 2: Fire Meter + DNS pill + DARKEN + Theme + Find + [DL]
     let row2_y = body.y + 56;
     let kib = ff.arena_kib();
-    canvas.panel(body.x + 6, row2_y, 106, 20, bg, 0xFFFB_923C, 0, 4, 245);
-    let meter_w = ((kib.min(8) * 102) / 8).max(12) as i32;
+    canvas.panel(body.x + 6, row2_y, 94, 20, bg, 0xFFFB_923C, 0, 4, 245);
+    let meter_w = ((kib.min(8) * 90) / 8).max(12) as i32;
     canvas.panel(body.x + 8, row2_y + 2, meter_w, 16, 0xFF9A_3412, 0xFFEA_580C, 0, 3, 210);
     let mut fm = LineFmt::new();
-    fm.push_str("FIRE: ");
+    fm.push_str("FIRE:");
     fm.push_u64(kib as u64);
-    fm.push_str(" KiB");
-    canvas.text_fit(body.x + 12, row2_y + 6, 94, 0xFFFE_F3C7, 1, fm.as_bytes());
+    fm.push_str("K");
+    canvas.text_fit(body.x + 12, row2_y + 6, 82, 0xFFFE_F3C7, 1, fm.as_bytes());
 
-    canvas.panel(body.x + 116, row2_y, 66, 20, 0xFF0C_4A6E, 0xFF38_BDF8, 0, 4, 242);
-    canvas.text_fit(body.x + 122, row2_y + 6, 56, 0xFFE0_F2FE, 1, ff.dns.short_label());
+    canvas.panel(body.x + 104, row2_y, 56, 20, 0xFF0C_4A6E, 0xFF38_BDF8, 0, 4, 242);
+    canvas.text_fit(body.x + 108, row2_y + 6, 48, 0xFFE0_F2FE, 1, ff.dns.short_label());
 
     canvas.panel(
-        body.x + 186,
+        body.x + 164,
         row2_y,
-        58,
+        52,
         20,
         if ff.darken { th.accent } else { surf },
         th.border,
@@ -977,15 +1063,15 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
         4,
         242,
     );
-    canvas.text(body.x + 194, row2_y + 6, if ff.darken { 0xFF0F_172A } else { fg }, 1, b"DARKEN");
+    canvas.text_fit(body.x + 168, row2_y + 6, 44, if ff.darken { 0xFF0F_172A } else { fg }, 1, b"DARK");
 
-    canvas.panel(body.x + 248, row2_y, 92, 20, surf, th.accent, 0, 4, 242);
-    canvas.text_fit(body.x + 254, row2_y + 6, 82, fg, 1, th.name);
+    canvas.panel(body.x + 220, row2_y, 78, 20, surf, th.accent, 0, 4, 242);
+    canvas.text_fit(body.x + 225, row2_y + 6, 68, fg, 1, th.name);
 
     canvas.panel(
-        body.x + 344,
+        body.x + 302,
         row2_y,
-        46,
+        42,
         20,
         if ff.find_open { th.accent } else { surf },
         th.border,
@@ -993,9 +1079,38 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
         4,
         242,
     );
-    canvas.text(body.x + 353, row2_y + 6, if ff.find_open { 0xFF0F_172A } else { fg }, 1, b"FIND");
+    canvas.text(body.x + 307, row2_y + 6, if ff.find_open { 0xFF0F_172A } else { fg }, 1, b"FIND");
 
-    canvas.text_fit(body.x + 396, row2_y + 6, (body.w - 404).max(40), muted, 1, b"DoT:853");
+    let dl_cnt = ff.downloads.active_dl_count();
+    let dl_used = ff.downloads.used_count();
+    let mut dl_lbl = LineFmt::new();
+    dl_lbl.push_str("[DL]");
+    if dl_cnt > 0 || dl_used > 0 {
+        dl_lbl.push_u64(dl_used as u64);
+    }
+    canvas.panel(
+        body.x + 348,
+        row2_y,
+        58,
+        20,
+        if ff.downloads.open || dl_cnt > 0 { 0xFF06_5F46 } else { surf },
+        if ff.downloads.open || dl_cnt > 0 { 0xFF34_D399 } else { th.border },
+        0,
+        4,
+        242,
+    );
+    canvas.text_fit(
+        body.x + 354,
+        row2_y + 6,
+        48,
+        if ff.downloads.open || dl_cnt > 0 { 0xFFEC_FDF5 } else { fg },
+        1,
+        dl_lbl.as_bytes(),
+    );
+
+    if body.w >= 472 {
+        canvas.text_fit(body.x + 412, row2_y + 6, (body.w - 418).max(40), muted, 1, b"DoT:853");
+    }
 
     // 4. Optional Ctrl+F Find Bar
     let page_y = if ff.find_open {
@@ -1074,6 +1189,12 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
                 1,
                 tp.as_bytes(),
             );
+            canvas.panel(body.x + 20, by + 84, 112, 20, 0xFF0C_4A6E, 0xFF38_BDF8, 0, 4, 244);
+            canvas.text(body.x + 28, by + 90, 0xFFE0_F2FE, 1, b"release.txt");
+            canvas.panel(body.x + 140, by + 84, 112, 20, 0xFF0C_4A6E, 0xFF38_BDF8, 0, 4, 244);
+            canvas.text(body.x + 148, by + 90, 0xFFE0_F2FE, 1, b"config.json");
+            canvas.panel(body.x + 260, by + 84, 104, 20, 0xFF0C_4A6E, 0xFF38_BDF8, 0, 4, 244);
+            canvas.text(body.x + 268, by + 90, 0xFFE0_F2FE, 1, b"notes.xml");
         } else {
             let fq = &ff.find_query[..(ff.find_len as usize).min(FF_MAX_FIND)];
             let lc = (active_tab.line_count as usize).min(FF_MAX_LINES);
@@ -1099,6 +1220,10 @@ pub fn render_madify_firefox_body(canvas: &GpuCanvas, win: &Window, body: Rect) 
                 canvas.text_fit(body.x + 18, ly, body.w - 36, col, 1, ln);
             }
         }
+    }
+
+    if ff.downloads.open {
+        render_downloads_drawer(canvas, ff, th, body, page_y, page_h, bg, surf, fg, muted);
     }
 
     composite_aep_surface_badge(canvas, win, body, personalize_ref().theme.accent);

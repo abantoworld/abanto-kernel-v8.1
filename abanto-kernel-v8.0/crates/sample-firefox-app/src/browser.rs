@@ -13,6 +13,8 @@ use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
 use abanto_abi::net_socket::{NetIpAddr, NetProto, NetSocketOp, NetSocketRequest};
 use abanto_abi::syscall::sys_gpu_submit;
 
+use crate::downloads::{build_download_request, DownloadManager};
+
 pub const MAX_TABS: usize = 4;
 pub const MAX_URL_LEN: usize = 96;
 pub const MAX_TITLE_LEN: usize = 24;
@@ -394,6 +396,7 @@ pub struct MadifyBrowser {
     pub find_matches: u16,
     pub url_input: [u8; MAX_URL_LEN],
     pub url_len: u8,
+    pub downloads: DownloadManager,
 }
 
 impl MadifyBrowser {
@@ -411,12 +414,14 @@ impl MadifyBrowser {
             find_matches: 0,
             url_input: [0; MAX_URL_LEN],
             url_len: 0,
+            downloads: DownloadManager::new(),
         }
     }
 
     pub fn init_home(&mut self) {
         self.tabs[0] = BrowserTab::EMPTY;
         self.active_tab = 0;
+        self.downloads.init_defaults();
         self.load_home_into_slot(0, false);
     }
 
@@ -494,7 +499,10 @@ impl MadifyBrowser {
 
     /// Live Fire Meter reading of active static arena memory usage in bytes.
     pub fn arena_used_bytes(&self) -> usize {
-        let mut total = core::mem::size_of::<DnsProvider>() + core::mem::size_of::<ThemeId>() + 128;
+        let mut total = core::mem::size_of::<DnsProvider>()
+            + core::mem::size_of::<ThemeId>()
+            + 128
+            + self.downloads.arena_used_bytes();
         for t in &self.tabs {
             total += t.active_bytes();
         }
@@ -547,6 +555,24 @@ impl MadifyBrowser {
         req.set_host(raw_url);
         req.set_path(b"/");
         Ok(req)
+    }
+
+    /// Blocks tracker URLs before enqueuing a download and building a `NetSocketRequest`.
+    pub fn start_download(
+        &mut self,
+        raw_url: &[u8],
+        estimated_bytes: u32,
+    ) -> Result<(usize, NetSocketRequest), &'static [u8]> {
+        if let Some(pat) = is_blocked_url(raw_url) {
+            self.blocked_count = self.blocked_count.saturating_add(1);
+            return Err(pat);
+        }
+        let slot = self
+            .downloads
+            .enqueue(raw_url, estimated_bytes)
+            .ok_or(b"Download queue full (6/6)".as_slice())?;
+        let req = build_download_request(raw_url, self.dns.ipv4());
+        Ok((slot, req))
     }
 
     pub fn cycle_theme(&mut self) -> ThemeId {
@@ -626,6 +652,8 @@ impl MadifyBrowser {
             ));
         }
         let _ = sys_gpu_submit(ring_cap_handle);
+        self.downloads
+            .render_drawer_to_ring(ring, ring_cap_handle, x, y, w, pal.accent);
     }
 
     pub fn wipe_all_ember_tabs(&mut self) {

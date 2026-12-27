@@ -4,6 +4,7 @@ pub mod apm;
 pub mod chrome;
 pub mod explorer;
 pub mod firefox;
+pub mod firefox_dl;
 pub mod osk;
 pub mod terminal;
 
@@ -11,6 +12,7 @@ pub use apm::*;
 pub use chrome::*;
 pub use explorer::*;
 pub use firefox::*;
+pub use firefox_dl::*;
 pub use osk::*;
 pub use terminal::*;
 

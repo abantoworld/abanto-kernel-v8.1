@@ -54,7 +54,7 @@ use crate::layout::Rect;
 use crate::personalize::personalize_ref;
 use crate::renderer::compose_frame;
 use crate::surface_grant::surface_grants_mut;
-use crate::widgets::{refresh_adm_state, tick_firefox_ember_1hz};
+use crate::widgets::{refresh_adm_state, tick_firefox_downloads, tick_firefox_ember_1hz};
 use crate::window::{win_ref, WindowKind, WindowManager};
 
 #[panic_handler]
@@ -184,6 +184,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut prev_cursor_shape: u32 = 0;
     let mut prev_hover_target: u32 = 0;
     let mut prev_clock_sec: u64 = u64::MAX;
+    let mut prev_dl_tick: u64 = u64::MAX;
     let mut force_full_redraw = true;
     let mut loop_idx: u64 = 0;
     let mut frame_idx: u64 = 0;
@@ -306,6 +307,11 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             prev_clock_sec = clock_sec;
             wm.damage.mark_dirty(wm.topbar_clock_rect());
             tick_firefox_ember_1hz(wm);
+        }
+        let dl_tick = clock_ticks / 24;
+        if wm.dragging_win.is_none() && dl_tick != prev_dl_tick {
+            prev_dl_tick = dl_tick;
+            tick_firefox_downloads(wm, &mut volume);
         }
 
         // Strict dirty-only rendering: zero scene redraws when idle
