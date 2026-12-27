@@ -552,6 +552,7 @@ pub fn process_pointer_pulse(
                         clock_ticks,
                         volume,
                         mod_cap,
+                        power_cap,
                         net_sock_cap,
                         input_cap,
                     );
@@ -1080,6 +1081,7 @@ fn handle_window_press(
     clock_ticks: u64,
     volume: &mut GuiVfsClient,
     mod_cap: Option<u64>,
+    power_cap: Option<u64>,
     net_sock_cap: Option<u64>,
     input_cap: Option<u64>,
 ) {
