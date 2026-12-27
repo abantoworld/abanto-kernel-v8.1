@@ -436,25 +436,34 @@ pub fn resolve_and_copy_adm_binary(
     let hhdm = hhdm_offset();
 
     if req.bytes_ptr != 0 && req.bytes_len > 0 {
+        const MAX_USER_PKG_BYTES: usize = 16 * 1024 * 1024;
         let len = req.bytes_len as usize;
-        if len < AdmModuleHeader::SIZE || len > 1024 * 1024 || req.bytes_ptr >= 0x0000_8000_0000_0000 {
+        let end_va = req.bytes_ptr.checked_add(len as u64).unwrap_or(u64::MAX);
+        if len < AdmModuleHeader::SIZE
+            || len > MAX_USER_PKG_BYTES
+            || req.bytes_ptr >= 0x0000_8000_0000_0000
+            || end_va > 0x0000_8000_0000_0000
+        {
             return Err("Invalid user package buffer pointer/size");
         }
         let pages = (len + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
         let phys = alloc_contiguous_frames(pages).ok_or("OOM staging package binary")?;
         let dst = (hhdm + phys) as *mut u8;
-        for i in 0..len {
-            let va = req.bytes_ptr.checked_add(i as u64).ok_or("VA overflow")?;
+        let mut copied = 0usize;
+        while copied < len {
+            let va = req.bytes_ptr + (copied as u64);
             let Some(paddr) = caller_space.translate(va) else {
                 for p in 0..pages {
                     free_frame(phys + (p * PAGE_SIZE_4K) as u64);
                 }
                 return Err("Unmapped user package buffer page");
             };
+            let page_off = (va as usize) & (PAGE_SIZE_4K - 1);
+            let chunk = (PAGE_SIZE_4K - page_off).min(len - copied);
             unsafe {
-                let b = core::ptr::read_volatile((hhdm + paddr) as *const u8);
-                core::ptr::write_volatile(dst.add(i), b);
+                core::ptr::copy_nonoverlapping((hhdm + paddr) as *const u8, dst.add(copied), chunk);
             }
+            copied += chunk;
         }
         return Ok((phys, len, pages));
     }

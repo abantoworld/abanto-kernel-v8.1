@@ -28,7 +28,7 @@ pub const MAX_CATALOG_MODULES: usize = 32;
 
 /// Canonical Ring-3 virtual addresses inside each isolated `.adm` driver CR3.
 pub const ADM_MODULE_BASE_VA: u64 = 0x0000_0000_0200_0000;
-pub const ADM_RETURN_STUB_VA: u64 = 0x0000_0000_0280_0000;
+pub const ADM_RETURN_STUB_VA: u64 = 0x0000_0077_0000_0000;
 pub const ADM_CONTEXT_VA: u64 = 0x0000_0018_0000_0000;
 pub const ADM_MMIO_VA: u64 = 0x0000_0050_0000_0000;
 pub const ADM_DMA_VA: u64 = 0x0000_0060_0000_0000;
@@ -69,7 +69,7 @@ pub const DEFAULT_AFS24_PART_SECTORS: u64 = 260_063;
 /// Canonical Ring-3 virtual addresses inside each isolated `.aep` user application CR3.
 /// Note: `.aep` sandboxes NEVER map MMIO/DMA/IRQ physical addresses.
 pub const AEP_APP_BASE_VA: u64 = 0x0000_0000_0300_0000;
-pub const AEP_RETURN_STUB_VA: u64 = 0x0000_0000_0380_0000;
+pub const AEP_RETURN_STUB_VA: u64 = 0x0000_0079_0000_0000;
 pub const AEP_CONTEXT_VA: u64 = 0x0000_0019_0000_0000;
 pub const AEP_GPU_RING_VA: u64 = 0x0000_0020_0000_0000;
 pub const AEP_HEAP_VA: u64 = 0x0000_0028_0000_0000;

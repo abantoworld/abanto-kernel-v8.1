@@ -26,19 +26,13 @@ const E820_ENTRIES_ADDR: usize = 0x5000;
 const VBE_INFO_ADDR: usize = 0x4FC0;
 const MANIFEST_ADDR: usize = 0x7E00;
 
-const KERNEL_LOAD_PHYS: u64 = 0x0020_0000;
-const OS_LOAD_PHYS: u64 = 0x0080_0000;
-const GUI_LOAD_PHYS: u64 = 0x00A0_0000;
-const ADM_V1_LOAD_PHYS: u64 = 0x00C0_0000;
-const ADM_V2_LOAD_PHYS: u64 = 0x00D0_0000;
-const AEP_VIDEO_LOAD_PHYS: u64 = 0x00E0_0000;
-const AEP_FIREFOX_LOAD_PHYS: u64 = 0x00F0_0000;
-const ADM_ABANTOFS_LOAD_PHYS: u64 = 0x0100_0000;
-const ADM_ABANTOFS_V25_LOAD_PHYS: u64 = 0x0120_0000;
-const ADM_ATA_AHCI_LOAD_PHYS: u64 = 0x0130_0000;
-const ADM_NETSTACK_LOAD_PHYS: u64 = 0x0140_0000;
-const ADM_ASUTRA_GPU_LOAD_PHYS: u64 = 0x0150_0000;
-const BUMP_START_PHYS: u64 = 0x0160_0000;
+const BLOB_PHYS_ADDRS_ADDR: usize = 0x7F00; // 12 x u32 dynamic loaded physical bases
+const DYNAMIC_BUMP_ADDR: usize = 0x7F30;    // u32 64 KiB-aligned bump allocator start after blobs
+
+#[inline]
+fn loaded_blob_phys(idx: usize) -> u64 {
+    unsafe { core::ptr::read_volatile((BLOB_PHYS_ADDRS_ADDR + idx * 4) as *const u32) as u64 }
+}
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -288,65 +282,30 @@ _stage2_start:
     mov ah, 0x42
     int 0x13
 
-    # 4. Load kernel (0x0020_0000), OS (0x0080_0000), GUI (0x00A0_0000), ADM (0x00C0/0x00D0), AEP (0x00E0/0x00F0)
-    mov esi, dword ptr [0x7E10]
-    mov ecx, dword ptr [0x7E18]
+    # 4. Dynamically pack all 12 manifest blobs back-to-back from 0x0020_0000 (4 KiB aligned),
+    #    recording each u32 physical base in [0x7F00..0x7F2C] and post-blob bump_start in [0x7F30].
     mov edi, 0x00200000
+    mov word ptr [0x0524], 0x7E10
+    mov word ptr [0x0526], 0x7F00
+    mov word ptr [0x0528], 12
+.Lload_manifest_loop:
+    add edi, 4095
+    and edi, 0xFFFFF000
+    mov bx, word ptr [0x0526]
+    mov dword ptr [bx], edi
+    add bx, 4
+    mov word ptr [0x0526], bx
+    mov bx, word ptr [0x0524]
+    mov esi, dword ptr [bx]
+    mov ecx, dword ptr [bx + 8]
+    add bx, 16
+    mov word ptr [0x0524], bx
     call load_blob_16
-
-    mov esi, dword ptr [0x7E20]
-    mov ecx, dword ptr [0x7E28]
-    mov edi, 0x00800000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E30]
-    mov ecx, dword ptr [0x7E38]
-    mov edi, 0x00A00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E40]
-    mov ecx, dword ptr [0x7E48]
-    mov edi, 0x00C00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E50]
-    mov ecx, dword ptr [0x7E58]
-    mov edi, 0x00D00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E60]
-    mov ecx, dword ptr [0x7E68]
-    mov edi, 0x00E00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E70]
-    mov ecx, dword ptr [0x7E78]
-    mov edi, 0x00F00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E80]
-    mov ecx, dword ptr [0x7E88]
-    mov edi, 0x01000000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E90]
-    mov ecx, dword ptr [0x7E98]
-    mov edi, 0x01200000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7EA0]
-    mov ecx, dword ptr [0x7EA8]
-    mov edi, 0x01300000
-    call load_blob_16
-    mov esi, dword ptr [0x7EB0]
-    mov ecx, dword ptr [0x7EB8]
-    mov edi, 0x01400000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7EC0]
-    mov ecx, dword ptr [0x7EC8]
-    mov edi, 0x01500000
-    call load_blob_16
+    dec word ptr [0x0528]
+    jnz .Lload_manifest_loop
+    add edi, 65535
+    and edi, 0xFFFF0000
+    mov dword ptr [0x7F30], edi
 
     # 5. Transition permanently to 32-bit PM -> build 4-level HHDM page tables -> 64-bit LM
     cli
@@ -1274,7 +1233,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
 
     let raw_kernel = unsafe {
         core::slice::from_raw_parts(
-            KERNEL_LOAD_PHYS as *const u8,
+            loaded_blob_phys(0) as *const u8,
             manifest.kernel_bytes as usize,
         )
     };
@@ -1300,8 +1259,9 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     serial_hex(khdr.checksum);
     serial_str("\n");
 
+    let bump_start = unsafe { core::ptr::read_volatile(DYNAMIC_BUMP_ADDR as *const u32) as u64 }.max(0x0020_0000);
     let mut alloc = BumpAlloc {
-        next_phys: BUMP_START_PHYS,
+        next_phys: bump_start,
     };
 
     let virt_min = ABANTO_KERNEL_BASE_VA;
@@ -1411,7 +1371,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     let os_cmd = alloc.alloc_str(b"role=abanto-os tier=3,5 ext=aos");
     let os_file = alloc.alloc_bytes(LimineFile {
         revision: 0,
-        address: (HHDM_BASE + OS_LOAD_PHYS) as *const u8,
+        address: (HHDM_BASE + loaded_blob_phys(1)) as *const u8,
         size: manifest.os_bytes,
         path: (HHDM_BASE + os_path as u64) as *const u8,
         cmdline: (HHDM_BASE + os_cmd as u64) as *const u8,
@@ -1430,7 +1390,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     let gui_cmd = alloc.alloc_str(b"role=asutra-gui tier=6 ext=aui");
     let gui_file = alloc.alloc_bytes(LimineFile {
         revision: 0,
-        address: (HHDM_BASE + GUI_LOAD_PHYS) as *const u8,
+        address: (HHDM_BASE + loaded_blob_phys(2)) as *const u8,
         size: manifest.gui_bytes,
         path: (HHDM_BASE + gui_path as u64) as *const u8,
         cmdline: (HHDM_BASE + gui_cmd as u64) as *const u8,
@@ -1457,7 +1417,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_V1_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(3)) as *const u8,
             size: manifest.adm_v1_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1480,7 +1440,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_V2_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(4)) as *const u8,
             size: manifest.adm_v2_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1503,7 +1463,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=aep-catalog ext=aep");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + AEP_VIDEO_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(5)) as *const u8,
             size: manifest.aep_video_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1526,7 +1486,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=aep-catalog ext=aep");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + AEP_FIREFOX_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(6)) as *const u8,
             size: manifest.aep_firefox_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1549,7 +1509,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_ABANTOFS_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(7)) as *const u8,
             size: manifest.adm_abantofs_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1572,7 +1532,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_ABANTOFS_V25_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(8)) as *const u8,
             size: manifest.adm_abantofs_v25_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1595,7 +1555,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_ATA_AHCI_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(9)) as *const u8,
             size: manifest.adm_ata_ahci_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1618,7 +1578,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_NETSTACK_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(10)) as *const u8,
             size: manifest.adm_netstack_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
@@ -1641,7 +1601,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
         let f = alloc.alloc_bytes(LimineFile {
             revision: 0,
-            address: (HHDM_BASE + ADM_ASUTRA_GPU_LOAD_PHYS) as *const u8,
+            address: (HHDM_BASE + loaded_blob_phys(11)) as *const u8,
             size: manifest.adm_asutra_gpu_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
