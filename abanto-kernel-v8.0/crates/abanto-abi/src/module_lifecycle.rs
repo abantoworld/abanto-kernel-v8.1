@@ -57,14 +57,152 @@ pub const ADM_ID_USB_XHCI_HID: u16 = 214;
 /// Reserved module_id for the unified hybrid input driver (`hybrid_input.adm`).
 pub const ADM_ID_HYBRID_INPUT: u16 = 215;
 
+/// Default auto-assign / canonical IDs for storage setup driver and installer app.
+pub const ADM_ID_DISK_SETUP: u16 = 0;
+pub const AEP_ID_SETUP: u16 = 0;
+
 /// Power management modes passed to `SysCall::PowerControl(mode)`.
 pub const POWER_MODE_RESTART: u64 = 1;
 pub const POWER_MODE_OFF: u64 = 2;
 pub const POWER_MODE_SLEEP: u64 = 3;
 
-/// Default GPT Partition 2 (`ABANTO-AFS24`) geometry in `build/abanto.img` (192 MiB).
+/// Default GPT Partition 1 (`64 MiB` FAT32 EFI System Partition) & Partition 2 (`ABANTO-AFS24`) geometry.
+pub const DEFAULT_GPT_ESP_BASE_LBA: u64 = 2048;
+pub const DEFAULT_GPT_ESP_SECTORS: u64 = 131_072; // 64 MiB
+pub const DEFAULT_DISK_SIZE_MIB: u64 = 2048; // 2 GiB sparse default disk image
 pub const DEFAULT_AFS24_PART_BASE_LBA: u64 = 133_120;
 pub const DEFAULT_AFS24_PART_SECTORS: u64 = 260_063;
+
+/// VFS request flags & sub-op selectors for chunked >32 KiB / 1 GB+ I/O and GPT/ESP setup.
+pub const VFS_FLAG_CHUNK_IO: u32 = 1 << 0;
+pub const VFS_FLAG_SETUP_SUBOP: u32 = 1 << 1;
+
+pub const VFS_CHUNK_FLAG_FIRST: u8 = 1 << 0;
+pub const VFS_CHUNK_FLAG_FINAL: u8 = 1 << 1;
+
+pub const SETUP_SUBOP_SHIFT: u32 = 8;
+pub const SETUP_SUBOP_SCAN_GPT: u8 = 1;
+pub const SETUP_SUBOP_ENSURE_ESP: u8 = 2;
+pub const SETUP_SUBOP_NEW_PART: u8 = 3;
+pub const SETUP_SUBOP_FORMAT_PART: u8 = 4;
+pub const SETUP_SUBOP_DELETE_PART: u8 = 5;
+pub const SETUP_SUBOP_SET_TARGET_OS: u8 = 6;
+pub const SETUP_SUBOP_ESP_WRITE_CHUNK: u8 = 7;
+pub const SETUP_SUBOP_LIST_VOLUMES: u8 = 8;
+pub const SETUP_SUBOP_RESCAN_MOUNTS: u8 = 9;
+pub const SETUP_SUBOP_INSTALL_BOOT_TO_TARGET: u8 = 10;
+
+pub const GPT_MAX_SLOTS: usize = 8;
+pub const GPT_SNAPSHOT_MAGIC: u32 = 0x4750_5438; // "GPT8"
+
+pub const FS_KIND_NONE: u8 = 0;
+pub const FS_KIND_FAT32_ESP: u8 = 1;
+pub const FS_KIND_AFS24: u8 = 2;
+pub const FS_KIND_RAW: u8 = 3;
+
+pub const ABANTO_CFG_ESP_PATH: &[u8] = b"EFI/BOOT/ABANTO.CFG";
+
+/// Fixed 96-byte GPT partition slot descriptor shared between kernel/FS driver/OS/GUI.
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DrivePartitionSlot {
+    pub slot_index: u8,
+    pub present: u8,
+    pub fs_kind: u8,
+    pub mounted: u8,
+    pub is_esp: u8,
+    pub is_target_os: u8,
+    pub drive_letter: u8,
+    pub _pad: u8,
+    pub start_lba: u64,
+    pub sector_count: u64,
+    pub size_mib: u64,
+    pub type_guid: [u8; 16],
+    pub part_guid: [u8; 16],
+    pub label: [u8; 32],
+}
+
+const _: () = assert!(size_of::<DrivePartitionSlot>() == 96);
+
+impl DrivePartitionSlot {
+    pub const EMPTY: Self = Self {
+        slot_index: 0,
+        present: 0,
+        fs_kind: FS_KIND_NONE,
+        mounted: 0,
+        is_esp: 0,
+        is_target_os: 0,
+        drive_letter: 0,
+        _pad: 0,
+        start_lba: 0,
+        sector_count: 0,
+        size_mib: 0,
+        type_guid: [0; 16],
+        part_guid: [0; 16],
+        label: [0; 32],
+    };
+
+    #[inline]
+    pub fn label_bytes(&self) -> &[u8] {
+        let len = self.label.iter().position(|&b| b == 0).unwrap_or(32);
+        &self.label[..len]
+    }
+}
+
+/// Fixed 872-byte GPT & Multi-Drive Snapshot serialized cleanly across `ADM_VFS_DATA_VA`.
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PartitionTableSnapshot {
+    pub magic: u32,
+    pub version: u16,
+    pub slot_count: u16,
+    pub gpt_valid: u8,
+    pub esp_ready: u8,
+    pub target_slot: u8,
+    pub boot_target_found: u8,
+    pub header_crc32_ok: u8,
+    pub entries_crc32_ok: u8,
+    pub backup_gpt_ok: u8,
+    pub _pad: u8,
+    pub disk_total_sectors: u64,
+    pub disk_size_mib: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
+    pub largest_free_start_lba: u64,
+    pub largest_free_sectors: u64,
+    pub largest_free_mib: u64,
+    pub disk_guid: [u8; 16],
+    pub target_part_guid: [u8; 16],
+    pub slots: [DrivePartitionSlot; GPT_MAX_SLOTS],
+}
+
+const _: () = assert!(size_of::<PartitionTableSnapshot>() == 872);
+
+impl PartitionTableSnapshot {
+    pub const EMPTY: Self = Self {
+        magic: GPT_SNAPSHOT_MAGIC,
+        version: 1,
+        slot_count: 0,
+        gpt_valid: 0,
+        esp_ready: 0,
+        target_slot: 0xFF,
+        boot_target_found: 0,
+        header_crc32_ok: 0,
+        entries_crc32_ok: 0,
+        backup_gpt_ok: 0,
+        _pad: 0,
+        disk_total_sectors: 0,
+        disk_size_mib: 0,
+        first_usable_lba: 0,
+        last_usable_lba: 0,
+        largest_free_start_lba: 0,
+        largest_free_sectors: 0,
+        largest_free_mib: 0,
+        disk_guid: [0; 16],
+        target_part_guid: [0; 16],
+        slots: [DrivePartitionSlot::EMPTY; GPT_MAX_SLOTS],
+    };
+}
 
 /// Canonical Ring-3 virtual addresses inside each isolated `.aep` user application CR3.
 /// Note: `.aep` sandboxes NEVER map MMIO/DMA/IRQ physical addresses.
@@ -85,9 +223,13 @@ pub const ADM_STATE_UNLOADED: u8 = 3;
 
 pub const URI_SCHEME_ABANTO: u8 = 0;
 pub const URI_SCHEME_USB0: u8 = 1;
+pub const URI_SCHEME_DRIVE_C: u8 = 2;
+pub const URI_SCHEME_DRIVE_D: u8 = 3;
+pub const URI_SCHEME_DRIVE_E: u8 = 4;
+pub const URI_SCHEME_DRIVE_F: u8 = 5;
 pub const URI_SCHEME_INVALID: u8 = 0xFF;
 
-/// Official system URI prefixes (legacy `/` root and Windows `C:/` paths are rejected).
+/// Official system URI prefixes (legacy `/` root and Windows `C:/` single-slash paths are rejected).
 pub const URI_ABANTO_ROOT: &[u8] = b"abanto://";
 pub const URI_SYSTEM_DRIVERS: &[u8] = b"abanto://system/drivers/";
 pub const URI_APPS: &[u8] = b"abanto://apps/";
@@ -97,6 +239,10 @@ pub const URI_USERS_ROOT: &[u8] = b"abanto://users";
 pub const URI_USERS_APPDATA_ROOT: &[u8] = b"abanto://users/appdata";
 pub const URI_USERS_APPDATA: &[u8] = b"abanto://users/appdata/";
 pub const URI_USB0_ROOT: &[u8] = b"usb0://";
+pub const URI_DRIVE_C_ROOT: &[u8] = b"C://";
+pub const URI_DRIVE_D_ROOT: &[u8] = b"D://";
+pub const URI_DRIVE_E_ROOT: &[u8] = b"E://";
+pub const URI_DRIVE_F_ROOT: &[u8] = b"F://";
 
 /// Canonical strict AFS-only error displayed when target storage lacks valid AbantoFS v24 headers.
 pub const AFS_ONLY_REQUIRED_ERR_MSG: &str =
@@ -108,6 +254,10 @@ pub const AFS_ONLY_REQUIRED_ERR_MSG: &str =
 pub enum AbantoUriScheme {
     Abanto = URI_SCHEME_ABANTO,
     Usb0 = URI_SCHEME_USB0,
+    DriveC = URI_SCHEME_DRIVE_C,
+    DriveD = URI_SCHEME_DRIVE_D,
+    DriveE = URI_SCHEME_DRIVE_E,
+    DriveF = URI_SCHEME_DRIVE_F,
 }
 
 impl AbantoUriScheme {
@@ -116,6 +266,10 @@ impl AbantoUriScheme {
         match self {
             Self::Abanto => b"abanto://",
             Self::Usb0 => b"usb0://",
+            Self::DriveC => b"C://",
+            Self::DriveD => b"D://",
+            Self::DriveE => b"E://",
+            Self::DriveF => b"F://",
         }
     }
 
@@ -124,7 +278,46 @@ impl AbantoUriScheme {
         match val {
             URI_SCHEME_ABANTO => Some(Self::Abanto),
             URI_SCHEME_USB0 => Some(Self::Usb0),
+            URI_SCHEME_DRIVE_C => Some(Self::DriveC),
+            URI_SCHEME_DRIVE_D => Some(Self::DriveD),
+            URI_SCHEME_DRIVE_E => Some(Self::DriveE),
+            URI_SCHEME_DRIVE_F => Some(Self::DriveF),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn from_drive_letter(letter: u8) -> Option<Self> {
+        match letter {
+            b'C' | b'c' => Some(Self::DriveC),
+            b'D' | b'd' => Some(Self::DriveD),
+            b'E' | b'e' => Some(Self::DriveE),
+            b'F' | b'f' => Some(Self::DriveF),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn drive_letter(self) -> Option<u8> {
+        match self {
+            Self::DriveC => Some(b'C'),
+            Self::DriveD => Some(b'D'),
+            Self::DriveE => Some(b'E'),
+            Self::DriveF => Some(b'F'),
+            Self::Abanto | Self::Usb0 => None,
+        }
+    }
+
+    /// Returns the kernel-wire `uri_scheme` byte (`URI_SCHEME_ABANTO` or `URI_SCHEME_USB0`).
+    /// Mounted drive letters (`C://`..`F://`) traverse the untouched kernel as `URI_SCHEME_ABANTO`
+    /// while carrying their normalized `X://...` prefix inside `VfsOpRequest.path`.
+    #[inline]
+    pub const fn wire_scheme_id(self) -> u8 {
+        match self {
+            Self::Usb0 => URI_SCHEME_USB0,
+            Self::Abanto | Self::DriveC | Self::DriveD | Self::DriveE | Self::DriveF => {
+                URI_SCHEME_ABANTO
+            }
         }
     }
 }
@@ -167,10 +360,6 @@ impl<'a> AbantoUri<'a> {
         if raw.is_empty() {
             return Err(AbantoUriError::EmptyUri);
         }
-        // Explicitly reject Windows drive paths (e.g. `C:/...` or `C:\...`).
-        if raw.len() >= 2 && raw[0].is_ascii_alphabetic() && raw[1] == b':' {
-            return Err(AbantoUriError::InvalidUriScheme);
-        }
         // Explicitly reject legacy bare root paths (e.g. `/samples/audio.adm`).
         if raw[0] == b'/' || raw[0] == b'\\' {
             return Err(AbantoUriError::InvalidUriScheme);
@@ -180,6 +369,18 @@ impl<'a> AbantoUri<'a> {
             (AbantoUriScheme::Abanto, &raw[9..])
         } else if raw.len() >= 7 && &raw[..7] == b"usb0://" {
             (AbantoUriScheme::Usb0, &raw[7..])
+        } else if raw.len() >= 4
+            && raw[1] == b':'
+            && raw[2] == b'/'
+            && raw[3] == b'/'
+            && matches!(raw[0], b'C'..=b'F' | b'c'..=b'f')
+        {
+            let drv = AbantoUriScheme::from_drive_letter(raw[0])
+                .ok_or(AbantoUriError::InvalidUriScheme)?;
+            (drv, &raw[4..])
+        } else if raw.len() >= 2 && raw[0].is_ascii_alphabetic() && raw[1] == b':' {
+            // Explicitly reject Windows single-slash or backslash paths (`C:/...`, `C:\...`).
+            return Err(AbantoUriError::InvalidUriScheme);
         } else {
             return Err(AbantoUriError::InvalidUriScheme);
         };
@@ -241,12 +442,15 @@ impl<'a> AbantoUri<'a> {
     }
 }
 
-/// Formats an internal relative or leading-slash path strictly as `abanto://...` or `usb0://...`.
+/// Formats an internal relative or leading-slash path strictly as `abanto://...`, `usb0://...`, or `C://...`..`F://...`.
 pub fn format_abanto_uri<'a>(scheme: u8, path: &[u8], out: &'a mut [u8; 96]) -> &'a [u8] {
-    let prefix: &[u8] = if scheme == URI_SCHEME_USB0 {
-        URI_USB0_ROOT
-    } else {
-        URI_ABANTO_ROOT
+    let prefix: &[u8] = match scheme {
+        URI_SCHEME_USB0 => URI_USB0_ROOT,
+        URI_SCHEME_DRIVE_C => URI_DRIVE_C_ROOT,
+        URI_SCHEME_DRIVE_D => URI_DRIVE_D_ROOT,
+        URI_SCHEME_DRIVE_E => URI_DRIVE_E_ROOT,
+        URI_SCHEME_DRIVE_F => URI_DRIVE_F_ROOT,
+        _ => URI_ABANTO_ROOT,
     };
     let mut tail = path;
     while let Some(&b'/') = tail.first() {
@@ -536,12 +740,12 @@ impl VfsOpRequest {
         driver_label: [0; 32],
     };
 
-    /// Constructs a `VfsOpRequest`, strictly requiring `abanto://` or `usb0://` URI schemes.
+    /// Constructs a `VfsOpRequest`, strictly requiring `abanto://`, `usb0://`, or `C://..F://` URI schemes.
     pub fn try_new(op: VfsOpKind, uri: &[u8], arg: &[u8]) -> Result<Self, AbantoUriError> {
         let parsed = AbantoUri::parse(uri)?;
         let mut req = Self::EMPTY;
         req.op = op as u32;
-        req.uri_scheme = parsed.scheme_id();
+        req.uri_scheme = parsed.scheme.wire_scheme_id();
         let mut full_uri = [0u8; 96];
         let norm = parsed.format_into(&mut full_uri);
         let pl = norm.len().min(96);

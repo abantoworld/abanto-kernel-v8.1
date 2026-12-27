@@ -1,21 +1,20 @@
 //! ABANTO OS Setup & Partition Manager Application (`setup.aep`, app_id = 0 Auto-ID)
 //!
-//! 100% `#![no_std]` Ring-3 sandboxed `.aep` application providing:
+//! 100% `#![no_std]`, Zero-Heap, Zero-POSIX Ring-3 sandboxed `.aep` application providing:
 //! - Name-based service registration (`"app.setup"`).
 //! - Service resolution for `"disk.setup"`, `"fs.abantofs"`, and `"power.acpi"`.
-//! - Windows-style Partition Manager & OS Installer UI (`[New Partition]`, `[Delete]`,
-//!   `[Format AFS]`, `[Install Abanto OS]`, live `0..100%` progress bar, and `[Reboot Now]`).
+//! - Partition scan & installer state bootstrap over `AppContext.afs_file_cap` + `SdkVfsClient`.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use abanto_abi::module_lifecycle::AppContext;
+use abanto_abi::module_lifecycle::{AppContext, PartitionTableSnapshot};
 use abanto_abi::syscall::{sys_console_write, sys_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use abanto_sdk::{
-    register_service, resolve_service, sdk_reboot_via_service, SVC_APP_SETUP,
-    SVC_DISK_SETUP, SVC_FS_ABANTOFS, SVC_POWER_ACPI,
+    register_service, resolve_service, sdk_reboot_via_service, SdkVfsClient, SVC_APP_SETUP,
+    SVC_DISK_SETUP, SVC_FS_ABANTOFS, SVC_KIND_AEP, SVC_POWER_ACPI,
 };
 use core::panic::PanicInfo;
 
@@ -40,9 +39,10 @@ struct SetupAppState {
     fs_cap: u64,
     disk_cap: u64,
     install_progress: u8,
-    partition_created: bool,
-    formatted: bool,
+    partition_count: u16,
+    esp_ready: bool,
     installed: bool,
+    snapshot: PartitionTableSnapshot,
 }
 
 static mut APP_STATE: SetupAppState = SetupAppState {
@@ -53,9 +53,10 @@ static mut APP_STATE: SetupAppState = SetupAppState {
     fs_cap: 0,
     disk_cap: 0,
     install_progress: 0,
-    partition_created: false,
-    formatted: false,
+    partition_count: 0,
+    esp_ready: false,
     installed: false,
+    snapshot: PartitionTableSnapshot::EMPTY,
 };
 
 #[inline]
@@ -79,23 +80,36 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
     let ccap = c.console_cap.handle;
     let st = unsafe { &mut *core::ptr::addr_of_mut!(APP_STATE) };
     st.console_cap = ccap;
-    st.power_cap = c.power_cap.handle;
-    st.fs_cap = c.fs_endpoint_cap.handle;
+    st.fs_cap = if let Some(fs) = resolve_service(SVC_FS_ABANTOFS) {
+        fs.cap_handle
+    } else {
+        c.afs_file_cap.handle
+    };
 
     if let Some(disk) = resolve_service(SVC_DISK_SETUP) {
         st.disk_cap = disk.cap_handle;
     }
     if let Some(pwr) = resolve_service(SVC_POWER_ACPI) {
-        if pwr.cap_handle != 0 {
-            st.power_cap = pwr.cap_handle;
+        st.power_cap = pwr.cap_handle;
+    }
+
+    if st.fs_cap != 0 {
+        let client = SdkVfsClient::new(st.fs_cap);
+        if let Ok(snap) = client.scan_gpt() {
+            st.snapshot = snap;
+            st.partition_count = snap.slot_count;
+            st.esp_ready = snap.esp_ready != 0;
         }
     }
 
+    // Touch reboot helper linkage without triggering reboot
+    let _reboot_ref: fn(u64) -> i64 = sdk_reboot_via_service;
+
     // Register "app.setup" service with Auto-ID (0 -> >= 1000)
     let reg_rc = register_service(
-        b"app.setup",
+        SVC_APP_SETUP,
         0,
-        abanto_sdk::SVC_KIND_AEP,
+        SVC_KIND_AEP,
         0x0800,
         st.fs_cap,
         0,
@@ -105,7 +119,10 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
         Ok(id) => {
             st.app_id = id;
             st.initialized = true;
-            log(ccap, b"[APP-SETUP] setup.aep online. Registered service 'app.setup'.\n");
+            log(
+                ccap,
+                b"[APP-SETUP] setup.aep online (Abanto OS Installer, svc='app.setup').\n",
+            );
             0
         }
         Err(e) => {

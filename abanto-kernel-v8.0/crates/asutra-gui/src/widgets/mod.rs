@@ -7,6 +7,7 @@ pub mod firefox;
 pub mod firefox_dl;
 pub mod firefox_html;
 pub mod osk;
+pub mod setup;
 pub mod terminal;
 
 pub use apm::*;
@@ -15,6 +16,7 @@ pub use explorer::*;
 pub use firefox::*;
 pub use firefox_dl::*;
 pub use osk::*;
+pub use setup::*;
 pub use terminal::*;
 
 use abanto_abi::module_lifecycle::{
@@ -141,6 +143,10 @@ pub fn launch_icon_action(
         IconAction::Personalize => {
             let _ = wm.spawn_window(WindowKind::Personalize, None, None);
         }
+        IconAction::Setup => {
+            setup_refresh(volume);
+            let _ = wm.spawn_window(WindowKind::Setup, None, Some(b"setup"));
+        }
     }
 }
 
@@ -236,6 +242,9 @@ pub fn launch_aep_by_name(
         WindowKind::Firefox
     } else if name == b"videoplayer" {
         WindowKind::VideoPlayer
+    } else if name == b"setup" {
+        setup_refresh(volume);
+        WindowKind::Setup
     } else {
         WindowKind::ExternalAep
     };

@@ -9,6 +9,7 @@ use crate::personalize::personalize_ref;
 use crate::surface_grant::composite_aep_surface_badge;
 use crate::widgets::{
     active_list_ref, catalog_list_ref, filter_matches, format_active_row, format_catalog_row,
+    EXPLORER_DRIVE_PILLS,
 };
 use crate::window::{exp_ref, term_ref, Window};
 
@@ -89,7 +90,31 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
     canvas.text_fit(body.x + 14, addr_y + 7, body.w - 28, 0xFFBA_E6FD, 1, af.as_bytes());
 
     let r = win.rect;
-    let toolbar_y = body.y + 34;
+    let drive_y = body.y + 32;
+    let mut dx = r.x + 12;
+    let cwd = exp.cwd_bytes();
+    for &(lbl, root_uri, pw) in EXPLORER_DRIVE_PILLS.iter() {
+        let active = cwd.starts_with(root_uri);
+        canvas.panel(
+            dx,
+            drive_y,
+            pw,
+            20,
+            if active { 0xFF04_7857 } else { 0xFF13_233E },
+            if active { 0xFF34_D399 } else { 0xFF47_5569 },
+            0,
+            4,
+            235,
+        );
+        canvas.text_fit(dx + 5, drive_y + 6, pw - 8, 0xFFF8_FAFC, 1, lbl);
+        dx += pw + 4;
+    }
+    if dx + 68 <= r.x + r.w - 8 {
+        canvas.panel(dx + 2, drive_y, 66, 20, 0xFF1E_3A5F, 0xFF38_BDF8, 0, 4, 235);
+        canvas.text(dx + 7, drive_y + 6, 0xFFBA_E6FD, 1, b"+RESCAN");
+    }
+
+    let toolbar_y = body.y + 56;
     canvas.panel(r.x + 12, toolbar_y, 42, 22, 0xFF1E_3A5F, 0xFF60_A5FA, 0, 4, 235);
     canvas.text(r.x + 20, toolbar_y + 7, 0xFFF8_FAFC, 1, b"Up");
     canvas.panel(r.x + 58, toolbar_y, 66, 22, 0xFF1E_3A5F, 0xFF60_A5FA, 0, 4, 235);
@@ -121,8 +146,8 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
     }
 
     let sidebar_w = 132.min((r.w / 3).max(100));
-    let list_y = toolbar_y + 30;
-    let list_h = (body.h - 94).max(60);
+    let list_y = toolbar_y + 28;
+    let list_h = (body.h - 114).max(60);
     canvas.panel(r.x + 10, list_y - 2, sidebar_w - 12, list_h, 0xFF0D_182D, 0xFF33_4155, 0, 4, 230);
 
     let places: [(&[u8], &[u8]); 8] = [
@@ -170,7 +195,7 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
 
     let files_x = r.x + sidebar_w + 6;
     let files_w = r.w - sidebar_w - 18;
-    let max_rows = ((r.h - TITLE_H - 96) / 24).max(3) as usize;
+    let max_rows = ((r.h - TITLE_H - 114) / 24).max(3) as usize;
 
     if exp.entry_count == 0 {
         canvas.text_fit(

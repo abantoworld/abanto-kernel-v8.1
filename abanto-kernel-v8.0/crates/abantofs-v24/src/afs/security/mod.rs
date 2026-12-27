@@ -109,6 +109,90 @@ pub fn sha3_512(input: &[u8]) -> [u8; 64] {
     out
 }
 
+/// Zero-heap streaming SHA3-256 hasher for chunked multi-megabyte / 1 GB+ VFS writes.
+#[derive(Copy, Clone)]
+pub struct Sha3Stream {
+    state: [u64; 25],
+    block: [u8; 136],
+    buf_len: usize,
+}
+
+impl Sha3Stream {
+    pub const EMPTY: Self = Self {
+        state: [0u64; 25],
+        block: [0u8; 136],
+        buf_len: 0,
+    };
+
+    pub fn reset(&mut self) {
+        self.state = [0u64; 25];
+        self.block = [0u8; 136];
+        self.buf_len = 0;
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        const RATE: usize = 136;
+        let mut off = 0usize;
+        while off < data.len() {
+            let take = (RATE - self.buf_len).min(data.len() - off);
+            self.block[self.buf_len..self.buf_len + take]
+                .copy_from_slice(&data[off..off + take]);
+            self.buf_len += take;
+            off += take;
+            if self.buf_len == RATE {
+                let mut i = 0usize;
+                while i < RATE {
+                    let lane = u64::from_le_bytes([
+                        self.block[i],
+                        self.block[i + 1],
+                        self.block[i + 2],
+                        self.block[i + 3],
+                        self.block[i + 4],
+                        self.block[i + 5],
+                        self.block[i + 6],
+                        self.block[i + 7],
+                    ]);
+                    self.state[i >> 3] ^= lane;
+                    i += 8;
+                }
+                keccak_f1600(&mut self.state);
+                self.buf_len = 0;
+            }
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        const RATE: usize = 136;
+        self.block[self.buf_len..RATE].fill(0);
+        self.block[self.buf_len] ^= 0x06;
+        self.block[RATE - 1] ^= 0x80;
+        let mut i = 0usize;
+        while i < RATE {
+            let lane = u64::from_le_bytes([
+                self.block[i],
+                self.block[i + 1],
+                self.block[i + 2],
+                self.block[i + 3],
+                self.block[i + 4],
+                self.block[i + 5],
+                self.block[i + 6],
+                self.block[i + 7],
+            ]);
+            self.state[i >> 3] ^= lane;
+            i += 8;
+        }
+        keccak_f1600(&mut self.state);
+        let mut out = [0u8; 32];
+        let mut idx = 0usize;
+        while idx < 32 {
+            let lane = self.state[idx >> 3];
+            out[idx] = ((lane >> ((idx & 7) * 8)) & 0xFF) as u8;
+            idx += 1;
+        }
+        out
+    }
+}
+
 // ============================================================================
 // Pure #![no_std] RFC 8439 ChaCha20-Poly1305 AEAD Encryption
 // ============================================================================

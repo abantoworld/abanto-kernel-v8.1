@@ -25,6 +25,7 @@ use apps_view::{
     render_terminal_body, render_video_body,
 };
 use chrome_view::{draw_chrome_logo, render_chrome_body, render_osk_body};
+use crate::widgets::render_setup_body;
 
 fn draw_wallpaper_full(canvas: &GpuCanvas, w: i32, h: i32, theme: &XmlTheme, glass_on: bool) {
     let shader = if glass_on { 2 } else { 0 };
@@ -572,6 +573,7 @@ fn render_window(
         WindowKind::VideoPlayer => render_video_body(canvas, win, body),
         WindowKind::ExternalAep => render_external_aep_body(canvas, win, body),
         WindowKind::Personalize => render_personalize_body(canvas, wm, win, body, cx, cy, left_down),
+        WindowKind::Setup => render_setup_body(canvas, win, body),
     }
 
     canvas.text(r.x + r.w - 14, r.y + r.h - 14, 0xFF64_748B, 1, b"/");
@@ -1242,7 +1244,7 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
     canvas.panel(sm.x + 8, sm.y + 8, left_w, sm.h - 16, theme.window_body, theme.window_border_idle, 0, 6, 248);
     canvas.text(sm.x + 18, sm.y + 18, theme.accent, 1, b"ABANTO APPLICATIONS");
 
-    let apps: [(&[u8], &[u8], u32, bool); 8] = [
+    let apps: [(&[u8], &[u8], u32, bool); 9] = [
         (b"CH", b"Google Chrome", 0xFF38_BDF8, true),
         (b">_", b"Asutra Terminal", 0xFF38_BDF8, false),
         (b"FS", b"Abanto Files", 0xFF60_A5FA, false),
@@ -1251,21 +1253,22 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
         (b"FF", b"Firefox Browser", 0xFFFB_923C, false),
         (b"VD", b"4K Video Player", 0xFFA7_8BFA, false),
         (b"TH", b"Asutra Personalize", 0xFF2D_D4BF, false),
+        (b"OS", b"Abanto OS Setup", 0xFF34_D399, false),
     ];
     for (i, &(badge, name, col, is_chrome)) in apps.iter().enumerate() {
-        let ay = sm.y + 40 + (i as i32) * 42;
-        if ay + 36 > sm.y + sm.h - 32 {
+        let ay = sm.y + 36 + (i as i32) * 38;
+        if ay + 32 > sm.y + sm.h - 14 {
             break;
         }
-        canvas.panel(sm.x + 14, ay, left_w - 12, 36, 0xFF16_2844, 0xFF33_4155, 0, 5, 230);
+        canvas.panel(sm.x + 14, ay, left_w - 12, 32, 0xFF16_2844, 0xFF33_4155, 0, 5, 230);
         if is_chrome {
-            canvas.panel(sm.x + 20, ay + 6, 28, 24, 0xFF0B_1526, 0xFF93_C5FD, 0, 4, 245);
-            draw_chrome_logo(canvas, sm.x + 25, ay + 9, 18);
+            canvas.panel(sm.x + 20, ay + 4, 28, 24, 0xFF0B_1526, 0xFF93_C5FD, 0, 4, 245);
+            draw_chrome_logo(canvas, sm.x + 25, ay + 7, 18);
         } else {
-            canvas.panel(sm.x + 20, ay + 6, 28, 24, 0xFF0B_1526, col, 0, 4, 245);
-            canvas.text(sm.x + 26, ay + 14, col, 1, badge);
+            canvas.panel(sm.x + 20, ay + 4, 28, 24, 0xFF0B_1526, col, 0, 4, 245);
+            canvas.text(sm.x + 26, ay + 12, col, 1, badge);
         }
-        canvas.text(sm.x + 56, ay + 14, 0xFFF8_FAFC, 1, name);
+        canvas.text(sm.x + 56, ay + 12, 0xFFF8_FAFC, 1, name);
     }
 
     let rx = sm.x + left_w + 16;
@@ -1275,10 +1278,10 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
     let links: [&[u8]; 7] = [
         b"abanto://users/",
         b"abanto://downloads/",
-        b"abanto://apps/",
         b"abanto://trash/",
-        b"abanto://samples/",
-        b"abanto://system/drivers",
+        b"C://",
+        b"D://",
+        b"E://",
         b"usb0://",
     ];
     for (i, &lnk) in links.iter().enumerate() {

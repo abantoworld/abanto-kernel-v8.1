@@ -10,3 +10,4 @@ v2 = []
 
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }
+driver-disk-setup = { path = "../driver-disk-setup" }

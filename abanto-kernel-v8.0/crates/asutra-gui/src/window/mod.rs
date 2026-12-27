@@ -22,7 +22,7 @@ pub const MAX_WINDOWS: usize = 128;
 pub const MAX_TERM_SLOTS: usize = 48;
 pub const MAX_EXP_SLOTS: usize = 48;
 pub const MAX_CHROME_SLOTS: usize = 8;
-pub const MAX_DESKTOP_ICONS: usize = 8;
+pub const MAX_DESKTOP_ICONS: usize = 9;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum WindowKind {
@@ -35,6 +35,7 @@ pub enum WindowKind {
     Keyboard,
     ExternalAep,
     Personalize,
+    Setup,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -534,6 +535,7 @@ pub enum IconAction {
     VideoPlayer,
     UsersFolder,
     Personalize,
+    Setup,
 }
 
 #[derive(Copy, Clone)]
@@ -1016,6 +1018,7 @@ impl WindowManager {
                 DesktopIcon::make(IconAction::Firefox, 118, TOPBAR_H + 102, b"FF", b"Firefox", 0xFF9A_3412, 0xFFFB_923C),
                 DesktopIcon::make(IconAction::VideoPlayer, 118, TOPBAR_H + 188, b"VID", b"VideoPlay", 0xFF5B_21B6, 0xFFA7_8BFA),
                 DesktopIcon::make(IconAction::Personalize, 118, TOPBAR_H + 274, b"CFG", b"Themes", 0xFF0F_766E, 0xFF2D_D4BF),
+                DesktopIcon::make(IconAction::Setup, 214, TOPBAR_H + 16, b"OS", b"Install OS", 0xFF04_7857, 0xFF34_D399),
             ],
             selected_icon: None,
             dragging_icon: None,
@@ -1174,6 +1177,7 @@ impl WindowManager {
             WindowKind::VideoPlayer => (440, 300),
             WindowKind::ExternalAep => (420, 270),
             WindowKind::Personalize => ((wa.w - 200).clamp(460, 580), (wa.h - 50).clamp(430, 520)),
+            WindowKind::Setup => ((wa.w - 140).clamp(580, 740), (wa.h - 60).clamp(400, 470)),
         };
 
         let (x, y) = if kind == WindowKind::Keyboard {
@@ -1288,6 +1292,12 @@ impl WindowManager {
                 tf.push_u64(id as u64);
                 tf.push_str(" [XML Themes]");
                 w.set_status(b"Switch COSMIC / LIGHT / NEON / EMERALD themes, Auto-Tile, Glass & Radius");
+            }
+            WindowKind::Setup => {
+                w.set_app_info(b"setup", b"abanto://apps/setup.aep");
+                tf.push_str("Abanto Setup & GPT Installer #");
+                tf.push_u64(id as u64);
+                w.set_status(b"UEFI GPT Partitioner, 64 MiB FAT32 ESP & Multi-Drive OS Installer");
             }
         }
         w.set_title(tf.as_bytes());

@@ -246,4 +246,101 @@ impl FsClient {
     pub fn list_snaps(&mut self, out: &mut [u8]) -> Result<usize, i64> {
         self.dispatch_with_buf(VfsOpKind::ListSnaps, URI_ABANTO_ROOT, b"", 0, out, true)
     }
+
+    pub fn read_file_chunked(
+        &mut self,
+        uri: &[u8],
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(usize, u64), i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).read_file_chunk(uri, offset, out)
+    }
+
+    pub fn write_file_chunked(
+        &mut self,
+        uri: &[u8],
+        offset: u64,
+        total_size: u64,
+        chunk_flags: u8,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).write_file_chunk(
+            uri,
+            offset,
+            total_size,
+            chunk_flags,
+            data,
+        )
+    }
+
+    pub fn list_volumes(&mut self, out: &mut [u8]) -> Result<usize, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).setup_subop(
+            abanto_abi::module_lifecycle::SETUP_SUBOP_LIST_VOLUMES,
+            b"",
+            b"",
+            &[],
+            out,
+        )
+    }
+
+    pub fn scan_gpt(&mut self) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).scan_gpt()
+    }
+
+    pub fn ensure_esp(&mut self) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).ensure_esp()
+    }
+
+    pub fn create_partition_mib(
+        &mut self,
+        size_mib: u64,
+        label: &[u8],
+    ) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).create_partition_mib(size_mib, label)
+    }
+
+    pub fn format_partition(
+        &mut self,
+        slot_idx: u8,
+    ) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).format_partition(slot_idx)
+    }
+
+    pub fn delete_partition(
+        &mut self,
+        slot_idx: u8,
+    ) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).delete_partition(slot_idx)
+    }
+
+    pub fn set_target_os_partition(
+        &mut self,
+        slot_idx: u8,
+    ) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        abanto_sdk::SdkVfsClient::new(self.fs_cap).set_target_os_partition(slot_idx)
+    }
+
+    pub fn rescan_mounts(
+        &mut self,
+    ) -> Result<abanto_abi::module_lifecycle::PartitionTableSnapshot, i64> {
+        let mut buf = [0u8; core::mem::size_of::<abanto_abi::module_lifecycle::PartitionTableSnapshot>()];
+        let n = abanto_sdk::SdkVfsClient::new(self.fs_cap).setup_subop(
+            abanto_abi::module_lifecycle::SETUP_SUBOP_RESCAN_MOUNTS,
+            b"",
+            b"",
+            &[],
+            &mut buf,
+        )?;
+        let _ = self.refresh_status();
+        if n < core::mem::size_of::<abanto_abi::module_lifecycle::PartitionTableSnapshot>() {
+            return Err(-1);
+        }
+        let snap = unsafe {
+            core::ptr::read_unaligned(
+                buf.as_ptr() as *const abanto_abi::module_lifecycle::PartitionTableSnapshot
+            )
+        };
+        Ok(snap)
+    }
 }
+

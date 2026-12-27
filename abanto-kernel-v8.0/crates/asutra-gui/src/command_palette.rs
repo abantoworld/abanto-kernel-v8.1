@@ -28,6 +28,7 @@ pub enum CommandAction {
     LaunchVideoPlayer,
     LaunchTerminal,
     LaunchSettings,
+    LaunchSetup,
     ThemeCosmic,
     ThemeLight,
     ThemeNeon,
@@ -48,13 +49,14 @@ pub struct PaletteItem {
     pub accent: u32,
 }
 
-pub const COMMAND_COUNT: usize = 13;
+pub const COMMAND_COUNT: usize = 14;
 
 pub const PALETTE_ITEMS: [PaletteItem; COMMAND_COUNT] = [
     PaletteItem { action: CommandAction::LaunchFirefox, label: b"Firefox", category: b"APP", keywords: b"firefox ff browser web", accent: 0xFFFB_923C },
     PaletteItem { action: CommandAction::LaunchVideoPlayer, label: b"VideoPlayer", category: b"APP", keywords: b"videoplayer video vid media player", accent: 0xFFA7_8BFA },
     PaletteItem { action: CommandAction::LaunchTerminal, label: b"Terminal", category: b"APP", keywords: b"terminal term shell cli console", accent: 0xFF38_BDF8 },
     PaletteItem { action: CommandAction::LaunchSettings, label: b"Settings", category: b"APP", keywords: b"settings personalize cfg config themes", accent: 0xFF2D_D4BF },
+    PaletteItem { action: CommandAction::LaunchSetup, label: b"Install OS / Setup", category: b"APP", keywords: b"setup install os gpt partition esp disk", accent: 0xFF34_D399 },
     PaletteItem { action: CommandAction::ThemeCosmic, label: b"Cosmic", category: b"THEME", keywords: b"theme cosmic blue cyan glass dark", accent: 0xFF38_BDF8 },
     PaletteItem { action: CommandAction::ThemeLight, label: b"Light", category: b"THEME", keywords: b"theme light daylight bright white", accent: 0xFF93_C5FD },
     PaletteItem { action: CommandAction::ThemeNeon, label: b"Neon", category: b"THEME", keywords: b"theme neon cyber purple pink glow", accent: 0xFFF4_72B6 },
@@ -289,6 +291,10 @@ pub fn execute_palette_action(
         }
         CommandAction::LaunchSettings => {
             launch_icon_action(wm, IconAction::Personalize, volume, mod_cap, net_sock_cap);
+            wm.damage.mark_full();
+        }
+        CommandAction::LaunchSetup => {
+            launch_icon_action(wm, IconAction::Setup, volume, mod_cap, net_sock_cap);
             wm.damage.mark_full();
         }
         CommandAction::ThemeCosmic => {

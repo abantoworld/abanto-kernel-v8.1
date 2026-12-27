@@ -24,6 +24,7 @@ pub struct VfsInode {
     pub path: [u8; 64],
     pub start_lba: u64,
     pub size_bytes: u32,
+    pub size_hi: u32,
     pub content_sha3: [u8; 32],
 }
 
@@ -34,8 +35,20 @@ impl VfsInode {
             path: [0u8; 64],
             start_lba: 0,
             size_bytes: 0,
+            size_hi: 0,
             content_sha3: [0u8; 32],
         }
+    }
+
+    #[inline]
+    pub const fn total_size(&self) -> u64 {
+        ((self.size_hi as u64) << 32) | (self.size_bytes as u64)
+    }
+
+    #[inline]
+    pub fn set_total_size(&mut self, sz: u64) {
+        self.size_bytes = sz as u32;
+        self.size_hi = (sz >> 32) as u32;
     }
 
     pub fn path_bytes(&self) -> &[u8] {
@@ -50,6 +63,7 @@ impl VfsInode {
         out[65..73].copy_from_slice(&self.start_lba.to_le_bytes());
         out[73..77].copy_from_slice(&self.size_bytes.to_le_bytes());
         out[77..109].copy_from_slice(&self.content_sha3);
+        out[109..113].copy_from_slice(&self.size_hi.to_le_bytes());
     }
 
     fn unpack_from(src: &[u8]) -> Self {
@@ -69,6 +83,7 @@ impl VfsInode {
                 src[65], src[66], src[67], src[68], src[69], src[70], src[71], src[72],
             ]),
             size_bytes: u32::from_le_bytes([src[73], src[74], src[75], src[76]]),
+            size_hi: u32::from_le_bytes([src[109], src[110], src[111], src[112]]),
             content_sha3,
         }
     }
@@ -708,7 +723,10 @@ impl CowVfs {
         if path.is_empty() || path.len() > 64 {
             return Err(BlockError::InvalidPath);
         }
-        let sectors_needed = ((data.len() + 495) / 496).max(1) as u64;
+        let sectors_needed = ((data.len() as u64 + 495) / 496).max(1);
+        if self.next_free_lba.saturating_add(sectors_needed) > dev.total_sectors() {
+            return Err(BlockError::OutOfBounds);
+        }
         let start_lba = self.next_free_lba;
         self.next_free_lba += sectors_needed;
 
@@ -727,9 +745,87 @@ impl CowVfs {
         node.kind = InodeKind::File;
         node.path[..path.len()].copy_from_slice(path);
         node.start_lba = start_lba;
-        node.size_bytes = data.len() as u32;
+        node.set_total_size(data.len() as u64);
         node.content_sha3 = sha3_256(data);
 
+        self.upsert_inode_cow(dev, node)?;
+        Ok(self.epoch)
+    }
+
+    /// Reserves a contiguous `u64` AEAD-sealed file extent capable of holding `1 GB+` files.
+    pub fn alloc_file_extent<D: BlockDevice>(
+        &mut self,
+        dev: &D,
+        total_size: u64,
+    ) -> Result<u64, BlockError> {
+        let sectors_needed = total_size.div_ceil(496).max(1);
+        let end_lba = self
+            .next_free_lba
+            .checked_add(sectors_needed)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end_lba > dev.total_sectors() {
+            return Err(BlockError::OutOfBounds);
+        }
+        let start_lba = self.next_free_lba;
+        self.next_free_lba = end_lba;
+        Ok(start_lba)
+    }
+
+    /// Writes a byte range `[offset .. offset + data.len())` into an existing allocated extent,
+    /// safely read-modify-rewriting any partial boundary sector (`496` B AEAD stride).
+    pub fn write_extent_range<D: BlockDevice>(
+        &self,
+        dev: &mut D,
+        start_lba: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), BlockError> {
+        let mut written = 0usize;
+        let mut pos = offset;
+        while written < data.len() {
+            let sec_idx = pos / 496;
+            let in_sec_off = (pos % 496) as usize;
+            let take = (496 - in_sec_off).min(data.len() - written);
+            let target_lba = start_lba + sec_idx;
+
+            let mut raw_496 = [0u8; 496];
+            if in_sec_off > 0 {
+                let mut cur_sec = [0u8; 512];
+                if dev.read_sector(target_lba, &mut cur_sec).is_ok() {
+                    if let Ok(opened) = self.qse.open_sector_aead(target_lba, &cur_sec) {
+                        raw_496 = opened;
+                    }
+                }
+            }
+            raw_496[in_sec_off..in_sec_off + take]
+                .copy_from_slice(&data[written..written + take]);
+            let sealed = self.qse.seal_sector_aead(target_lba, &raw_496);
+            dev.write_sector(target_lba, &sealed)?;
+
+            written += take;
+            pos += take as u64;
+        }
+        Ok(())
+    }
+
+    /// Commits a chunked `u64` file extent into the CoW directory tree with its final SHA3-256 hash.
+    pub fn commit_file_extent<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        path: &[u8],
+        start_lba: u64,
+        total_size: u64,
+        content_sha3: [u8; 32],
+    ) -> Result<u64, BlockError> {
+        if path.is_empty() || path.len() > 64 {
+            return Err(BlockError::InvalidPath);
+        }
+        let mut node = VfsInode::empty();
+        node.kind = InodeKind::File;
+        node.path[..path.len()].copy_from_slice(path);
+        node.start_lba = start_lba;
+        node.set_total_size(total_size);
+        node.content_sha3 = content_sha3;
         self.upsert_inode_cow(dev, node)?;
         Ok(self.epoch)
     }
@@ -744,10 +840,11 @@ impl CowVfs {
             .find_inode(dev, path)?
             .filter(|n| n.kind == InodeKind::File)
             .ok_or(BlockError::NotFound)?;
-        let size = node.size_bytes as usize;
-        if out.len() < size {
+        let total = node.total_size();
+        if total > out.len() as u64 {
             return Err(BlockError::OutOfBounds);
         }
+        let size = total as usize;
         let sectors = ((size + 495) / 496).max(1);
         for s in 0..sectors {
             let mut sec = [0u8; 512];
@@ -763,6 +860,40 @@ impl CowVfs {
             return Err(BlockError::ChecksumMismatch);
         }
         Ok(size)
+    }
+
+    /// Streams a `u64`-offset slice of a file (supporting files larger than 32 KiB / 1 GB+).
+    /// Returns `(bytes_copied, total_file_size)`.
+    pub fn read_file_chunk<D: BlockDevice>(
+        &self,
+        dev: &D,
+        path: &[u8],
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(usize, u64), BlockError> {
+        let node = self
+            .find_inode(dev, path)?
+            .filter(|n| n.kind == InodeKind::File)
+            .ok_or(BlockError::NotFound)?;
+        let total = node.total_size();
+        if offset >= total || out.is_empty() {
+            return Ok((0, total));
+        }
+        let to_read = (total - offset).min(out.len() as u64) as usize;
+        let mut copied = 0usize;
+        let mut pos = offset;
+        while copied < to_read {
+            let sec_idx = pos / 496;
+            let in_sec_off = (pos % 496) as usize;
+            let mut sec = [0u8; 512];
+            dev.read_sector(node.start_lba + sec_idx, &mut sec)?;
+            let raw_496 = self.qse.open_sector_aead(node.start_lba + sec_idx, &sec)?;
+            let take = (496 - in_sec_off).min(to_read - copied);
+            out[copied..copied + take].copy_from_slice(&raw_496[in_sec_off..in_sec_off + take]);
+            copied += take;
+            pos += take as u64;
+        }
+        Ok((copied, total))
     }
 
     pub fn rm<D: BlockDevice>(&mut self, dev: &mut D, path: &[u8]) -> Result<u64, BlockError> {
@@ -840,7 +971,7 @@ impl CowVfs {
         self.for_each_inode(dev, |node| {
             if node.kind != InodeKind::Empty {
                 live_inodes += 1;
-                active_bytes += node.size_bytes as u64;
+                active_bytes += node.total_size();
             }
         })?;
         self.commit_root(dev)?;

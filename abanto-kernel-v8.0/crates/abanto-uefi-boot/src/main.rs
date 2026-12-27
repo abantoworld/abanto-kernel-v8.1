@@ -484,11 +484,20 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     let adm_v2_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\audio_v2.adm", &mut pbuf));
     let aep_vid_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\videoplayer.aep", &mut pbuf));
     let aep_ff_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\firefox.aep", &mut pbuf));
+    let aep_setup_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\setup.aep", &mut pbuf));
     let adm_abantofs_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\abantofs.adm", &mut pbuf));
     let adm_abantofs_v25_mod = read_esp_file(bs, root, utf16_lit(b"\\updates\\abantofs_v25.adm", &mut pbuf));
     let adm_ata_ahci_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\ata_ahci.adm", &mut pbuf));
+    let adm_disk_setup_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\disk_setup.adm", &mut pbuf));
     let adm_netstack_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\netstack.adm", &mut pbuf));
     let adm_asutra_gpu_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\asutra_gpu.adm", &mut pbuf));
+
+    if let Some((cfg_p, cfg_sz)) = read_esp_file(bs, root, utf16_lit(b"\\EFI\\BOOT\\ABANTO.CFG", &mut pbuf)) {
+        let cfg_bytes = unsafe { core::slice::from_raw_parts(cfg_p as *const u8, (cfg_sz as usize).min(512)) };
+        log_boot_cfg(system_table, cfg_bytes);
+    } else {
+        uefi_print(system_table, b"[ABANTO-UEFI] No \\EFI\\BOOT\\ABANTO.CFG on ESP; using default Partition 2.\n");
+    }
 
     // 2. Capture GOP framebuffer info
     let mut gop_raw: *mut u8 = core::ptr::null_mut();
@@ -914,6 +923,50 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
         mod_cnt += 1;
     }
+    if let Some((stp_p, stp_sz)) = aep_setup_mod {
+        let p = pool.alloc_cstr(b"abanto://samples/setup.aep");
+        let c = pool.alloc_cstr(b"role=aep-catalog ext=aep");
+        let f = pool.alloc_val(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + stp_p) as *const u8,
+            size: stp_sz,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+    if let Some((ds_p, ds_sz)) = adm_disk_setup_mod {
+        let p = pool.alloc_cstr(b"abanto://samples/disk_setup.adm");
+        let c = pool.alloc_cstr(b"role=adm-catalog ext=adm");
+        let f = pool.alloc_val(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + ds_p) as *const u8,
+            size: ds_sz,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
     let mod_resp = HHDM_BASE + pool.alloc_val(LimineModuleResp {
         revision: 0,
         module_count: mod_cnt as u64,
@@ -985,4 +1038,39 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
             options(noreturn)
         );
     }
+}
+
+fn find_cfg_val<'a>(raw: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let start = pos;
+        while pos < raw.len() && raw[pos] != b'\n' && raw[pos] != b'\r' {
+            pos += 1;
+        }
+        let line = &raw[start..pos];
+        while pos < raw.len() && (raw[pos] == b'\n' || raw[pos] == b'\r') {
+            pos += 1;
+        }
+        if line.starts_with(key) {
+            return Some(&line[key.len()..]);
+        }
+    }
+    None
+}
+
+fn log_boot_cfg(st: *mut EfiSystemTable, cfg_bytes: &[u8]) {
+    uefi_print(st, b"[ABANTO-UEFI] Loaded \\EFI\\BOOT\\ABANTO.CFG (");
+    if let Some(p) = find_cfg_val(cfg_bytes, b"TARGET_PART=") {
+        uefi_print(st, b"PART=");
+        uefi_print(st, p);
+    }
+    if let Some(l) = find_cfg_val(cfg_bytes, b"TARGET_LBA=") {
+        uefi_print(st, b" LBA=");
+        uefi_print(st, l);
+    }
+    if let Some(g) = find_cfg_val(cfg_bytes, b"TARGET_GUID=") {
+        uefi_print(st, b" GUID=");
+        uefi_print(st, g);
+    }
+    uefi_print(st, b")\n");
 }

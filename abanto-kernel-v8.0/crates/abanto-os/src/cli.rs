@@ -8,8 +8,9 @@ use abanto_abi::handoff::HardwareInventoryHeader;
 use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, detect_package_kind, format_app_binary_uri,
     format_app_data_dir, format_app_data_file, validate_app_sandbox_uri, AbantoUri,
-    AdmCatalogResponse, AdmLifecycleRequest, AdmModuleInfo, AdmModuleListResponse, ADM_STATE_ACTIVE,
-    ADM_STATE_UPDATING, AFS_ONLY_REQUIRED_ERR_MSG, PKG_KIND_ADM, PKG_KIND_AEP, POWER_MODE_OFF,
+    AdmCatalogResponse, AdmLifecycleRequest, AdmModuleInfo, AdmModuleListResponse,
+    PartitionTableSnapshot, ADM_STATE_ACTIVE, ADM_STATE_UPDATING, AFS_ONLY_REQUIRED_ERR_MSG,
+    FS_KIND_AFS24, FS_KIND_FAT32_ESP, GPT_MAX_SLOTS, PKG_KIND_ADM, PKG_KIND_AEP, POWER_MODE_OFF,
     POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT, URI_USERS_APPDATA_ROOT, URI_USERS_ROOT,
 };
 use abanto_abi::net_ring::AsutraNetRing;
@@ -177,11 +178,13 @@ fn execute_command(
             console_cap,
             "Commands:\n\
              \x20 help | status | services | mesh | netstat | ping <host> | curl <url> | restart | off | sleep\n\
+             \x20 disks | volumes | mount [rescan] | format <C:|D:|E:|F:> | setup\n\
+             \x20 gpt <scan|esp|new <MiB|max> [lbl]|format <1..8>|del <1..8>|target <1..8>>\n\
              \x20 afs format <disk>              (format disk as AbantoFS v24, create abanto://)\n\
              \x20 afs verify <disk> | afs status (strict 0xAF240001 3x SB & 2426 CE check)\n\
              \x20 install <disk>                 (strict AFS-only OS installer gate)\n\
-             \x20 ls [abanto:// | usb0://] | mkdir <uri> | cat <uri> | rm <uri>\n\
-             \x20 write <abanto://path> <text>   (AEAD ChaCha20-Poly1305 CoW write via abantofs.adm)\n\
+             \x20 ls [abanto:// | usb0:// | C://..F://] | mkdir <uri> | cat <uri> | rm <uri>\n\
+             \x20 write <uri> <text>             (AEAD ChaCha20-Poly1305 CoW write via abantofs.adm)\n\
              \x20 snapshot [name] | snap | history | rollback <epoch|name> | scrub | gc\n\
              \x20 db put <table> <key> <val> | db query [table]\n\
              \x20 apm install abanto://samples/netstack.adm | abanto://samples/chrome.aep\n\
@@ -195,6 +198,76 @@ fn execute_command(
 
     if cmd == b"services" || cmd == b"svc" {
         crate::services::print_services(console_cap);
+        return false;
+    }
+
+    if cmd == b"disks" || cmd == b"volumes" {
+        let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+        match volume.list_volumes(scratch) {
+            Ok(n) => {
+                let _ = sys_console_write(console_cap, &scratch[..n]);
+            }
+            Err(e) => write_vfs_err(console_cap, "disks", e),
+        }
+        return false;
+    }
+
+    if cmd == b"mount" || cmd == b"mount rescan" {
+        match volume.rescan_mounts() {
+            Ok(snap) => {
+                write_str(console_cap, "[VFS] Multi-drive GPT mount table rescanned:\n");
+                print_gpt_snapshot(console_cap, &snap);
+                return true;
+            }
+            Err(e) => write_vfs_err(console_cap, "mount rescan", e),
+        }
+        return false;
+    }
+
+    if cmd == b"format" || cmd.starts_with(b"format ") {
+        let arg = if cmd.starts_with(b"format ") {
+            trim_ascii(&cmd[7..])
+        } else {
+            b"".as_slice()
+        };
+        if arg.len() >= 2
+            && arg[1] == b':'
+            && matches!(arg[0], b'C'..=b'F' | b'c'..=b'f')
+        {
+            let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+            match volume.format_disk(arg, scratch) {
+                Ok(n) => {
+                    let _ = sys_console_write(console_cap, &scratch[..n]);
+                    return true;
+                }
+                Err(e) => write_vfs_err(console_cap, "format", e),
+            }
+            return false;
+        }
+        write_str(console_cap, "Usage: format <C:|D:|E:|F:>  (or `afs format <disk>`)\n");
+        return false;
+    }
+
+    if cmd == b"gpt" || cmd.starts_with(b"gpt ") {
+        let sub = if cmd.starts_with(b"gpt ") {
+            trim_ascii(&cmd[4..])
+        } else {
+            b"scan".as_slice()
+        };
+        return handle_gpt_command(console_cap, sub, volume);
+    }
+
+    if cmd == b"setup" {
+        write_str(console_cap, "[SETUP] Disk Setup & Installer Service (svc=disk.setup / Abanto Setup GUI):\n");
+        match volume.scan_gpt() {
+            Ok(snap) => print_gpt_snapshot(console_cap, &snap),
+            Err(e) => write_vfs_err(console_cap, "setup", e),
+        }
+        write_str(
+            console_cap,
+            "  CLI: gpt esp | gpt new <MiB|max> [label] | gpt format <1..8> | gpt target <1..8>\n\
+             \x20 GUI: Click 'Install OS' desktop icon or Start Menu -> 'Abanto OS Setup'\n",
+        );
         return false;
     }
 
@@ -664,7 +737,7 @@ fn detect_kind_from_catalog(mc: u64, path: &[u8]) -> u8 {
 }
 
 fn try_read_pkg_from_vfs(volume: &mut FsClient, path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    if path.starts_with(b"abanto://") || path.starts_with(b"usb0://") {
+    if AbantoUri::parse(path).is_ok() {
         let n = volume.cat(path, buf).ok().filter(|&n| n >= 32)?;
         // Reject truncated ADM8/AEP8 reads (e.g., packages larger than the VFS window)
         // so sys_module_install / sys_package_run resolve the full binary from STAGED_CATALOG.
@@ -1973,7 +2046,212 @@ fn path_ends_with_file(full: &[u8], q: &[u8]) -> bool {
 fn write_uri_err(console_cap: u64, reason: &str) {
     write_str(console_cap, "[ERROR] ");
     write_str(console_cap, reason);
-    write_str(console_cap, ": only 'abanto://' and 'usb0://' URIs are allowed.\n");
+    write_str(
+        console_cap,
+        ": only 'abanto://', 'usb0://', and 'C://..F://' URIs are allowed.\n",
+    );
+}
+
+fn parse_u64_ascii(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(val)
+}
+
+fn write_guid_mixed(console_cap: u64, guid: &[u8; 16]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut out = [0u8; 36];
+    let mut o = 0usize;
+    let mut i = 0usize;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out[o] = b'-';
+            o += 1;
+        }
+        let b = guid[ORDER[i]];
+        out[o] = HEX[(b >> 4) as usize];
+        out[o + 1] = HEX[(b & 0xF) as usize];
+        o += 2;
+        i += 1;
+    }
+    let _ = sys_console_write(console_cap, &out);
+}
+
+fn print_gpt_snapshot(console_cap: u64, snap: &PartitionTableSnapshot) {
+    write_str(console_cap, "[GPT] Disk=");
+    write_u64_dec(console_cap, snap.disk_size_mib);
+    write_str(console_cap, " MiB (");
+    write_u64_dec(console_cap, snap.disk_total_sectors);
+    write_str(console_cap, " LBA) | Valid=");
+    write_str(console_cap, if snap.gpt_valid != 0 { "YES" } else { "NO" });
+    write_str(console_cap, " | HdrCRC=");
+    write_str(console_cap, if snap.header_crc32_ok != 0 { "OK" } else { "ERR" });
+    write_str(console_cap, " | EntCRC=");
+    write_str(console_cap, if snap.entries_crc32_ok != 0 { "OK" } else { "ERR" });
+    write_str(console_cap, " | Backup=");
+    write_str(console_cap, if snap.backup_gpt_ok != 0 { "OK" } else { "MISS" });
+    write_str(console_cap, " | Free=");
+    write_u64_dec(console_cap, snap.largest_free_mib);
+    write_str(console_cap, " MiB\n");
+
+    let mut i = 0usize;
+    while i < GPT_MAX_SLOTS {
+        let s = snap.slots[i];
+        if s.present != 0 {
+            write_str(console_cap, "  P");
+            write_u64_dec(console_cap, (i + 1) as u64);
+            write_str(console_cap, " [");
+            if s.is_esp != 0 {
+                write_str(console_cap, "ESP");
+            } else if s.drive_letter != 0 {
+                let d = [s.drive_letter, b':', b'/', b'/'];
+                let _ = sys_console_write(console_cap, &d);
+            } else {
+                write_str(console_cap, "---");
+            }
+            write_str(console_cap, "] ");
+            let fs_str = match s.fs_kind {
+                FS_KIND_FAT32_ESP => "FAT32-ESP   ",
+                FS_KIND_AFS24 => "ABANTO-AFS24",
+                _ => "RAW         ",
+            };
+            write_str(console_cap, fs_str);
+            write_str(console_cap, " ");
+            write_u64_dec(console_cap, s.size_mib);
+            write_str(console_cap, " MiB LBA=");
+            write_u64_dec(console_cap, s.start_lba);
+            write_str(console_cap, " GUID=");
+            write_guid_mixed(console_cap, &s.part_guid);
+            if s.is_target_os != 0 {
+                write_str(console_cap, " [TARGET OS]");
+            }
+            if s.mounted != 0 {
+                write_str(console_cap, " [MOUNTED]");
+            }
+            write_str(console_cap, "\n");
+        }
+        i += 1;
+    }
+}
+
+fn handle_gpt_command(console_cap: u64, sub: &[u8], volume: &mut FsClient) -> bool {
+    if sub == b"scan" {
+        match volume.scan_gpt() {
+            Ok(snap) => print_gpt_snapshot(console_cap, &snap),
+            Err(e) => write_vfs_err(console_cap, "gpt scan", e),
+        }
+        return false;
+    }
+    if sub == b"esp" {
+        match volume.ensure_esp() {
+            Ok(snap) => {
+                write_str(console_cap, "[GPT] EFI System Partition (64 MiB FAT32) verified.\n");
+                print_gpt_snapshot(console_cap, &snap);
+                return true;
+            }
+            Err(e) => write_vfs_err(console_cap, "gpt esp", e),
+        }
+        return false;
+    }
+    if sub.starts_with(b"new ") {
+        let rest = trim_ascii(&sub[4..]);
+        let (size_tok, label_tok) = match split_two_tokens(rest) {
+            Some((a, b)) => (a, b),
+            None => (rest, b"ABANTO-DATA".as_slice()),
+        };
+        let size_mib = if size_tok == b"max" || size_tok == b"MAX" {
+            0
+        } else {
+            let Some(m) = parse_u64_ascii(size_tok) else {
+                write_str(console_cap, "Usage: gpt new <size_mib|max> [label]\n");
+                return false;
+            };
+            m
+        };
+        match volume.create_partition_mib(size_mib, label_tok) {
+            Ok(snap) => {
+                write_str(console_cap, "[GPT] Created new GPT partition.\n");
+                print_gpt_snapshot(console_cap, &snap);
+                return true;
+            }
+            Err(e) => write_vfs_err(console_cap, "gpt new", e),
+        }
+        return false;
+    }
+    if sub.starts_with(b"format ") {
+        let arg = trim_ascii(&sub[7..]);
+        let Some(p) = parse_u64_ascii(arg) else {
+            write_str(console_cap, "Usage: gpt format <1..8>\n");
+            return false;
+        };
+        if p < 1 || p > GPT_MAX_SLOTS as u64 {
+            write_str(console_cap, "Partition index must be 1..8.\n");
+            return false;
+        }
+        match volume.format_partition((p - 1) as u8) {
+            Ok(snap) => {
+                write_str(console_cap, "[GPT] Formatted partition.\n");
+                print_gpt_snapshot(console_cap, &snap);
+                return true;
+            }
+            Err(e) => write_vfs_err(console_cap, "gpt format", e),
+        }
+        return false;
+    }
+    if sub.starts_with(b"del ") {
+        let arg = trim_ascii(&sub[4..]);
+        let Some(p) = parse_u64_ascii(arg) else {
+            write_str(console_cap, "Usage: gpt del <1..8>\n");
+            return false;
+        };
+        if p < 1 || p > GPT_MAX_SLOTS as u64 {
+            write_str(console_cap, "Partition index must be 1..8.\n");
+            return false;
+        }
+        match volume.delete_partition((p - 1) as u8) {
+            Ok(snap) => {
+                write_str(console_cap, "[GPT] Deleted partition.\n");
+                print_gpt_snapshot(console_cap, &snap);
+                return true;
+            }
+            Err(e) => write_vfs_err(console_cap, "gpt del", e),
+        }
+        return false;
+    }
+    if sub.starts_with(b"target ") {
+        let arg = trim_ascii(&sub[7..]);
+        let Some(p) = parse_u64_ascii(arg) else {
+            write_str(console_cap, "Usage: gpt target <1..8>\n");
+            return false;
+        };
+        if p < 1 || p > GPT_MAX_SLOTS as u64 {
+            write_str(console_cap, "Partition index must be 1..8.\n");
+            return false;
+        }
+        match volume.set_target_os_partition((p - 1) as u8) {
+            Ok(snap) => {
+                write_str(console_cap, "[GPT] Updated EFI/BOOT/ABANTO.CFG target OS partition.\n");
+                print_gpt_snapshot(console_cap, &snap);
+                return true;
+            }
+            Err(e) => write_vfs_err(console_cap, "gpt target", e),
+        }
+        return false;
+    }
+    write_str(
+        console_cap,
+        "Usage: gpt <scan | esp | new <size_mib|max> [label] | format <1..8> | del <1..8> | target <1..8>>\n",
+    );
+    false
 }
 
 fn write_vfs_err(console_cap: u64, op: &str, code: i64) {

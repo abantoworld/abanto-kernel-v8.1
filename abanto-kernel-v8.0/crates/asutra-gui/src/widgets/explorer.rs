@@ -15,6 +15,33 @@ use crate::widgets::{
 };
 use crate::window::{exp_mut, exp_ref, win_mut, win_ref, ExpEntry, WindowManager, EXP_MAX_ENTRIES};
 
+pub const EXPLORER_DRIVE_PILLS: [(&[u8], &[u8], i32); 6] = [
+    (b"abanto://", b"abanto://", 70),
+    (b"C://", b"C://", 42),
+    (b"D://", b"D://", 42),
+    (b"E://", b"E://", 42),
+    (b"F://", b"F://", 42),
+    (b"usb0://", b"usb0://", 56),
+];
+
+#[inline]
+pub fn scheme_root_len(s: &[u8]) -> Option<usize> {
+    if s.starts_with(b"abanto://") {
+        Some(9)
+    } else if s.starts_with(b"usb0://") {
+        Some(7)
+    } else if s.len() >= 4
+        && s[1] == b':'
+        && s[2] == b'/'
+        && s[3] == b'/'
+        && matches!(s[0], b'C'..=b'F' | b'c'..=b'f')
+    {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 #[inline]
 pub fn is_trash_uri(uri: &[u8]) -> bool {
     let t = trim_trailing_slash(uri);
@@ -86,7 +113,14 @@ pub fn refresh_explorer(exp_idx: usize, volume: &mut GuiVfsClient) {
             exp_mut(exp_idx).set_preview(f.as_bytes());
         }
         Err(_) => {
-            populate_catalog_fallback(exp_idx, cwd);
+            if cwd.starts_with(b"abanto://") {
+                populate_catalog_fallback(exp_idx, cwd);
+            } else {
+                let mut f = LineFmt::new();
+                f.push_bytes(cwd);
+                f.push_str(" unmounted or empty (use Install OS or 'format X:')");
+                exp_mut(exp_idx).set_preview(f.as_bytes());
+            }
         }
     }
 }
@@ -147,7 +181,7 @@ fn parse_ls_output_into_explorer(exp_idx: usize, cwd: &[u8], raw: &[u8]) {
 }
 
 fn trim_trailing_slash(s: &[u8]) -> &[u8] {
-    if s == b"abanto://" || s == b"usb0://" {
+    if scheme_root_len(s) == Some(s.len()) {
         return s;
     }
     let mut end = s.len();
@@ -158,7 +192,7 @@ fn trim_trailing_slash(s: &[u8]) -> &[u8] {
 }
 
 fn is_direct_child(parent: &[u8], child: &[u8]) -> bool {
-    let prefix_len = if parent == b"abanto://" || parent == b"usb0://" {
+    let prefix_len = if scheme_root_len(parent) == Some(parent.len()) {
         parent.len()
     } else {
         if !child.starts_with(parent) || child.len() <= parent.len() || child[parent.len()] != b'/' {
@@ -221,11 +255,11 @@ fn populate_catalog_fallback(exp_idx: usize, cwd: &[u8]) {
 }
 
 fn parent_uri(uri: &[u8], out: &mut [u8; 96]) -> usize {
-    if uri == b"abanto://" || uri == b"usb0://" {
+    let root_len = scheme_root_len(uri).unwrap_or(9);
+    if uri.len() <= root_len {
         out[..uri.len()].copy_from_slice(uri);
         return uri.len();
     }
-    let root_len = if uri.starts_with(b"usb0://") { 7 } else { 9 };
     let tail = &uri[root_len..];
     if let Some(pos) = tail.iter().rposition(|&b| b == b'/') {
         let len = root_len + pos;
@@ -254,8 +288,30 @@ pub fn handle_explorer_click(
         return;
     }
     let exp_idx = ei as usize;
-    let body_y = w_rect.y + TITLE_H + 6;
-    let toolbar_y = body_y + 28;
+    let body_y = w_rect.y + TITLE_H;
+    let drive_y = body_y + 32;
+    let mut dx = w_rect.x + 12;
+    for &(_lbl, root_uri, pw) in EXPLORER_DRIVE_PILLS.iter() {
+        let pr = Rect { x: dx, y: drive_y, w: pw, h: 20 };
+        if pr.contains(cx, cy) {
+            exp_mut(exp_idx).set_cwd(root_uri);
+            exp_mut(exp_idx).selected = 0;
+            exp_mut(exp_idx).scroll = 0;
+            refresh_explorer(exp_idx, volume);
+            update_explorer_title(win_slot, exp_idx);
+            return;
+        }
+        dx += pw + 4;
+    }
+    let btn_rescan_drv = Rect { x: dx + 2, y: drive_y, w: 66, h: 20 };
+    if btn_rescan_drv.contains(cx, cy) {
+        let _ = volume.rescan_mounts();
+        refresh_explorer(exp_idx, volume);
+        exp_mut(exp_idx).set_preview(b"Rescanned GPT volumes & C://..F:// mounts");
+        return;
+    }
+
+    let toolbar_y = body_y + 56;
     let sidebar_w = 132.min((w_rect.w / 3).max(100));
 
     let in_trash = is_trash_uri(exp_ref(exp_idx).cwd_bytes());
@@ -361,7 +417,7 @@ pub fn handle_explorer_click(
         (b"trash", b"abanto://trash"),
         (b"usb0://", b"usb0://"),
     ];
-    let list_y = toolbar_y + 30;
+    let list_y = toolbar_y + 28;
     for (i, &(_lbl, uri)) in places.iter().enumerate() {
         let pr = Rect {
             x: w_rect.x + 12,
@@ -381,7 +437,7 @@ pub fn handle_explorer_click(
 
     let files_x = w_rect.x + sidebar_w + 6;
     let files_w = w_rect.w - sidebar_w - 18;
-    let max_rows = ((w_rect.h - TITLE_H - 96) / 24).max(3) as usize;
+    let max_rows = ((w_rect.h - TITLE_H - 114) / 24).max(3) as usize;
     let exp_ro = exp_ref(exp_idx);
     let ec = exp_ro.entry_count;
     let scroll = exp_ro.scroll;

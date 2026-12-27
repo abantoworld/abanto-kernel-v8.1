@@ -6,8 +6,7 @@ use abanto_abi::input_ring::{
     INPUT_FLAG_ABSOLUTE,
 };
 use abanto_abi::module_lifecycle::{
-    POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_APPS, URI_SAMPLES,
-    URI_SYSTEM_DRIVERS, URI_USB0_ROOT, URI_USERS_ROOT,
+    POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_USB0_ROOT, URI_USERS_ROOT,
 };
 use core::sync::atomic::Ordering;
 
@@ -21,8 +20,9 @@ use crate::shell_modes::{WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS};
 use crate::widgets::{
     dispatch_power_action, handle_aep_window_click, handle_apm_click, handle_chrome_click,
     handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_firefox_click,
-    handle_firefox_key, handle_firefox_scroll, handle_osk_click, handle_terminal_key,
-    handle_terminal_scroll, launch_explorer_at, launch_icon_action, refresh_adm_state,
+    handle_firefox_key, handle_firefox_scroll, handle_osk_click, handle_setup_click,
+    handle_terminal_key, handle_terminal_scroll, launch_explorer_at, launch_icon_action,
+    refresh_adm_state,
 };
 use crate::window::{
     win_mut, win_ref, IconAction, InteractionState, LayoutMode, ResizeEdge, SnapMode, WindowKind,
@@ -1001,7 +1001,7 @@ fn handle_start_menu_click(
 ) {
     let sm = wm.start_menu_rect();
     let left_w = 236;
-    let actions: [IconAction; 8] = [
+    let actions: [IconAction; 9] = [
         IconAction::Chrome,
         IconAction::Terminal,
         IconAction::Explorer,
@@ -1010,14 +1010,18 @@ fn handle_start_menu_click(
         IconAction::Firefox,
         IconAction::VideoPlayer,
         IconAction::Personalize,
+        IconAction::Setup,
     ];
     for (i, &act) in actions.iter().enumerate() {
-        let ay = sm.y + 40 + (i as i32) * 42;
+        let ay = sm.y + 36 + (i as i32) * 38;
+        if ay + 32 > sm.y + sm.h - 14 {
+            break;
+        }
         let r = Rect {
             x: sm.x + 14,
             y: ay,
             w: left_w - 12,
-            h: 36,
+            h: 32,
         };
         if r.contains(cx, cy) {
             launch_icon_action(wm, act, volume, mod_cap, net_sock_cap);
@@ -1031,10 +1035,10 @@ fn handle_start_menu_click(
     let links: [&[u8]; 7] = [
         URI_USERS_ROOT,
         b"abanto://downloads",
-        URI_APPS,
         b"abanto://trash",
-        URI_SAMPLES,
-        URI_SYSTEM_DRIVERS,
+        b"C://",
+        b"D://",
+        b"E://",
         URI_USB0_ROOT,
     ];
     for (i, &uri) in links.iter().enumerate() {
@@ -1151,6 +1155,7 @@ fn handle_window_press(
         WindowKind::Firefox => handle_firefox_click(slot, cx, cy, volume, net_sock_cap),
         WindowKind::VideoPlayer => handle_aep_window_click(slot, cx, cy, volume),
         WindowKind::Personalize => handle_personalize_click(slot, wm, cx, cy, volume),
+        WindowKind::Setup => handle_setup_click(slot, cx, cy, wm, volume, power_cap),
         _ => {}
     }
 }

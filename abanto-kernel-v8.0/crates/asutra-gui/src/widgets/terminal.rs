@@ -6,8 +6,9 @@ use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
 use abanto_abi::handoff::HardwareInventoryHeader;
 use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, detect_package_kind, format_app_binary_uri, format_app_data_file,
-    validate_app_sandbox_uri, AbantoUri, AdmLifecycleRequest, PKG_KIND_AEP, POWER_MODE_OFF,
-    POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
+    validate_app_sandbox_uri, AbantoUri, AdmLifecycleRequest, PartitionTableSnapshot, FS_KIND_AFS24,
+    FS_KIND_FAT32_ESP, GPT_MAX_SLOTS, PKG_KIND_AEP, POWER_MODE_OFF, POWER_MODE_RESTART,
+    POWER_MODE_SLEEP, URI_ABANTO_ROOT,
 };
 use abanto_abi::net_socket::{BbrPhase, NetSocketOp, NetSocketRequest};
 use abanto_abi::syscall::{
@@ -19,7 +20,7 @@ use crate::core::{split_two_tokens, strip_ver_suffix, trim_ascii, GuiVfsClient, 
 use crate::input::KeyAction;
 use crate::widgets::{
     active_list_ref, dispatch_power_action, ensure_app_sandbox_dirs, launch_chrome_window,
-    refresh_adm_state, split_url_host_path, CHROME_NET_SCRATCH, VFS_SCRATCH,
+    refresh_adm_state, setup_refresh, split_url_host_path, CHROME_NET_SCRATCH, VFS_SCRATCH,
 };
 use crate::window::{term_mut, win_ref, TermState, WindowKind, WindowManager};
 
@@ -141,7 +142,9 @@ fn execute_terminal_cmd(
         term.push_line(b"Commands:");
         term.push_line(b"  help | clear | status | netstat | ping <host> | curl <url>");
         term.push_line(b"  restart | off | sleep | afs status | afs format <disk>");
-        term.push_line(b"  ls [abanto:// | usb0://] | cat <uri> | mkdir <uri>");
+        term.push_line(b"  disks | volumes | mount [rescan] | format <C:|D:|E:|F:> | setup");
+        term.push_line(b"  gpt <scan|esp|new <MiB|max> [lbl]|format <1..8>|del <1..8>|target <1..8>>");
+        term.push_line(b"  ls [abanto://|C://|D://|E://|usb0://] | cat <uri> | mkdir <uri>");
         term.push_line(b"  write <uri> <text> | rm <uri> | scrub | gc");
         term.push_line(b"  snapshot [name] | history | rollback <epoch|name>");
         term.push_line(b"  apm list | apm install <uri> | apm update <name> <uri>");
@@ -198,6 +201,65 @@ fn execute_terminal_cmd(
     }
 
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(VFS_SCRATCH) };
+
+    if cmd == b"disks" || cmd == b"volumes" {
+        match volume.list_volumes(scratch) {
+            Ok(n) if n > 0 => term.push_multiline(&scratch[..n]),
+            Ok(_) => term.push_line(b"(no mounted volumes)"),
+            Err(e) => push_err_line(term, "disks", e),
+        }
+        return;
+    }
+
+    if cmd == b"mount" || cmd == b"mount rescan" {
+        match volume.rescan_mounts() {
+            Ok(snap) => {
+                term.push_line(b"[VFS] Multi-drive GPT mount table rescanned:");
+                push_gpt_snapshot_lines(term, &snap);
+            }
+            Err(e) => push_err_line(term, "mount rescan", e),
+        }
+        return;
+    }
+
+    if cmd == b"format" || cmd.starts_with(b"format ") {
+        let arg = if cmd.starts_with(b"format ") {
+            trim_ascii(&cmd[7..])
+        } else {
+            b"".as_slice()
+        };
+        if arg.len() >= 2 && arg[1] == b':' && matches!(arg[0], b'C'..=b'F' | b'c'..=b'f') {
+            match volume.format_disk(arg, scratch) {
+                Ok(n) if n > 0 => term.push_multiline(&scratch[..n]),
+                Ok(_) => term.push_line(b"[VFS] Partition formatted."),
+                Err(e) => push_err_line(term, "format", e),
+            }
+            return;
+        }
+        term.push_line(b"Usage: format <C:|D:|E:|F:> (or `afs format <disk>`)");
+        return;
+    }
+
+    if cmd == b"gpt" || cmd.starts_with(b"gpt ") {
+        let sub = if cmd.starts_with(b"gpt ") {
+            trim_ascii(&cmd[4..])
+        } else {
+            b"scan".as_slice()
+        };
+        execute_terminal_gpt(term, sub, volume);
+        return;
+    }
+
+    if cmd == b"setup" {
+        setup_refresh(volume);
+        let _ = wm.spawn_window(WindowKind::Setup, None, Some(b"setup"));
+        term.push_line(b"[SETUP] Opened Abanto OS Setup & GPT Partition Manager window.");
+        match volume.scan_gpt() {
+            Ok(snap) => push_gpt_snapshot_lines(term, &snap),
+            Err(e) => push_err_line(term, "setup", e),
+        }
+        return;
+    }
 
     if cmd == b"afs" || cmd == b"afs status" || cmd.starts_with(b"afs verify ") {
         let disk = if cmd.starts_with(b"afs verify ") {
@@ -710,11 +772,181 @@ fn execute_terminal_apm(
     term.push_line(b"Usage: apm <list | install <uri> | update <name> <uri> | remove <name> | run <uri>>");
 }
 
+fn parse_u64_ascii_term(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(val)
+}
+
+fn push_gpt_snapshot_lines(term: &mut TermState, snap: &PartitionTableSnapshot) {
+    let mut f = LineFmt::new();
+    f.push_str("[GPT] Disk=");
+    f.push_u64(snap.disk_size_mib);
+    f.push_str("MiB LBA=");
+    f.push_u64(snap.disk_total_sectors);
+    f.push_str(" Valid=");
+    f.push_str(if snap.gpt_valid != 0 { "YES" } else { "NO" });
+    f.push_str(" Hdr=");
+    f.push_str(if snap.header_crc32_ok != 0 { "OK" } else { "ERR" });
+    f.push_str(" Ent=");
+    f.push_str(if snap.entries_crc32_ok != 0 { "OK" } else { "ERR" });
+    f.push_str(" Bkp=");
+    f.push_str(if snap.backup_gpt_ok != 0 { "OK" } else { "MISS" });
+    f.push_str(" Free=");
+    f.push_u64(snap.largest_free_mib);
+    f.push_str("MiB");
+    term.push_line(f.as_bytes());
+
+    for i in 0..GPT_MAX_SLOTS {
+        let s = snap.slots[i];
+        if s.present == 0 {
+            continue;
+        }
+        let mut lf = LineFmt::new();
+        lf.push_str("  P");
+        lf.push_u64((i + 1) as u64);
+        lf.push_str(" [");
+        if s.is_esp != 0 {
+            lf.push_str("ESP");
+        } else if s.drive_letter != 0 {
+            lf.push_bytes(&[s.drive_letter, b':', b'/', b'/']);
+        } else {
+            lf.push_str("---");
+        }
+        lf.push_str("] ");
+        lf.push_str(match s.fs_kind {
+            FS_KIND_FAT32_ESP => "FAT32-ESP ",
+            FS_KIND_AFS24 => "AFS24     ",
+            _ => "RAW       ",
+        });
+        lf.push_u64(s.size_mib);
+        lf.push_str("MiB LBA=");
+        lf.push_u64(s.start_lba);
+        if s.is_target_os != 0 {
+            lf.push_str(" [TARGET]");
+        }
+        if s.mounted != 0 {
+            lf.push_str(" [MNT]");
+        }
+        term.push_line(lf.as_bytes());
+    }
+}
+
+fn execute_terminal_gpt(term: &mut TermState, sub: &[u8], volume: &mut GuiVfsClient) {
+    if sub == b"scan" {
+        match volume.scan_gpt() {
+            Ok(snap) => push_gpt_snapshot_lines(term, &snap),
+            Err(e) => push_err_line(term, "gpt scan", e),
+        }
+        return;
+    }
+    if sub == b"esp" {
+        match volume.ensure_esp() {
+            Ok(snap) => {
+                term.push_line(b"[GPT] 64 MiB FAT32 ESP ensured.");
+                push_gpt_snapshot_lines(term, &snap);
+            }
+            Err(e) => push_err_line(term, "gpt esp", e),
+        }
+        return;
+    }
+    if sub.starts_with(b"new ") {
+        let rest = trim_ascii(&sub[4..]);
+        let (size_tok, label_tok) = match split_two_tokens(rest) {
+            Some((a, b)) => (a, b),
+            None => (rest, b"ABANTO-DATA".as_slice()),
+        };
+        let size_mib = if size_tok == b"max" || size_tok == b"MAX" {
+            0
+        } else {
+            let Some(m) = parse_u64_ascii_term(size_tok) else {
+                term.push_line(b"Usage: gpt new <MiB|max> [label]");
+                return;
+            };
+            m
+        };
+        match volume.create_partition_mib(size_mib, label_tok) {
+            Ok(snap) => {
+                term.push_line(b"[GPT] Partition created.");
+                push_gpt_snapshot_lines(term, &snap);
+            }
+            Err(e) => push_err_line(term, "gpt new", e),
+        }
+        return;
+    }
+    if sub.starts_with(b"format ") {
+        let arg = trim_ascii(&sub[7..]);
+        let Some(p) = parse_u64_ascii_term(arg) else {
+            term.push_line(b"Usage: gpt format <1..8>");
+            return;
+        };
+        if p < 1 || p > GPT_MAX_SLOTS as u64 {
+            term.push_line(b"Partition index must be 1..8.");
+            return;
+        }
+        match volume.format_partition((p - 1) as u8) {
+            Ok(snap) => {
+                term.push_line(b"[GPT] Partition formatted as AFS24.");
+                push_gpt_snapshot_lines(term, &snap);
+            }
+            Err(e) => push_err_line(term, "gpt format", e),
+        }
+        return;
+    }
+    if sub.starts_with(b"del ") {
+        let arg = trim_ascii(&sub[4..]);
+        let Some(p) = parse_u64_ascii_term(arg) else {
+            term.push_line(b"Usage: gpt del <1..8>");
+            return;
+        };
+        if p < 1 || p > GPT_MAX_SLOTS as u64 {
+            term.push_line(b"Partition index must be 1..8.");
+            return;
+        }
+        match volume.delete_partition((p - 1) as u8) {
+            Ok(snap) => {
+                term.push_line(b"[GPT] Partition deleted.");
+                push_gpt_snapshot_lines(term, &snap);
+            }
+            Err(e) => push_err_line(term, "gpt del", e),
+        }
+        return;
+    }
+    if sub.starts_with(b"target ") {
+        let arg = trim_ascii(&sub[7..]);
+        let Some(p) = parse_u64_ascii_term(arg) else {
+            term.push_line(b"Usage: gpt target <1..8>");
+            return;
+        };
+        if p < 1 || p > GPT_MAX_SLOTS as u64 {
+            term.push_line(b"Partition index must be 1..8.");
+            return;
+        }
+        match volume.set_target_os_partition((p - 1) as u8) {
+            Ok(snap) => {
+                term.push_line(b"[GPT] Updated EFI/BOOT/ABANTO.CFG target.");
+                push_gpt_snapshot_lines(term, &snap);
+            }
+            Err(e) => push_err_line(term, "gpt target", e),
+        }
+        return;
+    }
+    term.push_line(b"Usage: gpt <scan|esp|new <MiB|max> [label]|format <1..8>|del <1..8>|target <1..8>>");
+}
+
 fn push_uri_err_line(term: &mut TermState, msg: &str) {
     let mut f = LineFmt::new();
     f.push_str("[ERROR] ");
     f.push_str(msg);
-    f.push_str(" (use abanto:// or usb0://)");
+    f.push_str(" (use abanto://, C://..F://, or usb0://)");
     term.push_line(f.as_bytes());
 }
 

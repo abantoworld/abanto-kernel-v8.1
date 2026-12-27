@@ -7,19 +7,20 @@
 //!
 //! Compiles the independent crates (`abanto-kernel.akb`, `abanto-os.aos`, `asutra-gui.aui`,
 //! `abantofs.adm`, `abantofs_v25.adm`, `abanto-bios-boot`, and `abanto-uefi-boot`) and
-//! constructs a 192 MiB dual-GPT hybrid bootable raw disk image `build/abanto.img`:
+//! builds a sparse hybrid bootable raw disk image `build/abanto.img` (default `2048 MiB` / `2 GiB`,
+//! configurable via `--disk-size-mb <N>`):
 //! - GPT Partition 1 (`ABANTO-ESP`, FAT32): LBA 2048..=133119 (64 MiB)
-//! - GPT Partition 2 (`ABANTO-AFS24`, AbantoFS v24): LBA 133120..=393182 (~127 MiB)
+//! - GPT Partition 2 (`ABANTO-AFS24`, AbantoFS v24): LBA 133120..=(total_sectors - 34) (~1983 MiB)
 //! compatible with both QEMU `-machine pc -vga std` and real x86_64 UEFI hardware.
 
 use std::env;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
 const SECTOR_SIZE: usize = 512;
-const DISK_SIZE_BYTES: usize = 192 * 1024 * 1024; // 192 MiB
-const TOTAL_SECTORS: usize = DISK_SIZE_BYTES / SECTOR_SIZE; // 393,216
+const DEFAULT_DISK_SIZE_MIB: usize = 2048; // 2 GiB sparse raw default
 const BACKUP_GPT_SECTORS: usize = 33;
 
 const ESP_START_LBA: usize = 2048;
@@ -27,8 +28,6 @@ const ESP_SECTORS: usize = 131_072; // 64 MiB
 const ESP_END_LBA: usize = ESP_START_LBA + ESP_SECTORS - 1; // 133,119
 
 const AFS24_PART_START_LBA: usize = ESP_END_LBA + 1; // 133,120
-const AFS24_PART_END_LBA: usize = TOTAL_SECTORS - BACKUP_GPT_SECTORS - 1; // 393,182
-const AFS24_PART_SECTORS: usize = AFS24_PART_END_LBA - AFS24_PART_START_LBA + 1; // 260,063
 
 const FAT_RESERVED_SECTORS: usize = 32;
 const FAT_NUM_FATS: usize = 2;
@@ -54,6 +53,7 @@ const VFS_DIR_PAGE_MAGIC: u32 = 0x5644_5031; // "VDP1"
 const VFS_SNAP_PAGE_MAGIC: u32 = 0x5653_5031; // "VSP1"
 const DB_ROOT_MAGIC: u32 = 0x444D_4532; // "DME2"
 const DB_DIR_PAGE_MAGIC: u32 = 0x4442_4450; // "DBDP"
+const ADM_ID_DISK_SETUP: u16 = 0;
 const ADM_ID_ABANTOFS: u16 = 200;
 const AFS24_PCI_VENDOR: u16 = 0xFFFF;
 const AFS24_PCI_DEVICE: u16 = 0xAF24;
@@ -64,6 +64,7 @@ const ADM_ID_PS2_MOUSE: u16 = 213;
 const ADM_ID_USB_XHCI_HID: u16 = 214;
 const ADM_ID_HYBRID_INPUT: u16 = 215;
 const ADM_ID_ASUTRA_GPU: u16 = 217;
+const AEP_ID_SETUP: u16 = 0;
 const AEP_ID_CHROME: u16 = 203;
 const AEP_ID_KEYBOARD: u16 = 204;
 
@@ -72,6 +73,7 @@ struct BuildOptions {
     only_kernel: bool,
     only_os: bool,
     only_gui: bool,
+    disk_size_mb: usize,
 }
 
 fn main() {
@@ -158,9 +160,9 @@ fn main() {
                 exit(1);
             }
             let img_path = Path::new(&args[1]);
-            let part_start = args[2].parse::<usize>().expect("part_start_lba");
-            let part_sectors = args[3].parse::<usize>().expect("part_sectors");
-            let mut disk = fs::read(img_path).expect("read disk image");
+            let part_start = args[2].parse::<u64>().expect("part_start_lba");
+            let part_sectors = args[3].parse::<u64>().expect("part_sectors");
+            let mut disk = SparseDisk::open_rw(img_path);
             let mut files_owned: Vec<(String, Vec<u8>)> = Vec::new();
             for spec in &args[4..] {
                 if let Some((vfs_path, host_path)) = spec.split_once('=') {
@@ -173,7 +175,6 @@ fn main() {
             }
             let refs: Vec<(&str, &[u8])> = files_owned.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
             format_afs24_partition(&mut disk, part_start, part_sectors, &refs);
-            fs::write(img_path, &disk).expect("write disk image");
             println!("[xtask] Formatted GPT Partition 2 (ABANTO-AFS24) at LBA {part_start} ({part_sectors} sectors, {} files)", refs.len());
         }
         "export-sdk" => {
@@ -209,8 +210,8 @@ fn print_usage() {
     println!(
         "ABANTO-KERNEL v8.0 xtask Builder\n\
          Usage:\n\
-           cargo xtask build --release [--only-kernel] [--only-os] [--only-gui]\n\
-           cargo xtask run   [--release]\n\
+           cargo xtask build --release [--only-kernel] [--only-os] [--only-gui] [--disk-size-mb <N>]\n\
+           cargo xtask run   [--release] [--disk-size-mb <N>]\n\
            cargo xtask kani\n\
            cargo xtask pack-adm <input_elf> <output_adm> <module_id> <vid_hex> <did_hex> [--seal]\n\
            cargo xtask pack-aep-pqc <input_elf> <output_aep> <app_id> <app_rev>\n\
@@ -224,19 +225,45 @@ fn parse_build_opts(args: &[String]) -> BuildOptions {
         only_kernel: false,
         only_os: false,
         only_gui: false,
+        disk_size_mb: DEFAULT_DISK_SIZE_MIB,
     };
-    for a in args {
-        match a.as_str() {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
             "--release" => opts.release = true,
             "--debug" => opts.release = false,
             "--only-kernel" => opts.only_kernel = true,
             "--only-os" => opts.only_os = true,
             "--only-gui" => opts.only_gui = true,
+            "--disk-size-mb" => {
+                if i + 1 >= args.len() {
+                    eprintln!("[xtask] --disk-size-mb requires an integer MiB value");
+                    exit(1);
+                }
+                i += 1;
+                opts.disk_size_mb = args[i].parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("[xtask] Invalid --disk-size-mb value: {}", args[i]);
+                    exit(1);
+                });
+            }
+            other if other.starts_with("--disk-size-mb=") => {
+                let val = &other["--disk-size-mb=".len()..];
+                opts.disk_size_mb = val.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("[xtask] Invalid --disk-size-mb value: {val}");
+                    exit(1);
+                });
+            }
             _ => {
                 eprintln!("[xtask] Unknown flag: {a}");
                 exit(1);
             }
         }
+        i += 1;
+    }
+    if opts.disk_size_mb < 192 {
+        eprintln!("[xtask] --disk-size-mb must be >= 192 (got {})", opts.disk_size_mb);
+        exit(1);
     }
     opts
 }
@@ -668,6 +695,50 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         );
     }
 
+    if !incremental || !build_dir.join("disk_setup.adm").exists() {
+        let ds_ld = root.join("crates/driver-disk-setup/driver-adm.ld");
+        let ds_flags = format!(
+            "-C link-arg=-T{} -C relocation-model=static -C code-model=small",
+            ds_ld.display()
+        );
+        let ds_elf = cargo_build_crate(
+            root,
+            "driver-disk-setup",
+            "x86_64-unknown-none",
+            opts.release,
+            &ds_flags,
+        );
+        pack_adm_legacy_file(
+            &ds_elf,
+            &build_dir.join("disk_setup.adm"),
+            ADM_ID_DISK_SETUP,
+            0xFFFF,
+            0xD500,
+        );
+    }
+
+    if !incremental || !build_dir.join("setup.aep").exists() {
+        let stp_ld = root.join("crates/app-setup/app-aep.ld");
+        let stp_flags = format!(
+            "-C link-arg=-T{} -C relocation-model=static -C code-model=small",
+            stp_ld.display()
+        );
+        let stp_elf = cargo_build_crate(
+            root,
+            "app-setup",
+            "x86_64-unknown-none",
+            opts.release,
+            &stp_flags,
+        );
+        pack_aep_legacy_file(
+            &stp_elf,
+            &build_dir.join("setup.aep"),
+            AEP_ID_SETUP,
+            1,
+            1,
+        );
+    }
+
     let kernel_bytes = fs::read(build_dir.join("abanto-kernel.akb")).expect("read abanto-kernel.akb");
     let os_bytes = fs::read(build_dir.join("abanto-os.aos")).expect("read abanto-os.aos");
     let gui_bytes = fs::read(build_dir.join("asutra-gui.aui")).expect("read asutra-gui.aui");
@@ -684,8 +755,10 @@ fn run_build(root: &Path, opts: &BuildOptions) {
     let adm_usb_hid_bytes = fs::read(build_dir.join("usb_xhci_hid.adm")).expect("read usb_xhci_hid.adm");
     let adm_hybrid_input_bytes = fs::read(build_dir.join("hybrid_input.adm")).expect("read hybrid_input.adm");
     let adm_asutra_gpu_bytes = fs::read(build_dir.join("asutra_gpu.adm")).expect("read asutra_gpu.adm");
+    let adm_disk_setup_bytes = fs::read(build_dir.join("disk_setup.adm")).expect("read disk_setup.adm");
     let aep_chrome_bytes = fs::read(build_dir.join("chrome.aep")).expect("read chrome.aep");
     let aep_keyboard_bytes = fs::read(build_dir.join("keyboard.aep")).expect("read keyboard.aep");
+    let aep_setup_bytes = fs::read(build_dir.join("setup.aep")).expect("read setup.aep");
     let bios_elf = fs::read(build_dir.join("abanto-bios-boot.elf")).expect("read abanto-bios-boot.elf");
     let uefi_bytes = fs::read(build_dir.join("BOOTX64.EFI")).expect("read BOOTX64.EFI");
     let limine_conf = fs::read(root.join("limine.conf")).unwrap_or_default();
@@ -695,6 +768,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
 
     assemble_hybrid_disk_image(
         &img_path,
+        opts.disk_size_mb,
         &mbr_code,
         &stage2_bin,
         &uefi_bytes,
@@ -715,8 +789,10 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         &adm_usb_hid_bytes,
         &adm_hybrid_input_bytes,
         &adm_asutra_gpu_bytes,
+        &adm_disk_setup_bytes,
         &aep_chrome_bytes,
         &aep_keyboard_bytes,
+        &aep_setup_bytes,
     );
 
     write_catalog_bundle(
@@ -734,8 +810,10 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ("abanto://samples/usb_xhci_hid.adm", 1, &adm_usb_hid_bytes),
             ("abanto://samples/hybrid_input.adm", 1, &adm_hybrid_input_bytes),
             ("abanto://samples/asutra_gpu.adm", 1, &adm_asutra_gpu_bytes),
+            ("abanto://samples/disk_setup.adm", 1, &adm_disk_setup_bytes),
             ("abanto://samples/chrome.aep", 2, &aep_chrome_bytes),
             ("abanto://samples/keyboard.aep", 2, &aep_keyboard_bytes),
+            ("abanto://samples/setup.aep", 2, &aep_setup_bytes),
             ("abanto://updates/abantofs_v25.adm", 1, &adm_abantofs_v25_bytes),
         ],
     );
@@ -754,14 +832,16 @@ fn run_build(root: &Path, opts: &BuildOptions) {
          - build/usb_xhci_hid.adm  ({} bytes, magic=ADM8, id=214, fnv64={:#018x})\n  \
          - build/hybrid_input.adm  ({} bytes, magic=ADM8, id=215, fnv64={:#018x})\n  \
          - build/asutra_gpu.adm    ({} bytes, magic=ADM8, id=217, fnv64={:#018x})\n  \
+         - build/disk_setup.adm    ({} bytes, magic=ADM8, auto-id=0, fnv64={:#018x})\n  \
          - build/audio.adm         ({} bytes, magic=ADM8, fnv64={:#018x})\n  \
          - build/audio_v2.adm      ({} bytes, magic=ADM8, fnv64={:#018x})\n  \
          - build/videoplayer.aep   ({} bytes, magic=AEP8, fnv64={:#018x})\n  \
          - build/firefox.aep       ({} bytes, magic=AEP8, fnv64={:#018x})\n  \
          - build/chrome.aep        ({} bytes, magic=AEP8, id=203, fnv64={:#018x})\n  \
          - build/keyboard.aep      ({} bytes, magic=AEP8, id=204, fnv64={:#018x})\n  \
+         - build/setup.aep         ({} bytes, magic=AEP8, auto-id=0, fnv64={:#018x})\n  \
          - build/BOOTX64.EFI       ({} bytes)\n  \
-         - build/abanto.img        ({} MiB Dual-GPT: Part1=ABANTO-ESP FAT32, Part2=ABANTO-AFS24)",
+         - build/abanto.img        ({} MiB Sparse Dual-GPT: Part1=ABANTO-ESP FAT32, Part2=ABANTO-AFS24)",
         kernel_bytes.len(),
         read_u64_le(&kernel_bytes, 24),
         os_bytes.len(),
@@ -786,6 +866,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         read_u64_le(&adm_hybrid_input_bytes, 24),
         adm_asutra_gpu_bytes.len(),
         read_u64_le(&adm_asutra_gpu_bytes, 24),
+        adm_disk_setup_bytes.len(),
+        read_u64_le(&adm_disk_setup_bytes, 24),
         adm_v1_bytes.len(),
         read_u64_le(&adm_v1_bytes, 24),
         adm_v2_bytes.len(),
@@ -798,8 +880,10 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         read_u64_le(&aep_chrome_bytes, 24),
         aep_keyboard_bytes.len(),
         read_u64_le(&aep_keyboard_bytes, 24),
+        aep_setup_bytes.len(),
+        read_u64_le(&aep_setup_bytes, 24),
         uefi_bytes.len(),
-        DISK_SIZE_BYTES / (1024 * 1024)
+        opts.disk_size_mb
     );
 }
 
@@ -1978,13 +2062,93 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+struct SparseDisk {
+    file: fs::File,
+    total_sectors: u64,
+}
+
+impl SparseDisk {
+    fn create(path: &Path, total_sectors: u64) -> Self {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap_or_else(|e| {
+                eprintln!("[xtask] Failed to create {}: {e}", path.display());
+                exit(1);
+            });
+        file.set_len(total_sectors * (SECTOR_SIZE as u64))
+            .unwrap_or_else(|e| {
+                eprintln!("[xtask] Failed to sparse-size {}: {e}", path.display());
+                exit(1);
+            });
+        Self { file, total_sectors }
+    }
+
+    fn open_rw(path: &Path) -> Self {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap_or_else(|e| {
+                eprintln!("[xtask] Failed to open {}: {e}", path.display());
+                exit(1);
+            });
+        let len = file.metadata().expect("disk image metadata").len();
+        Self {
+            file,
+            total_sectors: len / (SECTOR_SIZE as u64),
+        }
+    }
+
+    fn write_at(&mut self, byte_off: u64, data: &[u8]) {
+        self.file
+            .seek(SeekFrom::Start(byte_off))
+            .expect("seek disk write");
+        self.file.write_all(data).expect("write disk bytes");
+    }
+
+    fn read_at(&mut self, byte_off: u64, out: &mut [u8]) {
+        self.file
+            .seek(SeekFrom::Start(byte_off))
+            .expect("seek disk read");
+        self.file.read_exact(out).expect("read disk bytes");
+    }
+
+    fn write_sector(&mut self, lba: u64, sec: &[u8; 512]) {
+        self.write_at(lba * (SECTOR_SIZE as u64), sec);
+    }
+
+    fn read_sector(&mut self, lba: u64, sec: &mut [u8; 512]) {
+        self.read_at(lba * (SECTOR_SIZE as u64), sec);
+    }
+
+    fn flush(&mut self) {
+        self.file.flush().expect("flush disk image");
+    }
+}
+
+fn format_guid_mixed_ascii(guid: &[u8; 16]) -> String {
+    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut out = String::with_capacity(36);
+    for (i, &idx) in ORDER.iter().enumerate() {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push('-');
+        }
+        out.push_str(&format!("{:02x}", guid[idx]));
+    }
+    out
+}
+
 struct Fat32Builder<'a> {
-    disk: &'a mut [u8],
+    disk: &'a mut SparseDisk,
     next_cluster: u32,
 }
 
 impl<'a> Fat32Builder<'a> {
-    fn new(disk: &'a mut [u8]) -> Self {
+    fn new(disk: &'a mut SparseDisk) -> Self {
         Self {
             disk,
             next_cluster: 2,
@@ -1992,11 +2156,12 @@ impl<'a> Fat32Builder<'a> {
     }
 
     fn fat_set(&mut self, cluster: u32, val: u32) {
-        let entry_off = (cluster as usize) * 4;
+        let entry_off = (cluster as u64) * 4;
         for f in 0..FAT_NUM_FATS {
-            let fat_base = (ESP_START_LBA + FAT_RESERVED_SECTORS + f * FAT_SECTORS_PER_FAT) * SECTOR_SIZE;
-            self.disk[fat_base + entry_off..fat_base + entry_off + 4]
-                .copy_from_slice(&val.to_le_bytes());
+            let fat_base =
+                (ESP_START_LBA as u64 + FAT_RESERVED_SECTORS as u64 + (f * FAT_SECTORS_PER_FAT) as u64)
+                    * (SECTOR_SIZE as u64);
+            self.disk.write_at(fat_base + entry_off, &val.to_le_bytes());
         }
     }
 
@@ -2011,16 +2176,16 @@ impl<'a> Fat32Builder<'a> {
         start
     }
 
-    fn cluster_disk_lba(cluster: u32) -> usize {
-        FAT_DATA_START_LBA + ((cluster as usize) - 2) * FAT_SECTORS_PER_CLUSTER
+    fn cluster_disk_lba(cluster: u32) -> u64 {
+        (FAT_DATA_START_LBA as u64) + ((cluster as u64) - 2) * (FAT_SECTORS_PER_CLUSTER as u64)
     }
 
     fn write_cluster_bytes(&mut self, start_cluster: u32, data: &[u8]) {
-        let base_off = Self::cluster_disk_lba(start_cluster) * SECTOR_SIZE;
-        self.disk[base_off..base_off + data.len()].copy_from_slice(data);
+        let base_off = Self::cluster_disk_lba(start_cluster) * (SECTOR_SIZE as u64);
+        self.disk.write_at(base_off, data);
     }
 
-    fn write_file(&mut self, data: &[u8]) -> (u32, usize) {
+    fn write_file(&mut self, data: &[u8]) -> (u32, u64) {
         let cluster_bytes = FAT_SECTORS_PER_CLUSTER * SECTOR_SIZE;
         let clusters = ((data.len().max(1) + cluster_bytes - 1) / cluster_bytes) as u32;
         let start_cluster = self.alloc_clusters(clusters);
@@ -2030,7 +2195,7 @@ impl<'a> Fat32Builder<'a> {
     }
 
     fn format_headers(&mut self) {
-        let bpb_off = ESP_START_LBA * SECTOR_SIZE;
+        let bpb_off = (ESP_START_LBA as u64) * (SECTOR_SIZE as u64);
         let mut bpb = [0u8; 512];
         bpb[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
         bpb[3..11].copy_from_slice(b"ABANTO80");
@@ -2054,9 +2219,9 @@ impl<'a> Fat32Builder<'a> {
         bpb[82..90].copy_from_slice(b"FAT32   ");
         bpb[510..512].copy_from_slice(&[0x55, 0xAA]);
 
-        self.disk[bpb_off..bpb_off + 512].copy_from_slice(&bpb);
-        let backup_off = (ESP_START_LBA + 6) * SECTOR_SIZE;
-        self.disk[backup_off..backup_off + 512].copy_from_slice(&bpb);
+        self.disk.write_at(bpb_off, &bpb);
+        let backup_off = ((ESP_START_LBA + 6) as u64) * (SECTOR_SIZE as u64);
+        self.disk.write_at(backup_off, &bpb);
 
         // FSInfo sector
         let mut fsi = [0u8; 512];
@@ -2065,8 +2230,8 @@ impl<'a> Fat32Builder<'a> {
         fsi[488..492].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         fsi[492..496].copy_from_slice(&self.next_cluster.to_le_bytes());
         fsi[510..512].copy_from_slice(&[0x55, 0xAA]);
-        let fsi_off = (ESP_START_LBA + 1) * SECTOR_SIZE;
-        self.disk[fsi_off..fsi_off + 512].copy_from_slice(&fsi);
+        let fsi_off = ((ESP_START_LBA + 1) as u64) * (SECTOR_SIZE as u64);
+        self.disk.write_at(fsi_off, &fsi);
 
         // Reserved FAT entries 0 & 1
         self.fat_set(0, 0x0FFF_FFF8);
@@ -2126,13 +2291,13 @@ impl<'a> Fat32Builder<'a> {
         }
 
         let dir_lba = Self::cluster_disk_lba(dir_cluster);
-        let dir_off = dir_lba * SECTOR_SIZE;
+        let dir_off = dir_lba * (SECTOR_SIZE as u64);
         let max_dir = FAT_SECTORS_PER_CLUSTER * SECTOR_SIZE;
         assert!(
             cursor <= max_dir,
             "FAT32 directory cluster overflow ({cursor} > {max_dir} bytes)"
         );
-        self.disk[dir_off..dir_off + max_dir].copy_from_slice(&buf[..max_dir]);
+        self.disk.write_at(dir_off, &buf[..max_dir]);
     }
 }
 
@@ -2411,22 +2576,21 @@ fn seal_sector_aead(key: &[u8; 32], rel_lba: u64, payload_496: &[u8; 496]) -> [u
 }
 
 fn format_afs24_partition(
-    disk: &mut [u8],
-    part_start_lba: usize,
-    part_sectors: usize,
+    disk: &mut SparseDisk,
+    part_start_lba: u64,
+    part_sectors: u64,
     files: &[(&str, &[u8])],
 ) {
     assert!(
-        part_sectors > (AFS_V24_DATA_START_LBA as usize) + 64,
+        part_sectors > AFS_V24_DATA_START_LBA + 64,
         "ABANTO-AFS24 partition too small"
     );
-    let write_rel = |buf: &mut [u8], rel_lba: u64, sec: &[u8; 512]| {
-        let off = (part_start_lba + rel_lba as usize) * SECTOR_SIZE;
-        buf[off..off + 512].copy_from_slice(sec);
+    let write_rel = |buf: &mut SparseDisk, rel_lba: u64, sec: &[u8; 512]| {
+        buf.write_sector(part_start_lba + rel_lba, sec);
     };
 
     // Build inode list: standard directories + pre-populated files
-    let dirs = ["/", "/system", "/system/drivers", "/apps", "/samples", "/updates"];
+    let dirs = ["/", "/boot", "/system", "/system/drivers", "/apps", "/samples", "/updates"];
     struct RawInode { kind: u8, path: [u8; 64], start_lba: u64, size_bytes: u32, sha3: [u8; 32] }
     let mut inodes: Vec<RawInode> = Vec::new();
     for d in dirs {
@@ -2442,7 +2606,7 @@ fn format_afs24_partition(
         let sectors_needed = ((data.len() + 495) / 496).max(1) as u64;
         let start_lba = cursor;
         cursor += sectors_needed;
-        assert!(cursor < part_sectors as u64, "ABANTO-AFS24 partition overflow");
+        assert!(cursor < part_sectors, "ABANTO-AFS24 partition overflow");
         for s in 0..sectors_needed as usize {
             let mut raw = [0u8; 496];
             let begin = s * 496;
@@ -2566,8 +2730,8 @@ fn format_afs24_partition(
     sb[0..4].copy_from_slice(&AFS_V24_MAGIC_SUPERBLOCK.to_le_bytes());
     sb[4..6].copy_from_slice(&AFS_V24_FORMAT_VERSION.to_le_bytes());
     sb[6..8].copy_from_slice(&512u16.to_le_bytes());
-    sb[8..16].copy_from_slice(&(part_sectors as u64).to_le_bytes());
-    sb[16..24].copy_from_slice(&((part_sectors as u64).saturating_sub(cursor)).to_le_bytes());
+    sb[8..16].copy_from_slice(&part_sectors.to_le_bytes());
+    sb[16..24].copy_from_slice(&(part_sectors.saturating_sub(cursor)).to_le_bytes());
     sb[24..40].copy_from_slice(&root_obj[..16]);
     sb[40..48].copy_from_slice(&32_000u64.to_le_bytes());
     sb[48..48 + label.len()].copy_from_slice(label);
@@ -2596,13 +2760,12 @@ fn format_afs24_partition(
     // Strict self-check: confirm 3x 0xAF240001 superblocks and 3x 2426 CE descriptors
     // with valid IEEE CRC32 are persisted in Partition 2 (`abanto://`).
     let mut sb_ok = 0u8;
+    let mut sec = [0u8; 512];
     for &lba in SUPERBLOCK_MIRROR_LBAS.iter() {
-        let off = (part_start_lba + lba as usize) * SECTOR_SIZE;
-        let sec = &disk[off..off + 512];
+        disk.read_sector(part_start_lba + lba, &mut sec);
         let magic = u32::from_le_bytes([sec[0], sec[1], sec[2], sec[3]]);
         let stored = u32::from_le_bytes([sec[112], sec[113], sec[114], sec[115]]);
-        let mut check = [0u8; 512];
-        check.copy_from_slice(sec);
+        let mut check = sec;
         check[112..116].copy_from_slice(&0u32.to_le_bytes());
         if magic == AFS_V24_MAGIC_SUPERBLOCK && crc32(&check) == stored {
             sb_ok += 1;
@@ -2610,8 +2773,7 @@ fn format_afs24_partition(
     }
     let mut desc_ok = 0u8;
     for &lba in DESCRIPTOR_MIRROR_LBAS.iter() {
-        let off = (part_start_lba + lba as usize) * SECTOR_SIZE;
-        let sec = &disk[off..off + 512];
+        disk.read_sector(part_start_lba + lba, &mut sec);
         let magic = u32::from_le_bytes([sec[0], sec[1], sec[2], sec[3]]);
         let horizon = u32::from_le_bytes([sec[6], sec[7], sec[8], sec[9]]);
         let stored = u32::from_le_bytes([sec[508], sec[509], sec[510], sec[511]]);
@@ -2631,6 +2793,7 @@ fn format_afs24_partition(
 #[allow(clippy::too_many_arguments)]
 fn assemble_hybrid_disk_image(
     img_path: &Path,
+    disk_size_mb: usize,
     mbr_code: &[u8],
     stage2_bin: &[u8],
     uefi_bytes: &[u8],
@@ -2651,10 +2814,28 @@ fn assemble_hybrid_disk_image(
     adm_usb_hid_bytes: &[u8],
     adm_hybrid_input_bytes: &[u8],
     adm_asutra_gpu_bytes: &[u8],
+    adm_disk_setup_bytes: &[u8],
     aep_chrome_bytes: &[u8],
     aep_keyboard_bytes: &[u8],
+    aep_setup_bytes: &[u8],
 ) {
-    let mut disk = vec![0u8; DISK_SIZE_BYTES];
+    let total_sectors = (disk_size_mb as u64) * 1024 * 1024 / (SECTOR_SIZE as u64);
+    let afs24_part_start_lba = AFS24_PART_START_LBA as u64;
+    let afs24_part_end_lba = total_sectors - (BACKUP_GPT_SECTORS as u64) - 1;
+    let afs24_part_sectors = afs24_part_end_lba - afs24_part_start_lba + 1;
+
+    let afs_uniq_guid: [u8; 16] = [
+        0xA8, 0xB0, 0x80, 0x00, 0x24, 0xAF, 0x40, 0x80,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x02,
+    ];
+    let abanto_cfg_str = format!(
+        "# ABANTO-OS Boot & Root Volume Configuration\nVERSION=1\nTARGET_GUID={}\nTARGET_PART=2\nTARGET_LBA={}\n",
+        format_guid_mixed_ascii(&afs_uniq_guid),
+        afs24_part_start_lba,
+    );
+    let abanto_cfg_bytes = abanto_cfg_str.as_bytes();
+
+    let mut disk = SparseDisk::create(img_path, total_sectors);
 
     // 1. Format FAT32 ESP (Partition 1: LBA 2048..=133119)
     let (
@@ -2685,6 +2866,7 @@ fn assemble_hybrid_disk_image(
         let apps_c = fat.alloc_clusters(1);
 
         let (bootx64_c, _) = fat.write_file(uefi_bytes);
+        let (cfg_c, _) = fat.write_file(abanto_cfg_bytes);
         let (lim_c, _) = fat.write_file(limine_conf);
         let (akb_c, akb_lba) = fat.write_file(kernel_bytes);
         let (aos_c, aos_lba) = fat.write_file(os_bytes);
@@ -2702,8 +2884,10 @@ fn assemble_hybrid_disk_image(
         let (hid_c, _) = fat.write_file(adm_usb_hid_bytes);
         let (hyb_c, _) = fat.write_file(adm_hybrid_input_bytes);
         let (gpu_c, gpu_lba) = fat.write_file(adm_asutra_gpu_bytes);
+        let (ds_c, _) = fat.write_file(adm_disk_setup_bytes);
         let (chr_c, _) = fat.write_file(aep_chrome_bytes);
         let (kb_c, _) = fat.write_file(aep_keyboard_bytes);
+        let (stp_c, _) = fat.write_file(aep_setup_bytes);
 
         fat.write_dir_entries(
             root_c,
@@ -2731,6 +2915,7 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: efi_boot_c, size: 0 },
                 FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: efi_c, size: 0 },
                 FatDirItem { name: "BOOTX64.EFI".into(), sfn_idx: 1, is_dir: false, cluster: bootx64_c, size: uefi_bytes.len() as u32 },
+                FatDirItem { name: "ABANTO.CFG".into(), sfn_idx: 2, is_dir: false, cluster: cfg_c, size: abanto_cfg_bytes.len() as u32 },
             ],
         );
         fat.write_dir_entries(
@@ -2763,6 +2948,8 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "keyboard.aep".into(), sfn_idx: 12, is_dir: false, cluster: kb_c, size: aep_keyboard_bytes.len() as u32 },
                 FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 13, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
                 FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 14, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
+                FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 15, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
+                FatDirItem { name: "setup.aep".into(), sfn_idx: 16, is_dir: false, cluster: stp_c, size: aep_setup_bytes.len() as u32 },
             ],
         );
         fat.write_dir_entries(
@@ -2794,6 +2981,7 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 6, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
                 FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 7, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
                 FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 8, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
+                FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 9, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
             ],
         );
         fat.write_dir_entries(
@@ -2804,31 +2992,36 @@ fn assemble_hybrid_disk_image(
             ],
         );
 
-        let fsi_off = (ESP_START_LBA + 1) * SECTOR_SIZE + 492;
-        fat.disk[fsi_off..fsi_off + 4].copy_from_slice(&fat.next_cluster.to_le_bytes());
+        let fsi_off = ((ESP_START_LBA + 1) as u64) * (SECTOR_SIZE as u64) + 492;
+        let next_cl = fat.next_cluster;
+        fat.disk.write_at(fsi_off, &next_cl.to_le_bytes());
 
         (
-            akb_lba as u64,
-            aos_lba as u64,
-            aui_lba as u64,
-            adm1_lba as u64,
-            adm2_lba as u64,
-            vid_lba as u64,
-            ff_lba as u64,
-            afs1_lba as u64,
-            afs2_lba as u64,
-            ata_lba as u64,
-            net_lba as u64,
-            gpu_lba as u64,
+            akb_lba,
+            aos_lba,
+            aui_lba,
+            adm1_lba,
+            adm2_lba,
+            vid_lba,
+            ff_lba,
+            afs1_lba,
+            afs2_lba,
+            ata_lba,
+            net_lba,
+            gpu_lba,
         )
     };
 
-    // 2. Format GPT Partition 2 (`ABANTO-AFS24`, AbantoFS v24, LBA 133120..=393182)
+    // 2. Format GPT Partition 2 (`ABANTO-AFS24`, AbantoFS v24, LBA 133120..=(total_sectors - 34))
     format_afs24_partition(
         &mut disk,
-        AFS24_PART_START_LBA,
-        AFS24_PART_SECTORS,
+        afs24_part_start_lba,
+        afs24_part_sectors,
         &[
+            ("/boot/abanto-kernel.akb", kernel_bytes),
+            ("/boot/abanto-os.aos", os_bytes),
+            ("/boot/asutra-gui.aui", gui_bytes),
+            ("/boot/BOOTX64.EFI", uefi_bytes),
             ("/samples/audio.adm", adm_v1_bytes),
             ("/samples/audio_v2.adm", adm_v2_bytes),
             ("/samples/videoplayer.aep", aep_video_bytes),
@@ -2841,8 +3034,10 @@ fn assemble_hybrid_disk_image(
             ("/samples/usb_xhci_hid.adm", adm_usb_hid_bytes),
             ("/samples/hybrid_input.adm", adm_hybrid_input_bytes),
             ("/samples/asutra_gpu.adm", adm_asutra_gpu_bytes),
+            ("/samples/disk_setup.adm", adm_disk_setup_bytes),
             ("/samples/chrome.aep", aep_chrome_bytes),
             ("/samples/keyboard.aep", aep_keyboard_bytes),
+            ("/samples/setup.aep", aep_setup_bytes),
             ("/system/drivers/abantofs.adm", adm_abantofs_bytes),
             ("/system/drivers/ata_ahci.adm", adm_ata_ahci_bytes),
             ("/system/drivers/acpi_power.adm", adm_acpi_power_bytes),
@@ -2851,55 +3046,60 @@ fn assemble_hybrid_disk_image(
             ("/system/drivers/usb_xhci_hid.adm", adm_usb_hid_bytes),
             ("/system/drivers/hybrid_input.adm", adm_hybrid_input_bytes),
             ("/system/drivers/asutra_gpu.adm", adm_asutra_gpu_bytes),
+            ("/system/drivers/disk_setup.adm", adm_disk_setup_bytes),
+            ("/apps/setup.aep", aep_setup_bytes),
             ("/updates/abantofs_v25.adm", adm_abantofs_v25_bytes),
         ],
     );
 
     // 3. Write Legacy BIOS Stage-1 MBR at LBA 0 + Protective GPT Entry + 0x55AA
-    disk[0..mbr_code.len()].copy_from_slice(mbr_code);
-    disk[440..444].copy_from_slice(&0xAB80_0001u32.to_le_bytes());
-    let part0 = &mut disk[446..462];
+    let mut mbr = [0u8; 512];
+    mbr[0..mbr_code.len()].copy_from_slice(mbr_code);
+    mbr[440..444].copy_from_slice(&0xAB80_0001u32.to_le_bytes());
+    let part0 = &mut mbr[446..462];
     part0[0] = 0x80; // Bootable flag for strict Legacy BIOSes
     part0[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
     part0[4] = 0xEE; // GPT Protective MBR
     part0[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
     part0[8..12].copy_from_slice(&1u32.to_le_bytes());
-    part0[12..16].copy_from_slice(&((TOTAL_SECTORS - 1) as u32).to_le_bytes());
-    disk[510] = 0x55;
-    disk[511] = 0xAA;
+    let mbr_sectors = (total_sectors - 1).min(u32::MAX as u64) as u32;
+    part0[12..16].copy_from_slice(&mbr_sectors.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    disk.write_sector(0, &mbr);
 
     // 4. Write Abanto Boot Manifest at LBA 34 and Stage-2 Binary at LBA 35+
     let stage2_sectors = ((stage2_bin.len() + 511) / 512) as u32;
-    let m_off = MANIFEST_LBA * SECTOR_SIZE;
-    disk[m_off..m_off + 8].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
-    disk[m_off + 8..m_off + 12].copy_from_slice(&stage2_sectors.to_le_bytes());
-    disk[m_off + 16..m_off + 24].copy_from_slice(&kernel_lba.to_le_bytes());
-    disk[m_off + 24..m_off + 32].copy_from_slice(&(kernel_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 32..m_off + 40].copy_from_slice(&os_lba.to_le_bytes());
-    disk[m_off + 40..m_off + 48].copy_from_slice(&(os_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 48..m_off + 56].copy_from_slice(&gui_lba.to_le_bytes());
-    disk[m_off + 56..m_off + 64].copy_from_slice(&(gui_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 64..m_off + 72].copy_from_slice(&adm_v1_lba.to_le_bytes());
-    disk[m_off + 72..m_off + 80].copy_from_slice(&(adm_v1_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 80..m_off + 88].copy_from_slice(&adm_v2_lba.to_le_bytes());
-    disk[m_off + 88..m_off + 96].copy_from_slice(&(adm_v2_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 96..m_off + 104].copy_from_slice(&aep_video_lba.to_le_bytes());
-    disk[m_off + 104..m_off + 112].copy_from_slice(&(aep_video_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 112..m_off + 120].copy_from_slice(&aep_firefox_lba.to_le_bytes());
-    disk[m_off + 120..m_off + 128].copy_from_slice(&(aep_firefox_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 128..m_off + 136].copy_from_slice(&adm_abantofs_lba.to_le_bytes());
-    disk[m_off + 136..m_off + 144].copy_from_slice(&(adm_abantofs_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 144..m_off + 152].copy_from_slice(&adm_abantofs_v25_lba.to_le_bytes());
-    disk[m_off + 152..m_off + 160].copy_from_slice(&(adm_abantofs_v25_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 160..m_off + 168].copy_from_slice(&adm_ata_ahci_lba.to_le_bytes());
-    disk[m_off + 168..m_off + 176].copy_from_slice(&(adm_ata_ahci_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 176..m_off + 184].copy_from_slice(&adm_netstack_lba.to_le_bytes());
-    disk[m_off + 184..m_off + 192].copy_from_slice(&(adm_netstack_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 192..m_off + 200].copy_from_slice(&adm_asutra_gpu_lba.to_le_bytes());
-    disk[m_off + 200..m_off + 208].copy_from_slice(&(adm_asutra_gpu_bytes.len() as u64).to_le_bytes());
+    let mut mft = [0u8; 512];
+    mft[0..8].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+    mft[8..12].copy_from_slice(&stage2_sectors.to_le_bytes());
+    mft[16..24].copy_from_slice(&kernel_lba.to_le_bytes());
+    mft[24..32].copy_from_slice(&(kernel_bytes.len() as u64).to_le_bytes());
+    mft[32..40].copy_from_slice(&os_lba.to_le_bytes());
+    mft[40..48].copy_from_slice(&(os_bytes.len() as u64).to_le_bytes());
+    mft[48..56].copy_from_slice(&gui_lba.to_le_bytes());
+    mft[56..64].copy_from_slice(&(gui_bytes.len() as u64).to_le_bytes());
+    mft[64..72].copy_from_slice(&adm_v1_lba.to_le_bytes());
+    mft[72..80].copy_from_slice(&(adm_v1_bytes.len() as u64).to_le_bytes());
+    mft[80..88].copy_from_slice(&adm_v2_lba.to_le_bytes());
+    mft[88..96].copy_from_slice(&(adm_v2_bytes.len() as u64).to_le_bytes());
+    mft[96..104].copy_from_slice(&aep_video_lba.to_le_bytes());
+    mft[104..112].copy_from_slice(&(aep_video_bytes.len() as u64).to_le_bytes());
+    mft[112..120].copy_from_slice(&aep_firefox_lba.to_le_bytes());
+    mft[120..128].copy_from_slice(&(aep_firefox_bytes.len() as u64).to_le_bytes());
+    mft[128..136].copy_from_slice(&adm_abantofs_lba.to_le_bytes());
+    mft[136..144].copy_from_slice(&(adm_abantofs_bytes.len() as u64).to_le_bytes());
+    mft[144..152].copy_from_slice(&adm_abantofs_v25_lba.to_le_bytes());
+    mft[152..160].copy_from_slice(&(adm_abantofs_v25_bytes.len() as u64).to_le_bytes());
+    mft[160..168].copy_from_slice(&adm_ata_ahci_lba.to_le_bytes());
+    mft[168..176].copy_from_slice(&(adm_ata_ahci_bytes.len() as u64).to_le_bytes());
+    mft[176..184].copy_from_slice(&adm_netstack_lba.to_le_bytes());
+    mft[184..192].copy_from_slice(&(adm_netstack_bytes.len() as u64).to_le_bytes());
+    mft[192..200].copy_from_slice(&adm_asutra_gpu_lba.to_le_bytes());
+    mft[200..208].copy_from_slice(&(adm_asutra_gpu_bytes.len() as u64).to_le_bytes());
+    disk.write_sector(MANIFEST_LBA as u64, &mft);
 
-    let s2_off = STAGE2_LBA * SECTOR_SIZE;
-    disk[s2_off..s2_off + stage2_bin.len()].copy_from_slice(stage2_bin);
+    disk.write_at((STAGE2_LBA as u64) * (SECTOR_SIZE as u64), stage2_bin);
 
     // 5. Write Primary & Backup GPT Partition Entries (2 Partitions) and GPT Headers
     let mut part_array = vec![0u8; 128 * 128];
@@ -2920,30 +3120,25 @@ fn assemble_hybrid_disk_image(
         part_array[56 + i * 2..58 + i * 2].copy_from_slice(&ch.to_le_bytes());
     }
 
-    // Partition 2: AbantoFS v24 Data Partition (0FC63DAF-8483-4772-8E79-3D69D8477DE4)
+    // Partition 2: AbantoFS v24 Data Partition (A8B08000-24AF-4E53-91A4-4142414E544F)
     let afs_type_guid: [u8; 16] = [
-        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
-        0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
-    ];
-    let afs_uniq_guid: [u8; 16] = [
-        0xA8, 0xB0, 0x80, 0x00, 0x24, 0xAF, 0x40, 0x80,
-        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x02,
+        0x00, 0x80, 0xB0, 0xA8, 0xAF, 0x24, 0x53, 0x4E,
+        0x91, 0xA4, 0x41, 0x42, 0x41, 0x4E, 0x54, 0x4F,
     ];
     let p2 = &mut part_array[128..256];
     p2[0..16].copy_from_slice(&afs_type_guid);
     p2[16..32].copy_from_slice(&afs_uniq_guid);
-    p2[32..40].copy_from_slice(&(AFS24_PART_START_LBA as u64).to_le_bytes());
-    p2[40..48].copy_from_slice(&(AFS24_PART_END_LBA as u64).to_le_bytes());
+    p2[32..40].copy_from_slice(&afs24_part_start_lba.to_le_bytes());
+    p2[40..48].copy_from_slice(&afs24_part_end_lba.to_le_bytes());
     for (i, ch) in "ABANTO-AFS24".encode_utf16().enumerate() {
         p2[56 + i * 2..58 + i * 2].copy_from_slice(&ch.to_le_bytes());
     }
 
     let part_crc = crc32(&part_array);
 
-    disk[2 * SECTOR_SIZE..2 * SECTOR_SIZE + part_array.len()].copy_from_slice(&part_array);
-    let backup_arr_lba = TOTAL_SECTORS - 33;
-    disk[backup_arr_lba * SECTOR_SIZE..backup_arr_lba * SECTOR_SIZE + part_array.len()]
-        .copy_from_slice(&part_array);
+    disk.write_at(2 * (SECTOR_SIZE as u64), &part_array);
+    let backup_arr_lba = total_sectors - (BACKUP_GPT_SECTORS as u64);
+    disk.write_at(backup_arr_lba * (SECTOR_SIZE as u64), &part_array);
 
     let disk_guid: [u8; 16] = [
         0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88,
@@ -2958,7 +3153,7 @@ fn assemble_hybrid_disk_image(
         h[24..32].copy_from_slice(&my_lba.to_le_bytes());
         h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
         h[40..48].copy_from_slice(&(ESP_START_LBA as u64).to_le_bytes());
-        h[48..56].copy_from_slice(&(AFS24_PART_END_LBA as u64).to_le_bytes());
+        h[48..56].copy_from_slice(&afs24_part_end_lba.to_le_bytes());
         h[56..72].copy_from_slice(&disk_guid);
         h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
         h[80..84].copy_from_slice(&128u32.to_le_bytes());
@@ -2969,12 +3164,11 @@ fn assemble_hybrid_disk_image(
         h
     };
 
-    let pri_hdr = build_gpt_hdr(1, (TOTAL_SECTORS - 1) as u64, 2);
-    let bak_hdr = build_gpt_hdr((TOTAL_SECTORS - 1) as u64, 1, backup_arr_lba as u64);
-    disk[SECTOR_SIZE..2 * SECTOR_SIZE].copy_from_slice(&pri_hdr);
-    disk[(TOTAL_SECTORS - 1) * SECTOR_SIZE..TOTAL_SECTORS * SECTOR_SIZE].copy_from_slice(&bak_hdr);
-
-    fs::write(img_path, &disk).expect("write build/abanto.img");
+    let pri_hdr = build_gpt_hdr(1, total_sectors - 1, 2);
+    let bak_hdr = build_gpt_hdr(total_sectors - 1, 1, backup_arr_lba);
+    disk.write_sector(1, &pri_hdr);
+    disk.write_sector(total_sectors - 1, &bak_hdr);
+    disk.flush();
 }
 
 fn export_sdk_kit(root: &Path) {

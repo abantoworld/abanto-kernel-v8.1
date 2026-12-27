@@ -23,9 +23,17 @@ pub use abanto_abi::grant::{
 };
 pub use abanto_abi::module_format::fnv1a_64;
 pub use abanto_abi::module_lifecycle::{
-    AbantoUri, AdmModuleHeader, AepAppHeader, AppContext, DriverContext, VfsOpKind, VfsOpRequest,
-    ADM_MAGIC, ADM_VERSION, AEP_MAGIC, AEP_VERSION, PKG_KIND_ADM, PKG_KIND_AEP, PKG_KIND_UNKNOWN,
-    POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
+    AbantoUri, AbantoUriScheme, AdmModuleHeader, AepAppHeader, AppContext, DrivePartitionSlot,
+    DriverContext, PartitionTableSnapshot, VfsOpKind, VfsOpRequest, ABANTO_CFG_ESP_PATH,
+    ADM_MAGIC, ADM_VERSION, ADM_VFS_DATA_MAX, AEP_MAGIC, AEP_VERSION, FS_KIND_AFS24,
+    FS_KIND_FAT32_ESP, FS_KIND_NONE, FS_KIND_RAW, GPT_MAX_SLOTS, GPT_SNAPSHOT_MAGIC,
+    PKG_KIND_ADM, PKG_KIND_AEP, PKG_KIND_UNKNOWN, POWER_MODE_OFF, POWER_MODE_RESTART,
+    POWER_MODE_SLEEP, SETUP_SUBOP_DELETE_PART, SETUP_SUBOP_ENSURE_ESP,
+    SETUP_SUBOP_ESP_WRITE_CHUNK, SETUP_SUBOP_FORMAT_PART, SETUP_SUBOP_INSTALL_BOOT_TO_TARGET,
+    SETUP_SUBOP_LIST_VOLUMES, SETUP_SUBOP_NEW_PART, SETUP_SUBOP_RESCAN_MOUNTS,
+    SETUP_SUBOP_SCAN_GPT, SETUP_SUBOP_SET_TARGET_OS, SETUP_SUBOP_SHIFT, URI_ABANTO_ROOT,
+    URI_DRIVE_C_ROOT, URI_DRIVE_D_ROOT, URI_DRIVE_E_ROOT, URI_DRIVE_F_ROOT, VFS_CHUNK_FLAG_FINAL,
+    VFS_CHUNK_FLAG_FIRST, VFS_FLAG_CHUNK_IO, VFS_FLAG_SETUP_SUBOP,
 };
 pub use abanto_abi::syscall::{
     sys_console_write, sys_doorbell_register, sys_doorbell_ring, sys_exit, sys_gdi_dispatch,
@@ -741,6 +749,166 @@ impl SdkVfsClient {
         } else {
             Ok((req.bytes_transferred as usize).min(out.len()))
         }
+    }
+
+    pub fn read_file_chunk(
+        &self,
+        uri: &[u8],
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(usize, u64), i64> {
+        if self.fs_cap == 0 {
+            return Err(SdkError::MissingCapability as i64);
+        }
+        let mut req = VfsOpRequest::try_new(VfsOpKind::Cat, uri, b"")
+            .map_err(|_| SyscallError::InvalidUriScheme as i64)?;
+        req.flags = VFS_FLAG_CHUNK_IO;
+        req.arg[0..8].copy_from_slice(&offset.to_le_bytes());
+        req.arg[8..16].copy_from_slice(&(out.len() as u64).to_le_bytes());
+        req.arg_len = 24;
+        req.data_ptr = out.as_mut_ptr() as u64;
+        req.data_cap = out.len().min(ADM_VFS_DATA_MAX) as u32;
+        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        if rc < 0 {
+            Err(rc)
+        } else {
+            let total_size = u64::from_le_bytes([
+                req.arg[8], req.arg[9], req.arg[10], req.arg[11],
+                req.arg[12], req.arg[13], req.arg[14], req.arg[15],
+            ]);
+            Ok(((req.bytes_transferred as usize).min(out.len()), total_size))
+        }
+    }
+
+    pub fn write_file_chunk(
+        &self,
+        uri: &[u8],
+        offset: u64,
+        total_size: u64,
+        chunk_flags: u8,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if self.fs_cap == 0 {
+            return Err(SdkError::MissingCapability as i64);
+        }
+        let mut req = VfsOpRequest::try_new(VfsOpKind::Write, uri, b"")
+            .map_err(|_| SyscallError::InvalidUriScheme as i64)?;
+        req.flags = VFS_FLAG_CHUNK_IO;
+        req.arg[0..8].copy_from_slice(&offset.to_le_bytes());
+        req.arg[8..16].copy_from_slice(&total_size.to_le_bytes());
+        req.arg[16] = chunk_flags;
+        req.arg_len = 24;
+        req.data_ptr = data.as_ptr() as u64;
+        let len = data.len().min(ADM_VFS_DATA_MAX);
+        req.data_len = len as u32;
+        req.data_cap = len as u32;
+        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(req.bytes_transferred as usize)
+        }
+    }
+
+    pub fn setup_subop(
+        &self,
+        subop: u8,
+        path_hint: &[u8],
+        arg: &[u8],
+        in_data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if self.fs_cap == 0 {
+            return Err(SdkError::MissingCapability as i64);
+        }
+        let mut req = VfsOpRequest::EMPTY;
+        req.op = VfsOpKind::Status as u32;
+        req.flags = VFS_FLAG_SETUP_SUBOP | ((subop as u32) << SETUP_SUBOP_SHIFT);
+        let pl = path_hint.len().min(req.path.len());
+        req.path_len = pl as u16;
+        req.path[..pl].copy_from_slice(&path_hint[..pl]);
+        let al = arg.len().min(req.arg.len());
+        req.arg_len = al as u16;
+        req.arg[..al].copy_from_slice(&arg[..al]);
+        if !in_data.is_empty() {
+            let il = in_data.len().min(ADM_VFS_DATA_MAX);
+            req.data_ptr = in_data.as_ptr() as u64;
+            req.data_len = il as u32;
+            req.data_cap = il.max(out.len()).min(ADM_VFS_DATA_MAX) as u32;
+        } else {
+            req.data_ptr = out.as_mut_ptr() as u64;
+            req.data_cap = out.len().min(ADM_VFS_DATA_MAX) as u32;
+        }
+        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok((req.bytes_transferred as usize).min(out.len()))
+        }
+    }
+
+    fn parse_snapshot_op(&self, subop: u8, arg: &[u8]) -> Result<PartitionTableSnapshot, i64> {
+        let mut buf = [0u8; core::mem::size_of::<PartitionTableSnapshot>()];
+        let n = self.setup_subop(subop, b"", arg, &[], &mut buf)?;
+        if n < core::mem::size_of::<PartitionTableSnapshot>() {
+            return Err(SdkError::BufferTooSmall as i64);
+        }
+        let snap = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const PartitionTableSnapshot) };
+        if snap.magic != GPT_SNAPSHOT_MAGIC {
+            return Err(SdkError::InvalidHeader as i64);
+        }
+        Ok(snap)
+    }
+
+    pub fn scan_gpt(&self) -> Result<PartitionTableSnapshot, i64> {
+        self.parse_snapshot_op(SETUP_SUBOP_SCAN_GPT, b"")
+    }
+
+    pub fn ensure_esp(&self) -> Result<PartitionTableSnapshot, i64> {
+        self.parse_snapshot_op(SETUP_SUBOP_ENSURE_ESP, b"")
+    }
+
+    pub fn create_partition_mib(
+        &self,
+        size_mib: u64,
+        label: &[u8],
+    ) -> Result<PartitionTableSnapshot, i64> {
+        let mut arg = [0u8; 40];
+        arg[0..8].copy_from_slice(&size_mib.to_le_bytes());
+        let l = label.len().min(32);
+        arg[8..8 + l].copy_from_slice(&label[..l]);
+        self.parse_snapshot_op(SETUP_SUBOP_NEW_PART, &arg)
+    }
+
+    pub fn format_partition(&self, slot_idx: u8) -> Result<PartitionTableSnapshot, i64> {
+        let arg = [slot_idx];
+        self.parse_snapshot_op(SETUP_SUBOP_FORMAT_PART, &arg)
+    }
+
+    pub fn delete_partition(&self, slot_idx: u8) -> Result<PartitionTableSnapshot, i64> {
+        let arg = [slot_idx, 0];
+        self.parse_snapshot_op(SETUP_SUBOP_DELETE_PART, &arg)
+    }
+
+    pub fn set_target_os_partition(&self, slot_idx: u8) -> Result<PartitionTableSnapshot, i64> {
+        let arg = [slot_idx];
+        self.parse_snapshot_op(SETUP_SUBOP_SET_TARGET_OS, &arg)
+    }
+
+    pub fn esp_write_file_chunk(
+        &self,
+        esp_path: &[u8],
+        offset: u64,
+        total_size: u64,
+        chunk_flags: u8,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        let mut arg = [0u8; 24];
+        arg[0..8].copy_from_slice(&offset.to_le_bytes());
+        arg[8..16].copy_from_slice(&total_size.to_le_bytes());
+        arg[16] = chunk_flags;
+        let mut dummy = [0u8; 0];
+        self.setup_subop(SETUP_SUBOP_ESP_WRITE_CHUNK, esp_path, &arg, data, &mut dummy)
     }
 }
 

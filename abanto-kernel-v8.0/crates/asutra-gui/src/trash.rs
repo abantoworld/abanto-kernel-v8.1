@@ -9,7 +9,7 @@
 //! - Uses safe little-endian serialization with zero heap allocation (`no alloc`, `no Box`,
 //!   `no Vec`, `no String`, `no POSIX`).
 
-use abanto_abi::module_lifecycle::{AbantoUri, AbantoUriScheme};
+use abanto_abi::module_lifecycle::AbantoUri;
 use abanto_abi::syscall::sys_query_clock;
 
 use crate::core::{GuiVfsClient, LineFmt};
@@ -280,11 +280,7 @@ pub fn ensure_parent_dirs(volume: &mut GuiVfsClient, uri: &[u8]) {
     if rel.is_empty() {
         return;
     }
-    let prefix: &[u8] = if parsed.scheme == AbantoUriScheme::Usb0 {
-        b"usb0://"
-    } else {
-        b"abanto://"
-    };
+    let prefix = parsed.scheme.prefix();
     let mut step = [0u8; 96];
     let pl = prefix.len();
     step[..pl].copy_from_slice(prefix);
@@ -417,6 +413,10 @@ fn extract_item_name(uri: &[u8], out: &mut [u8; MAX_TRASH_NAME]) -> usize {
 fn is_protected_trash_uri(uri: &[u8]) -> bool {
     uri == b"abanto://"
         || uri == b"usb0://"
+        || uri == b"C://"
+        || uri == b"D://"
+        || uri == b"E://"
+        || uri == b"F://"
         || uri == b"abanto://trash"
         || uri == b"abanto://trash/"
         || uri == TRASH_INDEX_URI
