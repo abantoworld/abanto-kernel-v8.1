@@ -14,7 +14,6 @@ pub use chrome::*;
 pub use explorer::*;
 pub use firefox::*;
 pub use firefox_dl::*;
-pub use firefox_html::*;
 pub use osk::*;
 pub use terminal::*;
 

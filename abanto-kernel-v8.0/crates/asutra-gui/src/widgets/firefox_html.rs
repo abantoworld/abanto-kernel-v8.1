@@ -302,8 +302,8 @@ enum BlockStyle {
     Link,
 }
 
-struct HtmlRendererCtx<'a> {
-    canvas: Option<&'a GpuCanvas>,
+struct HtmlRendererCtx<'a, 'b> {
+    canvas: Option<&'a GpuCanvas<'b>>,
     view: Rect,
     scroll_y: i32,
     cur_y: i32,
@@ -324,7 +324,7 @@ struct HtmlRendererCtx<'a> {
     content_height: i32,
 }
 
-impl<'a> HtmlRendererCtx<'a> {
+impl<'a, 'b> HtmlRendererCtx<'a, 'b> {
     fn flush_line(&mut self, add_gap: i32) {
         if self.line_len == 0 {
             if add_gap > 0 {
@@ -430,7 +430,7 @@ impl<'a> HtmlRendererCtx<'a> {
 /// Returns `(content_height_px, find_match_count)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_streaming_html(
-    canvas: Option<&GpuCanvas>,
+    canvas: Option<&GpuCanvas<'_>>,
     html: &[u8],
     view: Rect,
     scroll_y: i32,
