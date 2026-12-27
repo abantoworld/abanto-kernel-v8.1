@@ -177,7 +177,7 @@ typedef struct Adm8SecureHeader {
     uint8_t  kem_ct[768];
     uint8_t  nonce[12];
     uint8_t  poly1305_tag[16];
-    uint32_t reserved2;
+    uint32_t bss_len;           /* Uninitialized .bss zero-fill bytes (0 for legacy) */
     uint8_t  auth_tag[32];
 } Adm8SecureHeader;
 

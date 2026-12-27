@@ -74,7 +74,7 @@ pub struct Adm8SecureHeader {
     pub kem_ct: [u8; MLKEM_CT_BYTES],
     pub nonce: [u8; 12],
     pub poly1305_tag: [u8; 16],
-    pub reserved2: u32,
+    pub bss_len: u32,
     pub auth_tag: [u8; 32],
 }
 
@@ -168,7 +168,7 @@ pub fn parse_adm_secure_header(bytes: &[u8]) -> Result<Adm8SecureHeader, AdmPqcE
     nonce.copy_from_slice(&bytes[800..812]);
     let mut poly1305_tag = [0u8; 16];
     poly1305_tag.copy_from_slice(&bytes[812..828]);
-    let reserved2 = read_u32_le(bytes, 828);
+    let bss_len = read_u32_le(bytes, 828);
     let mut auth_tag = [0u8; 32];
     auth_tag.copy_from_slice(&bytes[832..864]);
 
@@ -188,7 +188,7 @@ pub fn parse_adm_secure_header(bytes: &[u8]) -> Result<Adm8SecureHeader, AdmPqcE
         kem_ct,
         nonce,
         poly1305_tag,
-        reserved2,
+        bss_len,
         auth_tag,
     })
 }
@@ -213,7 +213,7 @@ pub fn write_adm_secure_header(
     out[32..800].copy_from_slice(&env.kem_ct);
     out[800..812].copy_from_slice(&env.nonce);
     out[812..828].copy_from_slice(&env.poly1305_tag);
-    out[828..832].copy_from_slice(&env.reserved2.to_le_bytes());
+    out[828..832].copy_from_slice(&env.bss_len.to_le_bytes());
     out[832..864].copy_from_slice(&env.auth_tag);
 }
 
@@ -274,6 +274,9 @@ pub fn verify_adm_pqc_signature(
     if drv_len == 0 || drv_len.checked_add(ADM_PQC_ENVELOPE_SIZE) != Some(payload_size) {
         return Err(AdmPqcError::SizeMismatch);
     }
+    let _total_mem = drv_len
+        .checked_add(env.bss_len as usize)
+        .ok_or(AdmPqcError::SizeMismatch)?;
 
     let hdr_entry = hdr.entry_offset;
     let hdr_unload = hdr.unload_offset;
@@ -340,7 +343,9 @@ pub fn unseal_adm_pqc_in_place(
 ) -> Result<(AdmModuleHeader, Adm8SecureHeader, usize), AdmPqcError> {
     let (hdr, env) = verify_adm_pqc_signature(raw)?;
     let drv_len = env.payload_len as usize;
-    if domain_pages.len() < drv_len {
+    let bss_len = env.bss_len as usize;
+    let total_mem = drv_len.checked_add(bss_len).ok_or(AdmPqcError::SizeMismatch)?;
+    if domain_pages.len() < total_mem {
         return Err(AdmPqcError::OutputBufferTooSmall);
     }
 
@@ -366,6 +371,10 @@ pub fn unseal_adm_pqc_in_place(
         zeroize_bytes(&mut shake_seed);
     }
 
+    if bss_len > 0 {
+        zeroize_bytes(&mut domain_pages[drv_len..total_mem]);
+    }
+
     Ok((hdr, env, drv_len))
 }
 
@@ -381,10 +390,38 @@ pub fn sign_and_optionally_seal_adm_pqc(
     seal_payload: bool,
     out: &mut [u8],
 ) -> Result<usize, AdmPqcError> {
+    sign_and_optionally_seal_adm_pqc_with_bss(
+        module_id,
+        pci_vendor_id,
+        pci_device_id,
+        entry_offset,
+        unload_offset,
+        payload,
+        0,
+        seal_payload,
+        out,
+    )
+}
+
+/// Zero-heap `ADM8` v2 signer storing separated `.bss` byte length in `Adm8SecureHeader::bss_len`.
+pub fn sign_and_optionally_seal_adm_pqc_with_bss(
+    module_id: u16,
+    pci_vendor_id: u16,
+    pci_device_id: u16,
+    entry_offset: u32,
+    unload_offset: u32,
+    payload: &[u8],
+    bss_len: u32,
+    seal_payload: bool,
+    out: &mut [u8],
+) -> Result<usize, AdmPqcError> {
     let drv_len = payload.len();
     if drv_len == 0 {
         return Err(AdmPqcError::SizeMismatch);
     }
+    let _total_mem = drv_len
+        .checked_add(bss_len as usize)
+        .ok_or(AdmPqcError::SizeMismatch)?;
     if (entry_offset as usize) >= drv_len || (unload_offset as usize) >= drv_len {
         return Err(AdmPqcError::OffsetOutOfBounds);
     }
@@ -451,7 +488,7 @@ pub fn sign_and_optionally_seal_adm_pqc(
         kem_ct,
         nonce,
         poly1305_tag: [0u8; 16],
-        reserved2: 0,
+        bss_len,
         auth_tag: [0u8; 32],
     };
     let mut env_bytes = [0u8; ADM_PQC_ENVELOPE_SIZE];

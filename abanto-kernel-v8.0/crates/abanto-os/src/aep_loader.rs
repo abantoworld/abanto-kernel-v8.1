@@ -14,7 +14,7 @@ use abanto_abi::module_format::fnv1a_64;
 use abanto_abi::module_lifecycle::{AepAppHeader, AEP_MAGIC, AEP_VERSION};
 use abanto_sdk::pqc_aep::{
     decrypt_aep_pqc_in_place, is_aep_pqc_encrypted, verify_aep_pqc_seal, zeroize_bytes,
-    AepPqcError, AEP8_FLAG_PQC_ENCRYPTED,
+    AepPqcError, AEP8_FLAG_PQC_ENCRYPTED, AEP_PQC_ENVELOPE_SIZE,
 };
 
 /// Isolated zero-heap static `.bss` staging pages simulating the Ring-3 domain map
@@ -35,7 +35,15 @@ pub struct LoadedAepInfo {
     pub entry_offset: u32,
     pub exit_offset: u32,
     pub plaintext_len: usize,
+    pub bss_len: usize,
     pub pqc_encrypted: bool,
+}
+
+impl LoadedAepInfo {
+    #[inline]
+    pub const fn total_mem_len(&self) -> usize {
+        self.plaintext_len.saturating_add(self.bss_len)
+    }
 }
 
 /// Errors emitted when rejecting malformed or tampered `.aep` binaries.
@@ -81,6 +89,7 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             entry_offset: hdr.entry_offset,
             exit_offset: hdr.exit_offset,
             plaintext_len: env.plaintext_len as usize,
+            bss_len: env.bss_len as usize,
             pqc_encrypted: true,
         })
     } else {
@@ -93,6 +102,7 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             entry_offset: hdr.entry_offset,
             exit_offset: hdr.exit_offset,
             plaintext_len: payload.len(),
+            bss_len: 0,
             pqc_encrypted: false,
         })
     }
@@ -112,6 +122,12 @@ pub fn load_and_decrypt_aep_into_domain(
                 zeroize_bytes(domain_pages);
                 AepLoadError::TamperDetected(e)
             })?;
+        let bss_len = if raw.len() >= AepAppHeader::SIZE + AEP_PQC_ENVELOPE_SIZE {
+            let b = &raw[AepAppHeader::SIZE + 812..AepAppHeader::SIZE + 816];
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+        } else {
+            0
+        };
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -119,6 +135,7 @@ pub fn load_and_decrypt_aep_into_domain(
             entry_offset: hdr.entry_offset,
             exit_offset: hdr.exit_offset,
             plaintext_len: pt_len,
+            bss_len,
             pqc_encrypted: true,
         })
     } else {
@@ -135,6 +152,7 @@ pub fn load_and_decrypt_aep_into_domain(
             entry_offset: hdr.entry_offset,
             exit_offset: hdr.exit_offset,
             plaintext_len: payload.len(),
+            bss_len: 0,
             pqc_encrypted: false,
         })
     }
@@ -152,13 +170,17 @@ pub fn verify_and_decrypt_staged(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadErr
 /// unmodified Ring-0 kernel maps executable `app_main` code directly at `AEP_APP_BASE_VA`.
 pub fn build_kernel_aep_image(info: &LoadedAepInfo) -> Option<&'static [u8]> {
     let pt_len = info.plaintext_len;
-    if pt_len == 0 || pt_len > MAX_VFS_IO_BYTES {
+    let total_mem = pt_len.checked_add(info.bss_len)?;
+    if pt_len == 0 || total_mem > MAX_VFS_IO_BYTES {
         return None;
     }
     let domain_pages = unsafe { &*core::ptr::addr_of!(AEP_DOMAIN_PAGES) };
     let out = unsafe { &mut *core::ptr::addr_of_mut!(AEP_EXEC_IMAGE) };
-    let payload = &domain_pages[..pt_len];
-    let checksum = fnv1a_64(payload);
+    out[32..32 + pt_len].copy_from_slice(&domain_pages[..pt_len]);
+    if info.bss_len > 0 {
+        out[32 + pt_len..32 + total_mem].fill(0);
+    }
+    let checksum = fnv1a_64(&out[32..32 + total_mem]);
     let clean_flags = info.window_flags & !AEP8_FLAG_PQC_ENCRYPTED;
 
     out[0..4].copy_from_slice(&AEP_MAGIC);
@@ -168,10 +190,9 @@ pub fn build_kernel_aep_image(info: &LoadedAepInfo) -> Option<&'static [u8]> {
     out[10..12].copy_from_slice(&clean_flags.to_le_bytes());
     out[12..16].copy_from_slice(&info.entry_offset.to_le_bytes());
     out[16..20].copy_from_slice(&info.exit_offset.to_le_bytes());
-    out[20..24].copy_from_slice(&(pt_len as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&(total_mem as u32).to_le_bytes());
     out[24..32].copy_from_slice(&checksum.to_le_bytes());
-    out[32..32 + pt_len].copy_from_slice(payload);
-    Some(&out[..32 + pt_len])
+    Some(&out[..32 + total_mem])
 }
 
 /// Volatile-zeroizes the isolated Ring-3 staging pages and flat exec image after handoff.

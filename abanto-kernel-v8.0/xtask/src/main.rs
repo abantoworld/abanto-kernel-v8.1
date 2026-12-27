@@ -719,6 +719,27 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         &aep_keyboard_bytes,
     );
 
+    write_catalog_bundle(
+        &build_dir.join("abanto-catalog.bin"),
+        &[
+            ("abanto://samples/audio.adm", 1, &adm_v1_bytes),
+            ("abanto://samples/audio_v2.adm", 1, &adm_v2_bytes),
+            ("abanto://samples/videoplayer.aep", 2, &aep_video_bytes),
+            ("abanto://samples/firefox.aep", 2, &aep_firefox_bytes),
+            ("abanto://samples/abantofs.adm", 1, &adm_abantofs_bytes),
+            ("abanto://samples/ata_ahci.adm", 1, &adm_ata_ahci_bytes),
+            ("abanto://samples/acpi_power.adm", 1, &adm_acpi_power_bytes),
+            ("abanto://samples/netstack.adm", 1, &adm_netstack_bytes),
+            ("abanto://samples/ps2_mouse.adm", 1, &adm_ps2_mouse_bytes),
+            ("abanto://samples/usb_xhci_hid.adm", 1, &adm_usb_hid_bytes),
+            ("abanto://samples/hybrid_input.adm", 1, &adm_hybrid_input_bytes),
+            ("abanto://samples/asutra_gpu.adm", 1, &adm_asutra_gpu_bytes),
+            ("abanto://samples/chrome.aep", 2, &aep_chrome_bytes),
+            ("abanto://samples/keyboard.aep", 2, &aep_keyboard_bytes),
+            ("abanto://updates/abantofs_v25.adm", 1, &adm_abantofs_v25_bytes),
+        ],
+    );
+
     println!(
         "[xtask] Build complete (Custom 32-Byte ABANTO Formats + ADM8 Drivers + AEP8 Apps + Dual-GPT AFS24):\n  \
          - build/abanto-kernel.akb ({} bytes, magic=AKB8, fnv64={:#018x})\n  \
@@ -1055,7 +1076,7 @@ fn strip_and_extract_flat(
     base_va: u64,
     entry_sym: &str,
     exit_sym: &str,
-) -> (Vec<u8>, u32, u32) {
+) -> (Vec<u8>, u32, u32, u32) {
     let e_entry = read_u64_le(elf, 24);
     let entry_va = find_elf64_symbol_vaddr(elf, entry_sym).unwrap_or(e_entry);
     let exit_va = find_elf64_symbol_vaddr(elf, exit_sym)
@@ -1086,8 +1107,9 @@ fn strip_and_extract_flat(
     let e_phentsize = read_u16_le(&working_elf, 54) as usize;
     let e_phnum = read_u16_le(&working_elf, 56) as usize;
 
-    let mut max_vaddr = base_va;
-    let mut segments: Vec<(usize, u64, usize, usize)> = Vec::new();
+    let mut init_end = base_va;
+    let mut mem_end = base_va;
+    let mut segments: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
         if read_u32_le(&working_elf, off) != 1 {
@@ -1107,14 +1129,24 @@ fn strip_and_extract_flat(
             base_va,
             elf_path.display()
         );
-        max_vaddr = max_vaddr.max(p_vaddr + p_memsz as u64);
-        segments.push((p_offset, p_vaddr, p_filesz, p_memsz));
+        if p_filesz > 0 {
+            assert!(
+                p_offset.checked_add(p_filesz).map_or(false, |end| end <= working_elf.len()),
+                "Segment offset/filesz out of bounds in {}",
+                elf_path.display()
+            );
+            init_end = init_end.max(p_vaddr + p_filesz as u64);
+        }
+        mem_end = mem_end.max(p_vaddr + p_memsz as u64);
+        segments.push((p_offset, p_vaddr, p_filesz));
     }
 
-    let payload_size = (max_vaddr - base_va) as usize;
-    assert!(payload_size > 0, "Empty flat payload in {}", elf_path.display());
-    let mut payload = vec![0u8; payload_size];
-    for (p_offset, p_vaddr, p_filesz, _) in segments {
+    let init_size = (init_end - base_va) as usize;
+    assert!(init_size > 0, "Empty initialized flat payload in {}", elf_path.display());
+    let bss_len = u32::try_from(mem_end.saturating_sub(init_end))
+        .unwrap_or_else(|_| panic!(".bss span exceeds u32 in {}", elf_path.display()));
+    let mut payload = vec![0u8; init_size];
+    for (p_offset, p_vaddr, p_filesz) in segments {
         if p_filesz > 0 {
             let rel = (p_vaddr - base_va) as usize;
             payload[rel..rel + p_filesz].copy_from_slice(&working_elf[p_offset..p_offset + p_filesz]);
@@ -1123,7 +1155,7 @@ fn strip_and_extract_flat(
 
     let entry_offset = (entry_va - base_va) as u32;
     let exit_offset = (exit_va - base_va) as u32;
-    (payload, entry_offset, exit_offset)
+    (payload, bss_len, entry_offset, exit_offset)
 }
 
 /// Packs a `#![no_std]` or freestanding C driver ELF64 into a symbol-stripped `ADM8` v2
@@ -1143,7 +1175,7 @@ fn pack_adm_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "Driver {} is not ELF64", elf_path.display());
 
-    let (payload, entry_offset, unload_offset) =
+    let (payload, bss_len, entry_offset, unload_offset) =
         strip_and_extract_flat(&elf, elf_path, ADM_MODULE_BASE_VA, "module_init", "module_unload");
     let body_len = ADM_PQC_ENVELOPE_SIZE + payload.len();
 
@@ -1215,7 +1247,7 @@ fn pack_adm_file(
     aad.extend_from_slice(&env[..ADM_ENV_POLY_PREFIX_LEN]);
     let poly_tag = poly1305_mac(&otk, &aad, &drv_body);
     env[812..828].copy_from_slice(&poly_tag);
-    env[828..832].copy_from_slice(&0u32.to_le_bytes());
+    env[828..832].copy_from_slice(&bss_len.to_le_bytes());
 
     let auth_tag = sha3_256_parts(&[
         b"SLHDSA8-ADM8-V2-TAG!",
@@ -1246,7 +1278,7 @@ fn pack_adm_file(
         exit(1);
     });
     println!(
-        "[xtask] Packed ADM8-PQC v2 ({}) {} -> {} (id={}, vid:did={:04x}:{:04x}, init=+{:#x}, unload=+{:#x}, drv={}B, total={}B)",
+        "[xtask] Packed ADM8-PQC v2 ({}) {} -> {} (id={}, vid:did={:04x}:{:04x}, init=+{:#x}, unload=+{:#x}, drv={}B, bss={}B, total={}B)",
         if seal_payload { "stripped+signed+sealed" } else { "stripped+signed" },
         elf_path.display(),
         out_path.display(),
@@ -1256,11 +1288,12 @@ fn pack_adm_file(
         entry_offset,
         unload_offset,
         payload.len(),
+        bss_len,
         out.len()
     );
 }
 
-/// Legacy unsigned flat ADM8 v1 packer (retained solely for backward-compat / rejection testing).
+/// Legacy unsigned flat ADM8 v1 packer (materializes zero-filled `.bss` tail for unmodified Ring-0 kernel).
 fn pack_adm_legacy_file(
     elf_path: &Path,
     out_path: &Path,
@@ -1274,8 +1307,13 @@ fn pack_adm_legacy_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "Driver {} is not ELF64", elf_path.display());
 
-    let (payload, entry_offset, unload_offset) =
+    let (init_payload, bss_len, entry_offset, unload_offset) =
         strip_and_extract_flat(&elf, elf_path, ADM_MODULE_BASE_VA, "module_init", "module_unload");
+    let init_len = init_payload.len();
+    let mut payload = init_payload;
+    if bss_len > 0 {
+        payload.resize(init_len + bss_len as usize, 0);
+    }
     let checksum = fnv1a_64(&payload);
 
     let mut out = Vec::with_capacity(32 + payload.len());
@@ -1295,7 +1333,7 @@ fn pack_adm_legacy_file(
         exit(1);
     });
     println!(
-        "[xtask] Packed ADM8 legacy (unsigned) {} -> {} (id={}, vid:did={:04x}:{:04x}, init=+{:#x}, unload=+{:#x}, {}B)",
+        "[xtask] Packed ADM8 legacy (unsigned) {} -> {} (id={}, vid:did={:04x}:{:04x}, init=+{:#x}, unload=+{:#x}, init={}B, bss={}B, total={}B)",
         elf_path.display(),
         out_path.display(),
         module_id,
@@ -1303,6 +1341,8 @@ fn pack_adm_legacy_file(
         pci_device_id,
         entry_offset,
         unload_offset,
+        init_len,
+        bss_len,
         payload.len()
     );
 }
@@ -1536,7 +1576,7 @@ fn mlkem512_encapsulate_for_system(coins: &[u8; 32]) -> ([u8; MLKEM_CT_BYTES], [
 /// Strips ELF debug/symbol metadata using `llvm-strip --strip-all` or `strip --strip-all`
 /// if available, then extracts ONLY flat `PT_LOAD` executable/rodata/data bytes anchored
 /// at `AEP_APP_BASE_VA` with zero container headers (no ELF/ZIP/TAR).
-fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32) {
+fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32, u32) {
     let e_entry = read_u64_le(elf, 24);
     let main_va = find_elf64_symbol_vaddr(elf, "app_main").unwrap_or(e_entry);
     let close_va = find_elf64_symbol_vaddr(elf, "app_close")
@@ -1569,8 +1609,9 @@ fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32
     let e_phentsize = read_u16_le(&working_elf, 54) as usize;
     let e_phnum = read_u16_le(&working_elf, 56) as usize;
 
-    let mut max_vaddr = AEP_APP_BASE_VA;
-    let mut segments: Vec<(usize, u64, usize, usize)> = Vec::new();
+    let mut init_end = AEP_APP_BASE_VA;
+    let mut mem_end = AEP_APP_BASE_VA;
+    let mut segments: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
         if read_u32_le(&working_elf, off) != 1 {
@@ -1588,14 +1629,24 @@ fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32
             "App VA below AEP_APP_BASE_VA in {}",
             elf_path.display()
         );
-        max_vaddr = max_vaddr.max(p_vaddr + p_memsz as u64);
-        segments.push((p_offset, p_vaddr, p_filesz, p_memsz));
+        if p_filesz > 0 {
+            assert!(
+                p_offset.checked_add(p_filesz).map_or(false, |end| end <= working_elf.len()),
+                "App segment offset/filesz out of bounds in {}",
+                elf_path.display()
+            );
+            init_end = init_end.max(p_vaddr + p_filesz as u64);
+        }
+        mem_end = mem_end.max(p_vaddr + p_memsz as u64);
+        segments.push((p_offset, p_vaddr, p_filesz));
     }
 
-    let payload_size = (max_vaddr - AEP_APP_BASE_VA) as usize;
-    assert!(payload_size > 0, "Empty flat payload in {}", elf_path.display());
-    let mut payload = vec![0u8; payload_size];
-    for (p_offset, p_vaddr, p_filesz, _) in segments {
+    let init_size = (init_end - AEP_APP_BASE_VA) as usize;
+    assert!(init_size > 0, "Empty initialized flat payload in {}", elf_path.display());
+    let bss_len = u32::try_from(mem_end.saturating_sub(init_end))
+        .unwrap_or_else(|_| panic!(".bss span exceeds u32 in {}", elf_path.display()));
+    let mut payload = vec![0u8; init_size];
+    for (p_offset, p_vaddr, p_filesz) in segments {
         if p_filesz > 0 {
             let rel = (p_vaddr - AEP_APP_BASE_VA) as usize;
             payload[rel..rel + p_filesz].copy_from_slice(&working_elf[p_offset..p_offset + p_filesz]);
@@ -1604,7 +1655,7 @@ fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32
 
     let entry_offset = (main_va - AEP_APP_BASE_VA) as u32;
     let exit_offset = (close_va - AEP_APP_BASE_VA) as u32;
-    (payload, entry_offset, exit_offset)
+    (payload, bss_len, entry_offset, exit_offset)
 }
 
 /// Packs a `#![no_std]` or freestanding C user app ELF64 into a **non-extractable**
@@ -1623,7 +1674,7 @@ fn pack_aep_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "App {} is not ELF64", elf_path.display());
 
-    let (payload, entry_offset, exit_offset) = strip_and_extract_aep_flat(&elf, elf_path);
+    let (payload, bss_len, entry_offset, exit_offset) = strip_and_extract_aep_flat(&elf, elf_path);
     let body_len = AEP_PQC_ENVELOPE_SIZE + payload.len();
     let flagged = window_flags | AEP8_FLAG_PQC_ENCRYPTED;
 
@@ -1688,7 +1739,7 @@ fn pack_aep_file(
     aad.extend_from_slice(&env[..784]);
     let poly_tag = poly1305_mac(&otk, &aad, &ct);
     env[796..812].copy_from_slice(&poly_tag);
-    env[812..816].copy_from_slice(&0u32.to_le_bytes());
+    env[812..816].copy_from_slice(&bss_len.to_le_bytes());
 
     // Compute SLH-DSA / SHA3-256 authentication tag over (ss || hdr_bytes || env[0..816] || ct)
     let auth_tag = sha3_256_parts(&[
@@ -1721,7 +1772,7 @@ fn pack_aep_file(
         exit(1);
     });
     println!(
-        "[xtask] Packed AEP8-PQC v2 (stripped + ML-KEM-512 + SHAKE-256 + ChaCha20-Poly1305 + SLH-DSA) {} -> {} (app_id={}, rev={}, main=+{:#x}, close=+{:#x}, pt={}B, total={}B)",
+        "[xtask] Packed AEP8-PQC v2 (stripped + ML-KEM-512 + SHAKE-256 + ChaCha20-Poly1305 + SLH-DSA) {} -> {} (app_id={}, rev={}, main=+{:#x}, close=+{:#x}, pt={}B, bss={}B, total={}B)",
         elf_path.display(),
         out_path.display(),
         app_id,
@@ -1729,11 +1780,12 @@ fn pack_aep_file(
         entry_offset,
         exit_offset,
         payload.len(),
+        bss_len,
         out.len()
     );
 }
 
-/// Legacy unencrypted flat AEP8 v1 packer (retained solely for backward-compat testing).
+/// Legacy unencrypted flat AEP8 v1 packer (materializes zero-filled `.bss` tail for unmodified Ring-0 kernel).
 fn pack_aep_legacy_file(
     elf_path: &Path,
     out_path: &Path,
@@ -1747,7 +1799,12 @@ fn pack_aep_legacy_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "App {} is not ELF64", elf_path.display());
 
-    let (payload, entry_offset, exit_offset) = strip_and_extract_aep_flat(&elf, elf_path);
+    let (init_payload, bss_len, entry_offset, exit_offset) = strip_and_extract_aep_flat(&elf, elf_path);
+    let init_len = init_payload.len();
+    let mut payload = init_payload;
+    if bss_len > 0 {
+        payload.resize(init_len + bss_len as usize, 0);
+    }
     let checksum = fnv1a_64(&payload);
 
     let mut out = Vec::with_capacity(32 + payload.len());
@@ -1767,14 +1824,97 @@ fn pack_aep_legacy_file(
         exit(1);
     });
     println!(
-        "[xtask] Packed AEP8-LEGACY {} -> {} (app_id={}, rev={}, main=+{:#x}, close=+{:#x}, {}B)",
+        "[xtask] Packed AEP8-LEGACY {} -> {} (app_id={}, rev={}, main=+{:#x}, close=+{:#x}, init={}B, bss={}B, total={}B)",
         elf_path.display(),
         out_path.display(),
         app_id,
         app_rev,
         entry_offset,
         exit_offset,
+        init_len,
+        bss_len,
         payload.len()
+    );
+}
+
+/// Emits a zero-copy offset-indexed `ACAT` v1 catalog bundle (`build/abanto-catalog.bin`)
+/// matching `crates/abanto-os/src/catalog.rs` bit-for-bit with no per-package size cap.
+fn write_catalog_bundle(out_path: &Path, entries: &[(&str, u8, &[u8])]) {
+    const CATALOG_HEADER_SIZE: usize = 32;
+    const CATALOG_ENTRY_SIZE: usize = 96;
+    const CATALOG_FLAG_PQC_V2: u32 = 1 << 0;
+    const CATALOG_FLAG_BSS_SEPARATED: u32 = 1 << 1;
+
+    let table_offset = CATALOG_HEADER_SIZE;
+    let arena_offset = table_offset + entries.len() * CATALOG_ENTRY_SIZE;
+    let arena_size: usize = entries.iter().map(|(_, _, b)| b.len()).sum();
+    let total_bytes = arena_offset + arena_size;
+
+    let mut out = vec![0u8; total_bytes];
+    let mut cursor = arena_offset;
+    let mut bundle_flags = 0u32;
+
+    for (idx, &(uri, pkg_kind, data)) in entries.iter().enumerate() {
+        assert!(!data.is_empty(), "Catalog entry {uri} is empty");
+        let uri_bytes = uri.as_bytes();
+        assert!(uri_bytes.len() <= 64, "Catalog URI exceeds 64 bytes: {uri}");
+
+        let (bss_len, mut entry_flags) = if pkg_kind == 1
+            && data.len() >= 32 + ADM_PQC_ENVELOPE_SIZE
+            && &data[32..36] == &ADM_PQC_MAGIC
+        {
+            (read_u32_le(data, 32 + 828), CATALOG_FLAG_PQC_V2)
+        } else if pkg_kind == 2
+            && data.len() >= 32 + AEP_PQC_ENVELOPE_SIZE
+            && &data[32..36] == &AEP_PQC_MAGIC
+        {
+            (read_u32_le(data, 32 + 812), CATALOG_FLAG_PQC_V2)
+        } else {
+            (0, 0)
+        };
+        if bss_len > 0 {
+            entry_flags |= CATALOG_FLAG_BSS_SEPARATED;
+        }
+        bundle_flags |= entry_flags;
+
+        let fnv = fnv1a_64(data);
+        let byte_offset = u32::try_from(cursor).expect("catalog offset exceeds u32");
+        let payload_len = u32::try_from(data.len()).expect("catalog payload exceeds u32");
+
+        let off = table_offset + idx * CATALOG_ENTRY_SIZE;
+        out[off..off + 4].copy_from_slice(&byte_offset.to_le_bytes());
+        out[off + 4..off + 8].copy_from_slice(&payload_len.to_le_bytes());
+        out[off + 8..off + 12].copy_from_slice(&bss_len.to_le_bytes());
+        out[off + 12..off + 16].copy_from_slice(&entry_flags.to_le_bytes());
+        out[off + 16..off + 24].copy_from_slice(&fnv.to_le_bytes());
+        out[off + 24] = uri_bytes.len() as u8;
+        out[off + 25] = pkg_kind;
+        out[off + 32..off + 32 + uri_bytes.len()].copy_from_slice(uri_bytes);
+
+        out[cursor..cursor + data.len()].copy_from_slice(data);
+        cursor += data.len();
+    }
+
+    let index_fnv = fnv1a_64(&out[table_offset..arena_offset]);
+    out[0..4].copy_from_slice(b"ACAT");
+    out[4..6].copy_from_slice(&1u16.to_le_bytes());
+    out[6..8].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    out[8..12].copy_from_slice(&(table_offset as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(arena_offset as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(total_bytes as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&bundle_flags.to_le_bytes());
+    out[24..32].copy_from_slice(&index_fnv.to_le_bytes());
+
+    fs::write(out_path, &out).unwrap_or_else(|e| {
+        eprintln!("[xtask] Failed to write {}: {e}", out_path.display());
+        exit(1);
+    });
+    println!(
+        "[xtask] Wrote zero-copy ACAT v1 catalog bundle {} ({} entries, {} bytes, table_fnv64={:#018x})",
+        out_path.display(),
+        entries.len(),
+        total_bytes,
+        index_fnv
     );
 }
 

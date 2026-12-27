@@ -1885,7 +1885,7 @@ fn strip_and_extract_flat(
     base_va: u64,
     entry_sym: &str,
     exit_sym: &str,
-) -> (Vec<u8>, u32, u32) {
+) -> (Vec<u8>, u32, u32, u32) {
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" {
         die(&format!("{} is not a valid ELF64 binary", elf_path.display()));
     }
@@ -1924,7 +1924,8 @@ fn strip_and_extract_flat(
     let e_phentsize = read_u16_le(&working_elf, 54) as usize;
     let e_phnum = read_u16_le(&working_elf, 56) as usize;
 
-    let mut max_vaddr = base_va;
+    let mut init_end = base_va;
+    let mut mem_end = base_va;
     let mut segments: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
@@ -1944,28 +1945,36 @@ fn strip_and_extract_flat(
         if p_vaddr < base_va {
             die(&format!("Segment VA {p_vaddr:#x} below base VA {base_va:#x}"));
         }
-        max_vaddr = max_vaddr.max(p_vaddr + p_memsz as u64);
+        if p_filesz > 0 {
+            if p_offset.checked_add(p_filesz).map_or(true, |end| end > working_elf.len()) {
+                die(&format!("Segment offset/filesz out of bounds in {}", elf_path.display()));
+            }
+            init_end = init_end.max(p_vaddr + p_filesz as u64);
+        }
+        mem_end = mem_end.max(p_vaddr + p_memsz as u64);
         segments.push((p_offset, p_vaddr, p_filesz));
     }
 
-    let payload_size = (max_vaddr - base_va) as usize;
-    if payload_size == 0 {
-        die(&format!("Empty PT_LOAD payload in {}", elf_path.display()));
+    let init_size = (init_end - base_va) as usize;
+    if init_size == 0 {
+        die(&format!("Empty initialized PT_LOAD payload in {}", elf_path.display()));
     }
-    let mut payload = vec![0u8; payload_size];
+    let bss_len = u32::try_from(mem_end.saturating_sub(init_end))
+        .unwrap_or_else(|_| die(&format!(".bss span exceeds u32 in {}", elf_path.display())));
+    let mut payload = vec![0u8; init_size];
     for (p_offset, p_vaddr, p_filesz) in segments {
-        if p_filesz > 0 && p_offset + p_filesz <= working_elf.len() {
+        if p_filesz > 0 {
             let rel = (p_vaddr - base_va) as usize;
             payload[rel..rel + p_filesz].copy_from_slice(&working_elf[p_offset..p_offset + p_filesz]);
         }
     }
 
-    (payload, (entry_va - base_va) as u32, (exit_va - base_va) as u32)
+    (payload, bss_len, (entry_va - base_va) as u32, (exit_va - base_va) as u32)
 }
 
 fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, window_flags: u16) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
-    let (payload, entry_offset, exit_offset) =
+    let (payload, bss_len, entry_offset, exit_offset) =
         strip_and_extract_flat(&elf, elf_path, AEP_APP_BASE_VA, "app_main", "app_close");
     let body_len = AEP_PQC_ENVELOPE_SIZE + payload.len();
     let flagged = window_flags | AEP8_FLAG_PQC_ENCRYPTED;
@@ -2027,7 +2036,7 @@ fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, wind
     aad.extend_from_slice(&env[..784]);
     let poly_tag = poly1305_mac(&otk, &aad, &ct);
     env[796..812].copy_from_slice(&poly_tag);
-    env[812..816].copy_from_slice(&0u32.to_le_bytes());
+    env[812..816].copy_from_slice(&bss_len.to_le_bytes());
 
     let auth_tag = sha3_256_parts(&[
         b"SLHDSA8-AEP8-V2-TAG!",
@@ -2054,11 +2063,12 @@ fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, wind
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Sealed AEP8 v2 (PQC8 ML-KEM-512+SHAKE-256+ChaCha20-Poly1305+SLH-DSA): {} (id={}, rev={}, main=+{entry_offset:#x}, close=+{exit_offset:#x}, pt={}B, total={}B)",
+        "[abanto-forge] Sealed AEP8 v2 (PQC8 ML-KEM-512+SHAKE-256+ChaCha20-Poly1305+SLH-DSA): {} (id={}, rev={}, main=+{entry_offset:#x}, close=+{exit_offset:#x}, pt={}B, bss={}B, total={}B)",
         out_path.display(),
         app_id,
         app_rev,
         payload.len(),
+        bss_len,
         out.len()
     );
 }
@@ -2072,7 +2082,7 @@ fn pack_adm_v2(
     seal_payload: bool,
 ) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
-    let (payload, entry_offset, unload_offset) =
+    let (payload, bss_len, entry_offset, unload_offset) =
         strip_and_extract_flat(&elf, elf_path, ADM_MODULE_BASE_VA, "module_init", "module_unload");
     let body_len = ADM_PQC_ENVELOPE_SIZE + payload.len();
 
@@ -2144,7 +2154,7 @@ fn pack_adm_v2(
     aad.extend_from_slice(&env[..ADM_ENV_POLY_PREFIX_LEN]);
     let poly_tag = poly1305_mac(&otk, &aad, &drv_body);
     env[812..828].copy_from_slice(&poly_tag);
-    env[828..832].copy_from_slice(&0u32.to_le_bytes());
+    env[828..832].copy_from_slice(&bss_len.to_le_bytes());
 
     let auth_tag = sha3_256_parts(&[
         b"SLHDSA8-ADM8-V2-TAG!",
@@ -2171,11 +2181,12 @@ fn pack_adm_v2(
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Sealed ADM8 v2 ({}): {} (id={}, vid:did={pci_vendor_id:04x}:{pci_device_id:04x}, init=+{entry_offset:#x}, unload=+{unload_offset:#x}, drv={}B, total={}B)",
+        "[abanto-forge] Sealed ADM8 v2 ({}): {} (id={}, vid:did={pci_vendor_id:04x}:{pci_device_id:04x}, init=+{entry_offset:#x}, unload=+{unload_offset:#x}, drv={}B, bss={}B, total={}B)",
         if seal_payload { "ADMS signed+sealed" } else { "ADMS signed" },
         out_path.display(),
         module_id,
         payload.len(),
+        bss_len,
         out.len()
     );
 }
@@ -2283,8 +2294,12 @@ fn cmd_verify(args: &[String]) {
                 die("PQC8 SLH-DSA/SHA3-256 auth tag verification failed");
             }
 
+            let bss_len = read_u32_le(env, 812);
+            if pt_len.checked_add(bss_len as usize).is_none() {
+                die("PQC8 pt_len + bss_len overflows usize");
+            }
             println!(
-                "[abanto-forge] OK AEP8 v2 (PQC8 sealed): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} flags={env_flags:#x} main=+{entry_off:#x} close=+{exit_off:#x} pt={pt_len}B total={}B fnv64={actual_fnv:#018x} | ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
+                "[abanto-forge] OK AEP8 v2 (PQC8 sealed): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} flags={env_flags:#x} main=+{entry_off:#x} close=+{exit_off:#x} pt={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
                 path.display(),
                 data.len()
             );
@@ -2361,9 +2376,13 @@ fn cmd_verify(args: &[String]) {
                 die("ADMS SLH-DSA/SHA3-256 auth tag verification failed");
             }
 
+            let bss_len = read_u32_le(env, 828);
+            if pt_len.checked_add(bss_len as usize).is_none() {
+                die("ADMS pt_len + bss_len overflows usize");
+            }
             let sealed = (sec_flags & ADM_SEC_FLAG_SEALED) != 0;
             println!(
-                "[abanto-forge] OK ADM8 v2 (ADMS {}): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} drv={pt_len}B total={}B fnv64={actual_fnv:#018x} | ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
+                "[abanto-forge] OK ADM8 v2 (ADMS {}): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} drv={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
                 if sealed { "signed+sealed" } else { "signed" },
                 path.display(),
                 data.len()

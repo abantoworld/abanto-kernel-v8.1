@@ -35,7 +35,15 @@ pub struct LoadedAdmInfo {
     pub entry_offset: u32,
     pub unload_offset: u32,
     pub payload_len: usize,
+    pub bss_len: usize,
     pub pqc_sealed: bool,
+}
+
+impl LoadedAdmInfo {
+    #[inline]
+    pub const fn total_mem_len(&self) -> usize {
+        self.payload_len.saturating_add(self.bss_len)
+    }
 }
 
 /// Errors emitted when rejecting unsigned, malformed, or tampered `.adm` drivers.
@@ -90,6 +98,7 @@ pub fn validate_adm_package(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
         entry_offset: hdr.entry_offset,
         unload_offset: hdr.unload_offset,
         payload_len: env.payload_len as usize,
+        bss_len: env.bss_len as usize,
         pqc_sealed: (env.sec_flags & ADM_SEC_FLAG_SEALED) != 0,
     })
 }
@@ -120,6 +129,7 @@ pub fn load_and_verify_adm_into_domain(
         entry_offset: hdr.entry_offset,
         unload_offset: hdr.unload_offset,
         payload_len: drv_len,
+        bss_len: env.bss_len as usize,
         pqc_sealed: (env.sec_flags & ADM_SEC_FLAG_SEALED) != 0,
     })
 }
@@ -143,13 +153,17 @@ pub fn verify_and_stage_adm(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
 /// maps executable `module_init` code directly at `ADM_MODULE_BASE_VA = 0x2000000`.
 pub fn build_kernel_adm_image(info: &LoadedAdmInfo) -> Option<&'static [u8]> {
     let payload_len = info.payload_len;
-    if payload_len == 0 || payload_len > MAX_VFS_IO_BYTES {
+    let total_mem = payload_len.checked_add(info.bss_len)?;
+    if payload_len == 0 || total_mem > MAX_VFS_IO_BYTES {
         return None;
     }
     let domain_pages = unsafe { &*core::ptr::addr_of!(ADM_DOMAIN_PAGES) };
     let out = unsafe { &mut *core::ptr::addr_of_mut!(ADM_KERNEL_IMAGE) };
-    let payload = &domain_pages[..payload_len];
-    let checksum = fnv1a_64(payload);
+    out[32..32 + payload_len].copy_from_slice(&domain_pages[..payload_len]);
+    if info.bss_len > 0 {
+        out[32 + payload_len..32 + total_mem].fill(0);
+    }
+    let checksum = fnv1a_64(&out[32..32 + total_mem]);
 
     out[0..4].copy_from_slice(&ADM_MAGIC);
     out[4..6].copy_from_slice(&ADM_VERSION.to_le_bytes());
@@ -158,10 +172,9 @@ pub fn build_kernel_adm_image(info: &LoadedAdmInfo) -> Option<&'static [u8]> {
     out[10..12].copy_from_slice(&info.pci_device_id.to_le_bytes());
     out[12..16].copy_from_slice(&info.entry_offset.to_le_bytes());
     out[16..20].copy_from_slice(&info.unload_offset.to_le_bytes());
-    out[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&(total_mem as u32).to_le_bytes());
     out[24..32].copy_from_slice(&checksum.to_le_bytes());
-    out[32..32 + payload_len].copy_from_slice(payload);
-    Some(&out[..32 + payload_len])
+    Some(&out[..32 + total_mem])
 }
 
 /// Volatile-zeroizes the isolated Ring-3 staging pages and flat kernel image after handoff.

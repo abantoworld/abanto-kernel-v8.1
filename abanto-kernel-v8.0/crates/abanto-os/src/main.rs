@@ -12,6 +12,7 @@
 mod adm_loader;
 mod aep_loader;
 mod afs_v30;
+mod catalog;
 mod cli;
 mod mesh;
 mod services;

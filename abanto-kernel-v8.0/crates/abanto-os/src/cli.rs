@@ -666,11 +666,11 @@ fn detect_kind_from_catalog(mc: u64, path: &[u8]) -> u8 {
 fn try_read_pkg_from_vfs(volume: &mut FsClient, path: &[u8], buf: &mut [u8]) -> Option<usize> {
     if path.starts_with(b"abanto://") || path.starts_with(b"usb0://") {
         let n = volume.cat(path, buf).ok().filter(|&n| n >= 32)?;
-        // Reject truncated ADM8 reads (e.g., drivers larger than 32 KiB VFS window)
-        // so sys_module_install resolves the full binary from STAGED_CATALOG.
-        if &buf[0..4] == b"ADM8" {
+        // Reject truncated ADM8/AEP8 reads (e.g., packages larger than the VFS window)
+        // so sys_module_install / sys_package_run resolve the full binary from STAGED_CATALOG.
+        if &buf[0..4] == b"ADM8" || &buf[0..4] == b"AEP8" {
             let payload_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
-            if 32usize.saturating_add(payload_len) != n {
+            if 32usize.checked_add(payload_len) != Some(n) {
                 return None;
             }
         }
@@ -1329,10 +1329,10 @@ fn handle_apm_command(
             if let Some(n) = local_len {
                 match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
                     Ok(info) => {
-                        aep_wipe_len = info.plaintext_len;
+                        aep_wipe_len = info.total_mem_len();
                         if info.pqc_encrypted {
                             let Some(exec_img) = crate::aep_loader::build_kernel_aep_image(&info) else {
-                                crate::aep_loader::wipe_domain_pages(info.plaintext_len);
+                                crate::aep_loader::wipe_domain_pages(info.total_mem_len());
                                 write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for Ring-3 mapping\n");
                                 return false;
                             };
@@ -1454,10 +1454,10 @@ fn handle_apm_command(
             if let Some(n) = local_len {
                 match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
                     Ok(info) => {
-                        aep_wipe_len = info.plaintext_len;
+                        aep_wipe_len = info.total_mem_len();
                         if info.pqc_encrypted {
                             let Some(exec_img) = crate::aep_loader::build_kernel_aep_image(&info) else {
-                                crate::aep_loader::wipe_domain_pages(info.plaintext_len);
+                                crate::aep_loader::wipe_domain_pages(info.total_mem_len());
                                 write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for Ring-3 mapping\n");
                                 return false;
                             };
@@ -1618,7 +1618,7 @@ fn handle_apm_command(
                     Ok(info) => {
                         let exec_img = if info.pqc_encrypted {
                             let Some(img) = crate::aep_loader::build_kernel_aep_image(&info) else {
-                                crate::aep_loader::wipe_domain_pages(info.plaintext_len);
+                                crate::aep_loader::wipe_domain_pages(info.total_mem_len());
                                 write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for execution\n");
                                 return false;
                             };
@@ -1630,7 +1630,7 @@ fn handle_apm_command(
                         } else {
                             None
                         };
-                        (info.plaintext_len, exec_img)
+                        (info.total_mem_len(), exec_img)
                     }
                     Err(err) => {
                         write_str(console_cap, "[SECURITY] Refused .aep execution: ");
@@ -1793,6 +1793,10 @@ fn handle_amk_command(
                 write_u64_dec(console_cap, info.module_id as u64);
                 write_str(console_cap, ", payload=");
                 write_u64_dec(console_cap, info.payload_len as u64);
+                if info.bss_len > 0 {
+                    write_str(console_cap, "B, bss=");
+                    write_u64_dec(console_cap, info.bss_len as u64);
+                }
                 write_str(console_cap, "B)\n");
                 return false;
             }
@@ -1824,7 +1828,7 @@ fn handle_amk_command(
 
     let stem = strip_ver(derive_module_name_from_path(path));
     let Some(kernel_img) = crate::adm_loader::build_kernel_adm_image(&info) else {
-        crate::adm_loader::wipe_adm_domain_pages(info.payload_len);
+        crate::adm_loader::wipe_adm_domain_pages(info.total_mem_len());
         write_str(console_cap, "[SECURITY] Failed to stage flat ADM8 payload for Ring-3 mapping\n");
         return false;
     };
@@ -1832,7 +1836,7 @@ fn handle_amk_command(
         let req = AdmLifecycleRequest::from_path(stem, path, Some(kernel_img));
         sys_module_install(mc, &req)
     };
-    crate::adm_loader::wipe_adm_domain_pages(info.payload_len);
+    crate::adm_loader::wipe_adm_domain_pages(info.total_mem_len());
 
     if res >= 0 {
         let _ = volume.refresh_status();

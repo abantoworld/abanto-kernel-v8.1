@@ -80,7 +80,7 @@ pub struct AepPqcEnvelope {
     pub kem_ct: [u8; MLKEM_CT_BYTES],
     pub nonce: [u8; 12],
     pub poly1305_tag: [u8; 16],
-    pub reserved: u32,
+    pub bss_len: u32,
     pub auth_tag: [u8; 32],
 }
 
@@ -843,7 +843,7 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<AepPqcEnvelope, AepPqcError> {
     nonce.copy_from_slice(&bytes[784..796]);
     let mut poly1305_tag = [0u8; 16];
     poly1305_tag.copy_from_slice(&bytes[796..812]);
-    let reserved = read_u32_le(bytes, 812);
+    let bss_len = read_u32_le(bytes, 812);
     let mut auth_tag = [0u8; 32];
     auth_tag.copy_from_slice(&bytes[816..848]);
 
@@ -856,7 +856,7 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<AepPqcEnvelope, AepPqcError> {
         kem_ct,
         nonce,
         poly1305_tag,
-        reserved,
+        bss_len,
         auth_tag,
     })
 }
@@ -871,7 +871,7 @@ pub fn write_envelope(env: &AepPqcEnvelope, out: &mut [u8; AEP_PQC_ENVELOPE_SIZE
     out[16..16 + MLKEM_CT_BYTES].copy_from_slice(&env.kem_ct);
     out[784..796].copy_from_slice(&env.nonce);
     out[796..812].copy_from_slice(&env.poly1305_tag);
-    out[812..816].copy_from_slice(&env.reserved.to_le_bytes());
+    out[812..816].copy_from_slice(&env.bss_len.to_le_bytes());
     out[816..848].copy_from_slice(&env.auth_tag);
 }
 
@@ -923,6 +923,9 @@ pub fn verify_aep_pqc_seal(raw: &[u8]) -> Result<(AepAppHeader, AepPqcEnvelope),
     if pt_len == 0 || pt_len.checked_add(AEP_PQC_ENVELOPE_SIZE) != Some(payload_size) {
         return Err(AepPqcError::SizeMismatch);
     }
+    let _total_mem = pt_len
+        .checked_add(env.bss_len as usize)
+        .ok_or(AepPqcError::SizeMismatch)?;
     let entry_off = hdr.entry_offset as usize;
     let exit_off = hdr.exit_offset as usize;
     if entry_off >= pt_len || exit_off >= pt_len {
@@ -975,7 +978,9 @@ pub fn decrypt_aep_pqc_in_place(
 ) -> Result<(AepAppHeader, usize), AepPqcError> {
     let (hdr, env) = verify_aep_pqc_seal(raw)?;
     let pt_len = env.plaintext_len as usize;
-    if domain_pages.len() < pt_len {
+    let bss_len = env.bss_len as usize;
+    let total_mem = pt_len.checked_add(bss_len).ok_or(AepPqcError::SizeMismatch)?;
+    if domain_pages.len() < total_mem {
         return Err(AepPqcError::OutputBufferTooSmall);
     }
 
@@ -997,6 +1002,10 @@ pub fn decrypt_aep_pqc_in_place(
     // Reverse step 1: ChaCha20 keystream
     chacha20_xor(&aead_key, &nonce, &mut domain_pages[..pt_len]);
 
+    if bss_len > 0 {
+        zeroize_bytes(&mut domain_pages[pt_len..total_mem]);
+    }
+
     zeroize_bytes(&mut ss);
     zeroize_bytes(&mut aead_key);
     zeroize_bytes(&mut shake_seed);
@@ -1014,10 +1023,36 @@ pub fn encrypt_and_seal_aep_pqc(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<usize, AepPqcError> {
+    encrypt_and_seal_aep_pqc_with_bss(
+        app_id,
+        app_rev,
+        window_flags,
+        entry_offset,
+        exit_offset,
+        plaintext,
+        0,
+        out,
+    )
+}
+
+/// Zero-heap `AEP8` v2 encryptor storing separated `.bss` byte length in `AepPqcEnvelope::bss_len`.
+pub fn encrypt_and_seal_aep_pqc_with_bss(
+    app_id: u16,
+    app_rev: u16,
+    window_flags: u16,
+    entry_offset: u32,
+    exit_offset: u32,
+    plaintext: &[u8],
+    bss_len: u32,
+    out: &mut [u8],
+) -> Result<usize, AepPqcError> {
     let pt_len = plaintext.len();
     if pt_len == 0 {
         return Err(AepPqcError::SizeMismatch);
     }
+    let _total_mem = pt_len
+        .checked_add(bss_len as usize)
+        .ok_or(AepPqcError::SizeMismatch)?;
     if (entry_offset as usize) >= pt_len || (exit_offset as usize) >= pt_len {
         return Err(AepPqcError::OffsetOutOfBounds);
     }
@@ -1082,7 +1117,7 @@ pub fn encrypt_and_seal_aep_pqc(
         kem_ct,
         nonce,
         poly1305_tag: [0u8; 16],
-        reserved: 0,
+        bss_len,
         auth_tag: [0u8; 32],
     };
     let mut env_bytes = [0u8; AEP_PQC_ENVELOPE_SIZE];

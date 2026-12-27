@@ -139,7 +139,6 @@ struct SocketSlot {
     tls_hs_keys: Tls13HsKeys,
     tls_keys: Tls13Keys,
     rx_len: usize,
-    rx_buf: [u8; RX_BUF_CAP],
     tfo_used: bool,
     zero_rtt_resumed: bool,
     dot_channel: bool,
@@ -175,7 +174,6 @@ impl SocketSlot {
         tls_hs_keys: Tls13HsKeys::EMPTY,
         tls_keys: Tls13Keys::EMPTY,
         rx_len: 0,
-        rx_buf: [0; RX_BUF_CAP],
         tfo_used: false,
         zero_rtt_resumed: false,
         dot_channel: false,
@@ -237,6 +235,9 @@ static mut NET_STATE: NetStackState = NetStackState {
 };
 
 static mut MLKEM_KEYS: [MlKemKeySlot; NET_MAX_SOCKETS] = [MlKemKeySlot::EMPTY; NET_MAX_SOCKETS];
+/// Per-socket 16 KiB RX ring buffers placed explicitly in `.bss` (zero-init)
+/// so `NET_STATE` (.data) shrinks by 512 KiB (`32 * 16 KiB`).
+static mut SOCKET_RX_BUFS: [[u8; RX_BUF_CAP]; NET_MAX_SOCKETS] = [[0u8; RX_BUF_CAP]; NET_MAX_SOCKETS];
 static mut TX_SCRATCH: [u8; 2048] = [0u8; 2048];
 static mut TLS_SCRATCH: [u8; TLS_SCRATCH_CAP] = [0u8; TLS_SCRATCH_CAP];
 static mut HTTP_DECODE_SCRATCH: [u8; RX_BUF_CAP] = [0u8; RX_BUF_CAP];
@@ -387,7 +388,13 @@ fn zero_socket_secrets(idx: usize, s: &mut SocketSlot) {
         keys[idx].active = false;
         keys[idx].dk.fill(0);
         keys[idx].ek.fill(0);
+        let rx_wipe = s.rx_len.min(RX_BUF_CAP);
+        if rx_wipe > 0 {
+            let rx_bufs = unsafe { &mut *core::ptr::addr_of_mut!(SOCKET_RX_BUFS) };
+            rx_bufs[idx][..rx_wipe].fill(0);
+        }
     }
+    s.rx_len = 0;
 }
 
 // ---------------- DNS Resolution (Cache -> DoT 853 + Authenticated UDP/53) ----------------
@@ -770,7 +777,9 @@ fn handle_tls13_record(st: &mut NetStackState, sock_idx: usize, record: &[u8]) {
                     let avail = RX_BUF_CAP.saturating_sub(s.rx_len);
                     let copy = inner_data.len().min(avail);
                     if copy > 0 {
-                        s.rx_buf[s.rx_len..s.rx_len + copy].copy_from_slice(&inner_data[..copy]);
+                        let rx_bufs = unsafe { &mut *core::ptr::addr_of_mut!(SOCKET_RX_BUFS) };
+                        rx_bufs[sock_idx][s.rx_len..s.rx_len + copy]
+                            .copy_from_slice(&inner_data[..copy]);
                         s.rx_len += copy;
                     }
                 }
@@ -982,7 +991,9 @@ fn process_rx_frame(st: &mut NetStackState, frame: &[u8]) {
                         let avail = RX_BUF_CAP.saturating_sub(s.rx_len);
                         let copy = payload.len().min(avail);
                         if copy > 0 {
-                            s.rx_buf[s.rx_len..s.rx_len + copy].copy_from_slice(&payload[..copy]);
+                            let rx_bufs = unsafe { &mut *core::ptr::addr_of_mut!(SOCKET_RX_BUFS) };
+                            rx_bufs[idx][s.rx_len..s.rx_len + copy]
+                                .copy_from_slice(&payload[..copy]);
                             s.rx_len += copy;
                         }
                     }
@@ -1839,12 +1850,13 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                 let take = st.sockets[idx].rx_len.min(cap);
                 if take > 0 {
                     let dst = unsafe { core::slice::from_raw_parts_mut(req.data_ptr as *mut u8, take) };
-                    dst.copy_from_slice(&st.sockets[idx].rx_buf[..take]);
+                    let rx_bufs = unsafe { &mut *core::ptr::addr_of_mut!(SOCKET_RX_BUFS) };
+                    dst.copy_from_slice(&rx_bufs[idx][..take]);
                     let rem = st.sockets[idx].rx_len - take;
                     if rem > 0 {
                         let mut k = 0usize;
                         while k < rem {
-                            st.sockets[idx].rx_buf[k] = st.sockets[idx].rx_buf[take + k];
+                            rx_bufs[idx][k] = rx_bufs[idx][take + k];
                             k += 1;
                         }
                     }
@@ -2179,7 +2191,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                     }
 
                     // 4. Inspect HTTP headers for 301/302/303/307/308 redirects (up to 3 hops).
-                    let maybe_head = parse_http_response_head(&st.sockets[chosen].rx_buf[..raw_len]);
+                    let maybe_head = {
+                        let rx_bufs = unsafe { &*core::ptr::addr_of!(SOCKET_RX_BUFS) };
+                        parse_http_response_head(&rx_bufs[chosen][..raw_len])
+                    };
                     if let Some(head) = maybe_head {
                         if is_redirect_status(head.status_code)
                             && head.loc_len > 0
@@ -2209,8 +2224,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
 
                     // 5. Strip HTTP headers and unchunk Transfer-Encoding: chunked into caller buffer.
                     let decoded = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_DECODE_SCRATCH) };
-                    let (http_status, body_len) =
-                        strip_and_decode_http(&st.sockets[chosen].rx_buf[..raw_len], decoded);
+                    let (http_status, body_len) = {
+                        let rx_bufs = unsafe { &*core::ptr::addr_of!(SOCKET_RX_BUFS) };
+                        strip_and_decode_http(&rx_bufs[chosen][..raw_len], decoded)
+                    };
                     let got = body_len.min(cap);
                     if got > 0 {
                         let dst = unsafe {
