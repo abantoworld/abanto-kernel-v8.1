@@ -689,7 +689,7 @@ fn render_topbar(
                 title,
             );
         } else {
-            let idle = if is_hypr {
+            let idle: &[u8] = if is_hypr {
                 b"HYPRLAND TILE"
             } else {
                 b"ASUTRA DESKTOP"
