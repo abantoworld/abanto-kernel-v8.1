@@ -70,24 +70,54 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
         return;
     }
     let exp = exp_ref(win.exp_idx as usize);
+    let in_trash = crate::widgets::is_trash_uri(exp.cwd_bytes());
     let addr_y = body.y + 6;
-    canvas.panel(body.x + 6, addr_y, body.w - 12, 22, 0xFF0F_1C33, 0xFF60_A5FA, 0, 4, 240);
+    canvas.panel(
+        body.x + 6,
+        addr_y,
+        body.w - 12,
+        22,
+        if in_trash { 0xFF2D_1115 } else { 0xFF0F_1C33 },
+        if in_trash { 0xFFF8_7171 } else { 0xFF60_A5FA },
+        0,
+        4,
+        240,
+    );
     let mut af = LineFmt::new();
-    af.push_str("URI: ");
+    af.push_str(if in_trash { "TRASH: " } else { "URI: " });
     af.push_bytes(exp.cwd_bytes());
     canvas.text_fit(body.x + 14, addr_y + 7, body.w - 28, 0xFFBA_E6FD, 1, af.as_bytes());
 
     let r = win.rect;
     let toolbar_y = body.y + 34;
-    let btns: [(i32, i32, &[u8], u32); 4] = [
-        (r.x + 12, 46, b"Up", 0xFF1E_3A5F),
-        (r.x + 64, 68, b"Refresh", 0xFF1E_3A5F),
-        (r.x + 138, 78, b"+ Mkdir", 0xFF06_5F46),
-        (r.x + 222, 96, b"Open / Run", 0xFF1D_4ED8),
-    ];
-    for &(bx, bw, lbl, fill) in &btns {
-        canvas.panel(bx, toolbar_y, bw, 22, fill, 0xFF60_A5FA, 0, 4, 235);
-        canvas.text(bx + 8, toolbar_y + 7, 0xFFF8_FAFC, 1, lbl);
+    canvas.panel(r.x + 12, toolbar_y, 42, 22, 0xFF1E_3A5F, 0xFF60_A5FA, 0, 4, 235);
+    canvas.text(r.x + 20, toolbar_y + 7, 0xFFF8_FAFC, 1, b"Up");
+    canvas.panel(r.x + 58, toolbar_y, 66, 22, 0xFF1E_3A5F, 0xFF60_A5FA, 0, 4, 235);
+    canvas.text(r.x + 63, toolbar_y + 7, 0xFFF8_FAFC, 1, b"Refresh");
+
+    if in_trash {
+        canvas.panel(r.x + 128, toolbar_y, 74, 22, 0xFF06_5F46, 0xFF34_D399, 0, 4, 235);
+        canvas.text(r.x + 137, toolbar_y + 7, 0xFFEC_FDF5, 1, b"RESTORE");
+        canvas.panel(r.x + 206, toolbar_y, 104, 22, 0xFF7F_1D1D, 0xFFF8_7171, 0, 4, 235);
+        canvas.text(r.x + 214, toolbar_y + 7, 0xFFFE_F2F2, 1, b"EMPTY TRASH");
+
+        let ret = crate::trash::trash_ref().retention_days;
+        let mut rb = LineFmt::new();
+        rb.push_str("AUTO: ");
+        if ret == 0 {
+            rb.push_str("NEVER");
+        } else {
+            rb.push_u64(ret as u64);
+            rb.push_str("D");
+        }
+        canvas.text_fit(r.x + 318, toolbar_y + 7, (r.w - 330).max(40), 0xFFFB_BF24, 1, rb.as_bytes());
+    } else {
+        canvas.panel(r.x + 128, toolbar_y, 72, 22, 0xFF06_5F46, 0xFF34_D399, 0, 4, 235);
+        canvas.text(r.x + 134, toolbar_y + 7, 0xFFF8_FAFC, 1, b"+ Mkdir");
+        canvas.panel(r.x + 204, toolbar_y, 86, 22, 0xFF1D_4ED8, 0xFF60_A5FA, 0, 4, 235);
+        canvas.text(r.x + 210, toolbar_y + 7, 0xFFF8_FAFC, 1, b"Open/Run");
+        canvas.panel(r.x + 294, toolbar_y, 60, 22, 0xFF7C_2D12, 0xFFFB_923C, 0, 4, 235);
+        canvas.text(r.x + 303, toolbar_y + 7, 0xFFFE_F3C7, 1, b"Trash");
     }
 
     let sidebar_w = 132.min((r.w / 3).max(100));
@@ -95,29 +125,47 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
     let list_h = (body.h - 94).max(60);
     canvas.panel(r.x + 10, list_y - 2, sidebar_w - 12, list_h, 0xFF0D_182D, 0xFF33_4155, 0, 4, 230);
 
-    let places: [(&[u8], &[u8]); 6] = [
+    let places: [(&[u8], &[u8]); 8] = [
         (b"abanto://", b"abanto://"),
-        (b"samples", b"abanto://samples"),
-        (b"drivers", b"abanto://system/drivers"),
+        (b"downloads", b"abanto://downloads"),
         (b"apps", b"abanto://apps"),
         (b"users", b"abanto://users"),
+        (b"samples", b"abanto://samples"),
+        (b"drivers", b"abanto://system/drivers"),
+        (b"trash", b"abanto://trash"),
         (b"usb0://", b"usb0://"),
     ];
     for (i, &(lbl, uri)) in places.iter().enumerate() {
-        let active = exp.cwd_bytes() == uri;
-        let py = list_y + (i as i32) * 26;
+        let active = exp.cwd_bytes() == uri || (uri == b"abanto://trash" && in_trash);
+        let py = list_y + (i as i32) * 23;
+        let is_t = uri == b"abanto://trash";
         canvas.panel(
             r.x + 12,
             py,
             sidebar_w - 16,
-            22,
-            if active { 0xFF1D_4ED8 } else { 0xFF13_233E },
-            if active { 0xFF7D_D3FC } else { 0xFF33_4155 },
+            20,
+            if active {
+                if is_t { 0xFF99_1B1B } else { 0xFF1D_4ED8 }
+            } else {
+                0xFF13_233E
+            },
+            if active {
+                if is_t { 0xFFF8_7171 } else { 0xFF7D_D3FC }
+            } else {
+                0xFF33_4155
+            },
             0,
             4,
             230,
         );
-        canvas.text_fit(r.x + 18, py + 7, sidebar_w - 28, 0xFFF1_F5F9, 1, lbl);
+        canvas.text_fit(
+            r.x + 18,
+            py + 6,
+            sidebar_w - 28,
+            if is_t { 0xFFFECACA } else { 0xFFF1_F5F9 },
+            1,
+            lbl,
+        );
     }
 
     let files_x = r.x + sidebar_w + 6;
@@ -125,7 +173,18 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
     let max_rows = ((r.h - TITLE_H - 96) / 24).max(3) as usize;
 
     if exp.entry_count == 0 {
-        canvas.text_fit(files_x + 8, list_y + 10, files_w - 16, 0xFF94_A3B8, 1, b"(Empty folder)");
+        canvas.text_fit(
+            files_x + 8,
+            list_y + 10,
+            files_w - 16,
+            0xFF94_A3B8,
+            1,
+            if in_trash {
+                b"(Recycle Bin is empty)"
+            } else {
+                b"(Empty folder)"
+            },
+        );
     } else {
         for row in 0..max_rows {
             let idx = exp.scroll + row;
@@ -148,31 +207,59 @@ pub fn render_explorer_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
             );
             let mut rf = LineFmt::new();
             let uri = e.uri_bytes();
-            if e.is_dir {
-                rf.push_str("[DIR] ");
-            } else if uri.ends_with(b".adm") {
-                rf.push_str("[ADM] ");
-            } else if uri.ends_with(b".aep") {
-                rf.push_str("[AEP] ");
+            if e.trash_slot >= 0 {
+                let te = &crate::trash::trash_ref().entries[e.trash_slot as usize];
+                rf.push_str("[");
+                rf.push_bytes(te.kind.label());
+                rf.push_str("] ");
+                rf.push_bytes(te.item_name_bytes());
+                rf.push_str(" <- ");
+                rf.push_bytes(te.original_path_bytes());
+                let mut badge = LineFmt::new();
+                crate::trash::format_remaining_badge(te, &mut badge);
+                let bw = 78i32;
+                canvas.text_fit(files_x + 8, ry + 7, (files_w - bw - 18).max(80), 0xFFE2_E8F0, 1, rf.as_bytes());
+                canvas.text_fit(
+                    files_x + files_w - bw - 4,
+                    ry + 7,
+                    bw,
+                    if badge.as_bytes() == b"NEVER" {
+                        0xFF34_D399
+                    } else if badge.as_bytes() == b"0D LEFT" {
+                        0xFFF8_7171
+                    } else {
+                        0xFFFB_BF24
+                    },
+                    1,
+                    badge.as_bytes(),
+                );
             } else {
-                rf.push_str("[FIL] ");
+                if e.is_dir {
+                    rf.push_str("[DIR] ");
+                } else if uri.ends_with(b".adm") {
+                    rf.push_str("[ADM] ");
+                } else if uri.ends_with(b".aep") {
+                    rf.push_str("[AEP] ");
+                } else {
+                    rf.push_str("[FIL] ");
+                }
+                rf.push_bytes(uri);
+                if !e.is_dir && e.size_bytes > 0 {
+                    rf.push_str(" (");
+                    rf.push_u64(e.size_bytes);
+                    rf.push_str("B)");
+                }
+                let tcol = if e.is_dir {
+                    0xFFFB_BF24
+                } else if uri.ends_with(b".adm") {
+                    0xFF34_D399
+                } else if uri.ends_with(b".aep") {
+                    0xFFC4_B5FD
+                } else {
+                    0xFFE2_E8F0
+                };
+                canvas.text_fit(files_x + 8, ry + 7, files_w - 16, tcol, 1, rf.as_bytes());
             }
-            rf.push_bytes(uri);
-            if !e.is_dir && e.size_bytes > 0 {
-                rf.push_str(" (");
-                rf.push_u64(e.size_bytes);
-                rf.push_str("B)");
-            }
-            let tcol = if e.is_dir {
-                0xFFFB_BF24
-            } else if uri.ends_with(b".adm") {
-                0xFF34_D399
-            } else if uri.ends_with(b".aep") {
-                0xFFC4_B5FD
-            } else {
-                0xFFE2_E8F0
-            };
-            canvas.text_fit(files_x + 8, ry + 7, files_w - 16, tcol, 1, rf.as_bytes());
         }
     }
 

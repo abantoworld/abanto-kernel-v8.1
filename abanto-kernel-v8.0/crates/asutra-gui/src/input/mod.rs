@@ -1027,9 +1027,11 @@ fn handle_start_menu_click(
 
     let rx = sm.x + left_w + 16;
     let rw = sm.w - left_w - 24;
-    let links: [&[u8]; 5] = [
+    let links: [&[u8]; 7] = [
         URI_USERS_ROOT,
+        b"abanto://downloads",
         URI_APPS,
+        b"abanto://trash",
         URI_SAMPLES,
         URI_SYSTEM_DRIVERS,
         URI_USB0_ROOT,
@@ -1147,7 +1149,7 @@ fn handle_window_press(
         WindowKind::Keyboard => handle_osk_click(slot, cx, cy, wm, volume, input_cap),
         WindowKind::Firefox => handle_firefox_click(slot, cx, cy, volume, net_sock_cap),
         WindowKind::VideoPlayer => handle_aep_window_click(slot, cx, cy, volume),
-        WindowKind::Personalize => handle_personalize_click(slot, wm, cx, cy),
+        WindowKind::Personalize => handle_personalize_click(slot, wm, cx, cy, volume),
         _ => {}
     }
 }

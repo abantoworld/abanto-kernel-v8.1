@@ -1245,7 +1245,7 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
     let apps: [(&[u8], &[u8], u32, bool); 8] = [
         (b"CH", b"Google Chrome", 0xFF38_BDF8, true),
         (b">_", b"Asutra Terminal", 0xFF38_BDF8, false),
-        (b"FS", b"Abanto Explorer", 0xFF60_A5FA, false),
+        (b"FS", b"Abanto Files", 0xFF60_A5FA, false),
         (b"AP", b"APM App Center", 0xFF34_D399, false),
         (b"KB", b"On-Screen Keyboard", 0xFF38_BDF8, false),
         (b"FF", b"Firefox Browser", 0xFFFB_923C, false),
@@ -1272,9 +1272,11 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
     let rw = sm.w - left_w - 24;
     canvas.text(rx + 6, sm.y + 18, theme.accent, 1, b"ABANTO v8.1 USER");
 
-    let links: [&[u8]; 5] = [
+    let links: [&[u8]; 7] = [
         b"abanto://users/",
+        b"abanto://downloads/",
         b"abanto://apps/",
+        b"abanto://trash/",
         b"abanto://samples/",
         b"abanto://system/drivers",
         b"usb0://",
@@ -1313,7 +1315,7 @@ fn render_context_menu(
     canvas.panel(cm.x, cm.y, cm.w, cm.h, theme.window_bg, theme.window_border, 0, corner_r.min(8), 246);
     const ITEMS: [&[u8]; 6] = [
         b"New Terminal",
-        b"Open Explorer",
+        b"Open Files",
         b"APM Manager",
         b"Personalize",
         b"Toggle Overview",

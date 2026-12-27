@@ -90,7 +90,7 @@ impl ShellParadigm {
 
 /// Pinned applications shown in the Windows 11 full-width taskbar.
 pub const WIN11_PINNED_ITEMS: [DockItem; WIN11_PINNED_COUNT] = [
-    DockItem { target: DockTarget::Explorer, badge: b"FS", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
+    DockItem { target: DockTarget::Explorer, badge: b"FILE", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
     DockItem { target: DockTarget::Terminal, badge: b">_", label: b"Term", fill: 0xFF0F_172A, accent: 0xFF38_BDF8 },
     DockItem { target: DockTarget::ApmCenter, badge: b"APM", label: b"APM", fill: 0xFF06_5F46, accent: 0xFF34_D399 },
     DockItem { target: DockTarget::Chrome, badge: b"CHR", label: b"Chrome", fill: 0xFF1D_4ED8, accent: 0xFFFA_CC15 },

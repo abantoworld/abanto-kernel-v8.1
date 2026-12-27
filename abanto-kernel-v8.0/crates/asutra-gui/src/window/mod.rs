@@ -433,7 +433,7 @@ impl TermState {
     }
 }
 
-pub const EXP_MAX_ENTRIES: usize = 24;
+pub const EXP_MAX_ENTRIES: usize = 32;
 
 #[derive(Copy, Clone)]
 pub struct ExpEntry {
@@ -441,6 +441,7 @@ pub struct ExpEntry {
     pub uri: [u8; 72],
     pub uri_len: u8,
     pub size_bytes: u64,
+    pub trash_slot: i8,
 }
 
 impl ExpEntry {
@@ -449,6 +450,7 @@ impl ExpEntry {
         uri: [0; 72],
         uri_len: 0,
         size_bytes: 0,
+        trash_slot: -1,
     };
 
     pub fn uri_bytes(&self) -> &[u8] {
@@ -1006,7 +1008,7 @@ impl WindowManager {
             z_order: [0; MAX_WINDOWS],
             z_count: 0,
             icons: [
-                DesktopIcon::make(IconAction::Explorer, 22, TOPBAR_H + 16, b"FS", b"Explorer", 0xFF1D_4ED8, 0xFF60_A5FA),
+                DesktopIcon::make(IconAction::Explorer, 22, TOPBAR_H + 16, b"FILE", b"Files", 0xFF1D_4ED8, 0xFF60_A5FA),
                 DesktopIcon::make(IconAction::Terminal, 22, TOPBAR_H + 102, b">_", b"Terminal", 0xFF0F_172A, 0xFF38_BDF8),
                 DesktopIcon::make(IconAction::ApmCenter, 22, TOPBAR_H + 188, b"APM", b"APM Center", 0xFF06_5F46, 0xFF34_D399),
                 DesktopIcon::make(IconAction::DeviceManager, 22, TOPBAR_H + 274, b"DEV", b"Device Mgr", 0xFF1E_3A8A, 0xFF2D_D4BF),
@@ -1171,7 +1173,7 @@ impl WindowManager {
             WindowKind::Keyboard => osk_window_dims(osk_ref().size),
             WindowKind::VideoPlayer => (440, 300),
             WindowKind::ExternalAep => (420, 270),
-            WindowKind::Personalize => ((wa.w - 200).clamp(460, 580), (wa.h - 60).clamp(390, 460)),
+            WindowKind::Personalize => ((wa.w - 200).clamp(460, 580), (wa.h - 50).clamp(430, 520)),
         };
 
         let (x, y) = if kind == WindowKind::Keyboard {
@@ -1217,11 +1219,11 @@ impl WindowManager {
             WindowKind::Explorer => {
                 let target = initial_uri.unwrap_or(b"abanto://");
                 w.exp_idx = alloc_exp_slot(target);
-                tf.push_str("Abanto Explorer #");
+                tf.push_str("Abanto Files #");
                 tf.push_u64(id as u64);
                 tf.push_str(" - ");
                 tf.push_bytes(target);
-                w.set_status(b"Double-click folder to open, .adm to install driver, .aep to run app");
+                w.set_status(b"Double-click folder/app, Trash to recycle, RESTORE inside abanto://trash/");
             }
             WindowKind::ApmCenter => {
                 let mode = if initial_uri == Some(b"devmgr") { 4 } else { 0 };

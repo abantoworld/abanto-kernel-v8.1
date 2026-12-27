@@ -5,9 +5,10 @@
 //! `ASUTRA PERSONALIZE` window controls with zero heap allocation.
 
 use crate::compositor::GpuCanvas;
-use crate::core::LineFmt;
+use crate::core::{GuiVfsClient, LineFmt};
 use crate::layout::{Rect, CORNER_RADIUS_DEFAULT};
 use crate::shell_modes::{set_shell_paradigm, ShellParadigm};
+use crate::trash::{set_retention_days, DEFAULT_TRASH_RETENTION_DAYS};
 use crate::window::{win_mut, LayoutMode, Window, WindowManager};
 use crate::xml_ui::{eval_xml_ui, parse_theme_xml, XmlTheme};
 
@@ -53,6 +54,7 @@ pub struct PersonalizeState {
     pub theme: XmlTheme,
     pub glass_enabled: bool,
     pub corner_radius: u8,
+    pub trash_retention_days: u16,
 }
 
 impl PersonalizeState {
@@ -62,6 +64,7 @@ impl PersonalizeState {
             theme: XmlTheme::COSMIC_DEFAULT,
             glass_enabled: true,
             corner_radius: CORNER_RADIUS_DEFAULT,
+            trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
         }
     }
 
@@ -106,14 +109,14 @@ pub fn personalize_mut() -> &'static mut PersonalizeState {
 }
 
 struct XmlWriter {
-    buf: [u8; 3072],
+    buf: [u8; 4096],
     len: usize,
 }
 
 impl XmlWriter {
     const fn new() -> Self {
         Self {
-            buf: [0; 3072],
+            buf: [0; 4096],
             len: 0,
         }
     }
@@ -204,18 +207,57 @@ fn build_personalize_xml(wm: &WindowManager, ps: &PersonalizeState, out: &mut Xm
     out.push_str("\" hover_bg=\"#34D399\" pressed_bg=\"#059669\" action=\"shell:hyprland\"/>");
     out.push_str("</row>");
 
-    out.push_str("<panel title=\"ACTIVE COMPOSITOR TELEMETRY\" h=\"98\" pad=\"8\" gap=\"5\">");
+    let td = ps.trash_retention_days;
+    out.push_str("<label text=\"4. TRASH AUTO-DELETE RETENTION (");
+    if td == 0 {
+        out.push_str("NEVER");
+    } else {
+        out.push_u64(td as u64);
+        out.push_str(" DAYS");
+    }
+    out.push_str(")\"/>");
+    out.push_str("<row h=\"30\" gap=\"5\" pad=\"0\">");
+    let presets: [(u16, &str, &str); 5] = [
+        (7, "7D", "trash:days:7"),
+        (14, "14D", "trash:days:14"),
+        (30, "30D", "trash:days:30"),
+        (60, "60D", "trash:days:60"),
+        (0, "NEVER", "trash:days:0"),
+    ];
+    for &(pval, plbl, pact) in &presets {
+        let pbg = if td == pval { "#059669" } else { "#1E293B" };
+        let pw = if pval == 0 { "58" } else { "44" };
+        out.push_str("<button w=\"");
+        out.push_str(pw);
+        out.push_str("\" h=\"26\" text=\"");
+        out.push_str(plbl);
+        out.push_str("\" bg=\"");
+        out.push_str(pbg);
+        out.push_str("\" hover_bg=\"#34D399\" pressed_bg=\"#059669\" action=\"");
+        out.push_str(pact);
+        out.push_str("\"/>");
+    }
+    out.push_str("<button w=\"34\" h=\"26\" text=\"-\" bg=\"#334155\" hover_bg=\"#60A5FA\" pressed_bg=\"#2563EB\" action=\"trash:days:dec\"/>");
+    out.push_str("<button w=\"34\" h=\"26\" text=\"+\" bg=\"#334155\" hover_bg=\"#60A5FA\" pressed_bg=\"#2563EB\" action=\"trash:days:inc\"/>");
+    out.push_str("</row>");
+
+    out.push_str("<panel title=\"ACTIVE COMPOSITOR TELEMETRY\" h=\"88\" pad=\"8\" gap=\"5\">");
     out.push_str("<label text=\"SHELL: ");
     out.push_bytes(wm.shell_paradigm.name_bytes());
     out.push_str(" | THEME: ");
     out.push_bytes(ps.theme_id.name_bytes());
-    out.push_str(" | R:");
-    out.push_u64(ps.corner_radius as u64);
-    out.push_str("px\"/>");
-    out.push_str("<progress h=\"18\" value=\"");
+    out.push_str(" | TRASH:");
+    if td == 0 {
+        out.push_str("OFF");
+    } else {
+        out.push_u64(td as u64);
+        out.push_str("D");
+    }
+    out.push_str("\"/>");
+    out.push_str("<progress h=\"16\" value=\"");
     out.push_u64(theme_pct);
     out.push_str("\" max=\"100\" fg=\"#38BDF8\" hover_bg=\"#7DD3FC\" text=\"ASBC SHADER + XML THEME SYNC\"/>");
-    out.push_str("<progress h=\"18\" value=\"");
+    out.push_str("<progress h=\"16\" value=\"");
     out.push_u64(radius_val.max(8) as u64);
     out.push_str("\" max=\"100\" fg=\"#34D399\" hover_bg=\"#6EE7B7\" text=\"CORNER SDF SMOOTHNESS\"/>");
     out.push_str("</panel>");
@@ -270,7 +312,13 @@ pub fn render_personalize_body(
     );
 }
 
-pub fn handle_personalize_click(slot: usize, wm: &mut WindowManager, cx: i32, cy: i32) {
+pub fn handle_personalize_click(
+    slot: usize,
+    wm: &mut WindowManager,
+    cx: i32,
+    cy: i32,
+    volume: &mut GuiVfsClient,
+) {
     let r = win_mut(slot).rect;
     let body = Rect {
         x: r.x + 6,
@@ -343,6 +391,40 @@ pub fn handle_personalize_click(slot: usize, wm: &mut WindowManager, cx: i32, cy
             ShellParadigm::HyprlandTile => b"Live-switched to Hyprland Auto-Tile shell",
         };
         win_mut(slot).set_status(msg);
+    } else if act.starts_with(b"trash:days:") {
+        let tail = &act[11..];
+        let next_days: u16 = if tail == b"7" {
+            7
+        } else if tail == b"14" {
+            14
+        } else if tail == b"30" {
+            30
+        } else if tail == b"60" {
+            60
+        } else if tail == b"0" {
+            0
+        } else if tail == b"dec" {
+            ps.trash_retention_days.saturating_sub(1)
+        } else if tail == b"inc" {
+            ps.trash_retention_days.saturating_add(1).min(365)
+        } else {
+            ps.trash_retention_days
+        };
+        let purged = set_retention_days(next_days, volume);
+        let mut msg = LineFmt::new();
+        msg.push_str("Trash auto-delete: ");
+        if next_days == 0 {
+            msg.push_str("NEVER");
+        } else {
+            msg.push_u64(next_days as u64);
+            msg.push_str(" days");
+        }
+        if purged > 0 {
+            msg.push_str(" (purged ");
+            msg.push_u64(purged as u64);
+            msg.push_str(")");
+        }
+        win_mut(slot).set_status(msg.as_bytes());
     }
     wm.damage.mark_full();
 }

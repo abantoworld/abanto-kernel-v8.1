@@ -23,6 +23,7 @@ mod personalize;
 mod renderer;
 mod shell_modes;
 mod surface_grant;
+mod trash;
 mod widgets;
 mod window;
 mod xml_ui;
@@ -168,6 +169,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
 
     let mut volume = GuiVfsClient::new(fs_cap);
     let _ = volume.refresh_status();
+    let _ = crate::trash::init_and_auto_purge(&mut volume);
     refresh_adm_state(mod_cap);
     surface_grants_mut().sync_active_aep(&mut gdi);
 

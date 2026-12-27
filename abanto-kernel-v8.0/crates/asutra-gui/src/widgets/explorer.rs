@@ -7,20 +7,73 @@ use crate::core::{
     parse_u64_ascii, split_two_tokens, strip_ver_suffix, trim_ascii, GuiVfsClient, LineFmt,
 };
 use crate::layout::{Rect, TITLE_H};
+use crate::trash::{
+    auto_purge_expired, empty_trash, move_to_trash, restore_entry, trash_ref, MAX_TRASH_ENTRIES,
+};
 use crate::widgets::{
     catalog_list_ref, ensure_app_sandbox_dirs, launch_aep_by_name, refresh_adm_state, VFS_SCRATCH,
 };
 use crate::window::{exp_mut, exp_ref, win_mut, win_ref, ExpEntry, WindowManager, EXP_MAX_ENTRIES};
 
-pub fn refresh_explorer(exp_idx: usize, volume: &mut GuiVfsClient) {
-    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(VFS_SCRATCH) };
-    let exp = exp_mut(exp_idx);
-    exp.entry_count = 0;
+#[inline]
+pub fn is_trash_uri(uri: &[u8]) -> bool {
+    let t = trim_trailing_slash(uri);
+    t == b"abanto://trash"
+}
 
+pub fn refresh_explorer(exp_idx: usize, volume: &mut GuiVfsClient) {
     let mut cwd_buf = [0u8; 96];
-    let cwd_len = exp.cwd_len as usize;
-    cwd_buf[..cwd_len].copy_from_slice(&exp.cwd[..cwd_len]);
+    let cwd_len = exp_ref(exp_idx).cwd_len as usize;
+    cwd_buf[..cwd_len].copy_from_slice(&exp_ref(exp_idx).cwd[..cwd_len]);
     let cwd = &cwd_buf[..cwd_len];
+
+    if is_trash_uri(cwd) {
+        let purged = auto_purge_expired(volume);
+        let tr = trash_ref();
+        let exp = exp_mut(exp_idx);
+        exp.entry_count = 0;
+        for i in 0..MAX_TRASH_ENTRIES {
+            let te = &tr.entries[i];
+            if !te.active || exp.entry_count >= EXP_MAX_ENTRIES {
+                continue;
+            }
+            let idx = exp.entry_count;
+            let e = &mut exp.entries[idx];
+            *e = ExpEntry::EMPTY;
+            e.is_dir = te.kind == crate::trash::TrashItemKind::Folder;
+            e.trash_slot = i as i8;
+            e.size_bytes = te.size_bytes as u64;
+            let mut label = LineFmt::new();
+            label.push_bytes(te.item_name_bytes());
+            let lb = label.as_bytes();
+            let ul = lb.len().min(e.uri.len());
+            e.uri[..ul].copy_from_slice(&lb[..ul]);
+            e.uri_len = ul as u8;
+            exp.entry_count += 1;
+        }
+        if exp.selected >= exp.entry_count && exp.entry_count > 0 {
+            exp.selected = exp.entry_count - 1;
+        }
+        let mut f = LineFmt::new();
+        f.push_u64(exp.entry_count as u64);
+        f.push_str(" in Trash | Auto-delete: ");
+        if tr.retention_days == 0 {
+            f.push_str("NEVER");
+        } else {
+            f.push_u64(tr.retention_days as u64);
+            f.push_str("D");
+        }
+        if purged > 0 {
+            f.push_str(" (purged ");
+            f.push_u64(purged as u64);
+            f.push_str(")");
+        }
+        exp.set_preview(f.as_bytes());
+        return;
+    }
+
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(VFS_SCRATCH) };
+    exp_mut(exp_idx).entry_count = 0;
 
     match volume.ls(cwd, scratch) {
         Ok(n) => {
@@ -127,16 +180,19 @@ fn populate_catalog_fallback(exp_idx: usize, cwd: &[u8]) {
     exp.entry_count = 0;
 
     if cwd == b"abanto://" {
-        let dirs: [&[u8]; 4] = [
-            b"abanto://samples",
-            b"abanto://system/drivers",
+        let dirs: [&[u8]; 6] = [
+            b"abanto://downloads",
             b"abanto://apps",
             b"abanto://users",
+            b"abanto://samples",
+            b"abanto://system/drivers",
+            b"abanto://trash",
         ];
         for d in dirs {
             if exp.entry_count < EXP_MAX_ENTRIES {
                 let idx = exp.entry_count;
                 let e = &mut exp.entries[idx];
+                *e = ExpEntry::EMPTY;
                 e.is_dir = true;
                 e.uri[..d.len()].copy_from_slice(d);
                 e.uri_len = d.len() as u8;
@@ -151,6 +207,7 @@ fn populate_catalog_fallback(exp_idx: usize, cwd: &[u8]) {
             if p.starts_with(cwd) && exp.entry_count < EXP_MAX_ENTRIES {
                 let idx = exp.entry_count;
                 let e = &mut exp.entries[idx];
+                *e = ExpEntry::EMPTY;
                 e.is_dir = false;
                 let n = p.len().min(e.uri.len());
                 e.uri[..n].copy_from_slice(&p[..n]);
@@ -201,10 +258,9 @@ pub fn handle_explorer_click(
     let toolbar_y = body_y + 28;
     let sidebar_w = 132.min((w_rect.w / 3).max(100));
 
-    let btn_up = Rect { x: w_rect.x + 12, y: toolbar_y, w: 46, h: 22 };
-    let btn_ref = Rect { x: w_rect.x + 64, y: toolbar_y, w: 68, h: 22 };
-    let btn_mkdir = Rect { x: w_rect.x + 138, y: toolbar_y, w: 78, h: 22 };
-    let btn_open = Rect { x: w_rect.x + 222, y: toolbar_y, w: 96, h: 22 };
+    let in_trash = is_trash_uri(exp_ref(exp_idx).cwd_bytes());
+    let btn_up = Rect { x: w_rect.x + 12, y: toolbar_y, w: 42, h: 22 };
+    let btn_ref = Rect { x: w_rect.x + 58, y: toolbar_y, w: 66, h: 22 };
 
     if btn_up.contains(cx, cy) {
         let mut pbuf = [0u8; 96];
@@ -220,47 +276,98 @@ pub fn handle_explorer_click(
         refresh_explorer(exp_idx, volume);
         return;
     }
-    if btn_mkdir.contains(cx, cy) {
-        let mut nb = [0u8; 96];
-        let mut nf = LineFmt::new();
-        nf.push_bytes(trim_trailing_slash(exp_ref(exp_idx).cwd_bytes()));
-        if !nf.as_bytes().ends_with(b"://") {
-            nf.push_str("/");
-        }
-        nf.push_str("folder_");
-        nf.push_u64(win_ref(win_slot).id as u64);
-        let bytes = nf.as_bytes();
-        let n = bytes.len().min(96);
-        nb[..n].copy_from_slice(&bytes[..n]);
-        match volume.mkdir(&nb[..n]) {
-            Ok(()) => {
-                refresh_explorer(exp_idx, volume);
-                exp_mut(exp_idx).set_preview(b"Created new AFS directory");
+
+    if in_trash {
+        let btn_restore = Rect { x: w_rect.x + 128, y: toolbar_y, w: 74, h: 22 };
+        let btn_empty = Rect { x: w_rect.x + 206, y: toolbar_y, w: 104, h: 22 };
+        if btn_restore.contains(cx, cy) {
+            let sel = exp_ref(exp_idx).selected;
+            if sel < exp_ref(exp_idx).entry_count {
+                let ts = exp_ref(exp_idx).entries[sel].trash_slot;
+                if ts >= 0 {
+                    match restore_entry(ts as usize, volume) {
+                        Ok(()) => {
+                            refresh_explorer(exp_idx, volume);
+                            exp_mut(exp_idx).set_preview(b"Restored item to original path");
+                        }
+                        Err(e) => exp_mut(exp_idx).set_preview(e),
+                    }
+                }
             }
-            Err(_) => exp_mut(exp_idx).set_preview(b"mkdir failed (format AFS or check path)"),
+            return;
         }
-        return;
-    }
-    if btn_open.contains(cx, cy) {
-        activate_selected_explorer_entry(win_slot, exp_idx, wm, volume, mod_cap, net_sock_cap);
-        return;
+        if btn_empty.contains(cx, cy) {
+            let n = empty_trash(volume);
+            refresh_explorer(exp_idx, volume);
+            let mut f = LineFmt::new();
+            f.push_str("Emptied Trash (");
+            f.push_u64(n as u64);
+            f.push_str(" items permanently deleted)");
+            exp_mut(exp_idx).set_preview(f.as_bytes());
+            return;
+        }
+    } else {
+        let btn_mkdir = Rect { x: w_rect.x + 128, y: toolbar_y, w: 72, h: 22 };
+        let btn_open = Rect { x: w_rect.x + 204, y: toolbar_y, w: 86, h: 22 };
+        let btn_trash = Rect { x: w_rect.x + 294, y: toolbar_y, w: 60, h: 22 };
+        if btn_mkdir.contains(cx, cy) {
+            let mut nb = [0u8; 96];
+            let mut nf = LineFmt::new();
+            nf.push_bytes(trim_trailing_slash(exp_ref(exp_idx).cwd_bytes()));
+            if !nf.as_bytes().ends_with(b"://") {
+                nf.push_str("/");
+            }
+            nf.push_str("folder_");
+            nf.push_u64(win_ref(win_slot).id as u64);
+            let bytes = nf.as_bytes();
+            let n = bytes.len().min(96);
+            nb[..n].copy_from_slice(&bytes[..n]);
+            match volume.mkdir(&nb[..n]) {
+                Ok(()) => {
+                    refresh_explorer(exp_idx, volume);
+                    exp_mut(exp_idx).set_preview(b"Created new AFS directory");
+                }
+                Err(_) => exp_mut(exp_idx).set_preview(b"mkdir failed (format AFS or check path)"),
+            }
+            return;
+        }
+        if btn_open.contains(cx, cy) {
+            activate_selected_explorer_entry(win_slot, exp_idx, wm, volume, mod_cap, net_sock_cap);
+            return;
+        }
+        if btn_trash.contains(cx, cy) {
+            let exp_ro = exp_ref(exp_idx);
+            if exp_ro.selected < exp_ro.entry_count {
+                let entry = exp_ro.entries[exp_ro.selected];
+                match move_to_trash(entry.uri_bytes(), entry.is_dir, entry.size_bytes, volume) {
+                    Ok(()) => {
+                        refresh_explorer(exp_idx, volume);
+                        exp_mut(exp_idx).set_preview(b"Moved to abanto://trash/ (auto-expires per Settings)");
+                    }
+                    Err(e) => exp_mut(exp_idx).set_preview(e),
+                }
+            }
+            return;
+        }
     }
 
-    let places: [(&[u8], &[u8]); 6] = [
+    let places: [(&[u8], &[u8]); 8] = [
         (b"abanto://", b"abanto://"),
-        (b"samples", b"abanto://samples"),
-        (b"drivers", b"abanto://system/drivers"),
+        (b"downloads", b"abanto://downloads"),
         (b"apps", b"abanto://apps"),
         (b"users", b"abanto://users"),
+        (b"samples", b"abanto://samples"),
+        (b"drivers", b"abanto://system/drivers"),
+        (b"trash", b"abanto://trash"),
         (b"usb0://", b"usb0://"),
     ];
     let list_y = toolbar_y + 30;
     for (i, &(_lbl, uri)) in places.iter().enumerate() {
         let pr = Rect {
             x: w_rect.x + 12,
-            y: list_y + (i as i32) * 26,
+            y: list_y + (i as i32) * 23,
             w: sidebar_w - 16,
-            h: 22,
+            h: 20,
         };
         if pr.contains(cx, cy) {
             exp_mut(exp_idx).set_cwd(uri);
@@ -320,7 +427,7 @@ pub fn handle_explorer_scroll(win_slot: usize, wheel: i8) {
 
 fn update_explorer_title(win_slot: usize, exp_idx: usize) {
     let mut f = LineFmt::new();
-    f.push_str("Abanto Explorer #");
+    f.push_str("Abanto Files #");
     f.push_u64(win_ref(win_slot).id as u64);
     f.push_str(" - ");
     f.push_bytes(exp_ref(exp_idx).cwd_bytes());
@@ -340,6 +447,16 @@ fn activate_selected_explorer_entry(
         return;
     }
     let entry = exp.entries[exp.selected];
+    if entry.trash_slot >= 0 {
+        match restore_entry(entry.trash_slot as usize, volume) {
+            Ok(()) => {
+                refresh_explorer(exp_idx, volume);
+                exp_mut(exp_idx).set_preview(b"Restored item from Trash");
+            }
+            Err(e) => exp_mut(exp_idx).set_preview(e),
+        }
+        return;
+    }
     let uri = entry.uri_bytes();
 
     if entry.is_dir {

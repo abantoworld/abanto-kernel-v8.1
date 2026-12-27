@@ -35,7 +35,7 @@ pub struct DockItem {
 pub const DOCK_ITEMS: [DockItem; MAX_DOCK_ITEMS] = [
     DockItem { target: DockTarget::Overview, badge: b"ACT", label: b"Overview", fill: 0xFF1E_40AF, accent: 0xFF38_BDF8 },
     DockItem { target: DockTarget::StartMenu, badge: b"APP", label: b"Apps", fill: 0xFF03_69A1, accent: 0xFF7D_D3FC },
-    DockItem { target: DockTarget::Explorer, badge: b"FS", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
+    DockItem { target: DockTarget::Explorer, badge: b"FILES", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
     DockItem { target: DockTarget::Terminal, badge: b">_", label: b"Term", fill: 0xFF0F_172A, accent: 0xFF38_BDF8 },
     DockItem { target: DockTarget::ApmCenter, badge: b"APM", label: b"APM", fill: 0xFF06_5F46, accent: 0xFF34_D399 },
     DockItem { target: DockTarget::Chrome, badge: b"CHR", label: b"Chrome", fill: 0xFF1D_4ED8, accent: 0xFFFA_CC15 },
@@ -47,7 +47,7 @@ pub const DOCK_ITEMS: [DockItem; MAX_DOCK_ITEMS] = [
 
 #[inline]
 pub fn dock_container_rect(screen_w: i32, screen_h: i32) -> Rect {
-    let slot_step = 44i32;
+    let slot_step = 48i32;
     let pad = 16i32;
     let dock_w = ((MAX_DOCK_ITEMS as i32) * slot_step + pad).min((screen_w - 24).max(280));
     Rect {
@@ -63,7 +63,7 @@ pub fn dock_item_rect(screen_w: i32, screen_h: i32, idx: usize) -> Rect {
     let cont = dock_container_rect(screen_w, screen_h);
     let inner_w = (cont.w - 16).max(100);
     let step = (inner_w / (MAX_DOCK_ITEMS as i32)).max(24);
-    let icon_w = (step - 6).clamp(20, 38);
+    let icon_w = (step - 4).clamp(22, 44);
     let x_pad = (cont.w - step * (MAX_DOCK_ITEMS as i32)) / 2;
     Rect {
         x: cont.x + x_pad + (idx as i32) * step + (step - icon_w) / 2,
