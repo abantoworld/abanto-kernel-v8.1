@@ -12,6 +12,7 @@
 
 mod animation;
 mod api;
+mod command_palette;
 mod compositor;
 mod core;
 mod font8x8;
@@ -19,6 +20,7 @@ mod input;
 mod layout;
 mod personalize;
 mod renderer;
+mod shell_modes;
 mod surface_grant;
 mod widgets;
 mod window;

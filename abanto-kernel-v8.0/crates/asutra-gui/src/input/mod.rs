@@ -11,12 +11,13 @@ use abanto_abi::module_lifecycle::{
 };
 use core::sync::atomic::Ordering;
 
+use crate::command_palette::execute_palette_action;
 use crate::core::GuiVfsClient;
 use crate::layout::{
-    DockTarget, Rect, DOCK_H, DOCK_ITEMS, MAX_DOCK_ITEMS, MIN_WIN_H, MIN_WIN_W, TITLE_H,
-    TOPBAR_H,
+    DockTarget, Rect, DOCK_ITEMS, MAX_DOCK_ITEMS, MIN_WIN_H, MIN_WIN_W, TITLE_H,
 };
 use crate::personalize::handle_personalize_click;
+use crate::shell_modes::{WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS};
 use crate::widgets::{
     dispatch_power_action, handle_aep_window_click, handle_apm_click, handle_chrome_click,
     handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_osk_click,
@@ -281,7 +282,68 @@ pub fn process_input_frame(
     for ev in coalesced_events {
         if ev.kind == InputEventKind::KeyPress as u16 {
             ui_changed = true;
+            // Ctrl+K toggles the zero-heap Quick Command Palette globally
+            let is_ctrl_k = ((ev.modifiers & 0x11) != 0
+                && (ev.ascii == b'k' || ev.ascii == b'K' || ev.hid_usage == 0x0E))
+                || ev.ascii == 0x0B;
+            if is_ctrl_k {
+                let pr = WindowManager::padded_shadow_rect(
+                    wm.palette.overlay_rect(wm.screen_w, wm.screen_h),
+                );
+                wm.palette.toggle();
+                wm.start_menu_open = false;
+                wm.context_menu_open = false;
+                wm.damage.mark_dirty(pr);
+                if wm.shell_paradigm.has_topbar() {
+                    wm.damage.mark_dirty(wm.topbar_search_btn_rect());
+                } else if wm.shell_paradigm.has_win11_bar() {
+                    wm.damage.mark_dirty(wm.win11_search_btn_rect());
+                }
+                continue;
+            }
             let act = decode_key_event(ev);
+            if wm.palette.open {
+                let pr = WindowManager::padded_shadow_rect(
+                    wm.palette.overlay_rect(wm.screen_w, wm.screen_h),
+                );
+                match act {
+                    KeyAction::Escape => {
+                        wm.palette.close();
+                        wm.damage.mark_dirty(pr);
+                        if wm.shell_paradigm.has_topbar() {
+                            wm.damage.mark_dirty(wm.topbar_search_btn_rect());
+                        } else if wm.shell_paradigm.has_win11_bar() {
+                            wm.damage.mark_dirty(wm.win11_search_btn_rect());
+                        }
+                    }
+                    KeyAction::Up => {
+                        wm.palette.move_up();
+                        wm.damage.mark_dirty(pr);
+                    }
+                    KeyAction::Down => {
+                        wm.palette.move_down();
+                        wm.damage.mark_dirty(pr);
+                    }
+                    KeyAction::Backspace => {
+                        wm.palette.pop_char();
+                        wm.damage.mark_dirty(pr);
+                    }
+                    KeyAction::Enter => {
+                        if let Some(cmd) = wm.palette.selected_action() {
+                            execute_palette_action(cmd, wm, volume, mod_cap, power_cap, net_sock_cap);
+                        } else {
+                            wm.palette.close();
+                            wm.damage.mark_dirty(pr);
+                        }
+                    }
+                    KeyAction::Char(ch) => {
+                        wm.palette.push_char(ch);
+                        wm.damage.mark_dirty(pr);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if act == KeyAction::Escape && (wm.context_menu_open || wm.start_menu_open || wm.overview_open) {
                 wm.context_menu_open = false;
                 wm.start_menu_open = false;
@@ -354,7 +416,15 @@ pub fn process_pointer_pulse(
     let w = wm.screen_w;
     let h = wm.screen_h;
     let mut ui_changed = left_pressed || left_released || right_pressed || middle_pressed;
+    let top_inset = wm.shell_paradigm.top_inset();
+    let bot_inset = wm.shell_paradigm.bottom_inset();
     if right_pressed {
+        if wm.palette.open {
+            wm.damage.mark_dirty(WindowManager::padded_shadow_rect(
+                wm.palette.overlay_rect(w, h),
+            ));
+            wm.palette.close();
+        }
         if wm.context_menu_open {
             wm.damage.mark_dirty(wm.context_menu_rect());
         }
@@ -366,7 +436,7 @@ pub fn process_pointer_pulse(
             wm.overview_open = false;
             wm.damage.mark_full();
         }
-        if cy >= TOPBAR_H && cy < h - DOCK_H {
+        if cy >= top_inset && cy < h - bot_inset {
             wm.context_menu_open = true;
             wm.context_menu_x = cx;
             wm.context_menu_y = cy;
@@ -386,27 +456,54 @@ pub fn process_pointer_pulse(
             if r.title_bar().contains(cx, cy) {
                 win_mut(slot).minimized = true;
                 wm.damage.mark_dirty(WindowManager::padded_shadow_rect(r));
-                wm.damage.mark_dirty(wm.topbar_rect());
-                wm.damage.mark_dirty(wm.dock_damage_rect());
+                if wm.shell_paradigm.has_topbar() {
+                    wm.damage.mark_dirty(wm.topbar_rect());
+                }
+                if wm.shell_paradigm.has_macos_dock() || wm.shell_paradigm.has_win11_bar() {
+                    wm.damage.mark_dirty(wm.dock_damage_rect());
+                }
             }
         }
     }
 
     if left_pressed {
-        if wm.context_menu_open {
+        if wm.palette.open {
+            let pr = wm.palette.overlay_rect(w, h);
+            let padded = WindowManager::padded_shadow_rect(pr);
+            if pr.contains(cx, cy) {
+                if let Some(cmd) = wm.palette.hit_row_action(w, h, cx, cy) {
+                    execute_palette_action(cmd, wm, volume, mod_cap, power_cap, net_sock_cap);
+                } else {
+                    wm.damage.mark_dirty(padded);
+                }
+            } else {
+                wm.palette.close();
+                wm.damage.mark_dirty(padded);
+                if wm.shell_paradigm.has_topbar() {
+                    wm.damage.mark_dirty(wm.topbar_search_btn_rect());
+                } else if wm.shell_paradigm.has_win11_bar() {
+                    wm.damage.mark_dirty(wm.win11_search_btn_rect());
+                }
+            }
+        } else if wm.context_menu_open {
             wm.damage.mark_dirty(wm.context_menu_rect());
-        }
-        if wm.context_menu_open && wm.context_menu_rect().contains(cx, cy) {
-            handle_context_menu_click(wm, cx, cy, volume, mod_cap, net_sock_cap);
+            if wm.context_menu_rect().contains(cx, cy) {
+                handle_context_menu_click(wm, cx, cy, volume, mod_cap, net_sock_cap);
+            }
             wm.context_menu_open = false;
         } else {
             wm.context_menu_open = false;
-            if cy < TOPBAR_H {
+            if wm.shell_paradigm.has_topbar() && cy < top_inset {
                 handle_topbar_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
-                wm.damage.mark_dirty(wm.topbar_rect());
-            } else if cy >= h - DOCK_H {
+                if wm.shell_paradigm.has_topbar() {
+                    wm.damage.mark_dirty(wm.topbar_rect());
+                }
+            } else if wm.shell_paradigm.has_macos_dock() && cy >= h - bot_inset {
                 handle_dock_press(wm, cx, cy, volume, mod_cap, net_sock_cap);
                 wm.damage.mark_dirty(wm.dock_damage_rect());
+            } else if wm.shell_paradigm.has_win11_bar() && cy >= h - bot_inset {
+                handle_win11_bar_press(wm, cx, cy, volume, mod_cap, power_cap, net_sock_cap);
+                wm.damage.mark_dirty(wm.win11_bar_rect());
             } else if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
                 wm.damage.mark_dirty(wm.start_menu_rect());
                 handle_start_menu_click(wm, cx, cy, volume, mod_cap, power_cap, net_sock_cap);
@@ -730,6 +827,14 @@ fn handle_topbar_press(
         wm.toggle_layout_mode();
         return;
     }
+    if wm.topbar_search_btn_rect().contains(cx, cy) {
+        let pr = WindowManager::padded_shadow_rect(wm.palette.overlay_rect(wm.screen_w, wm.screen_h));
+        wm.palette.toggle();
+        wm.start_menu_open = false;
+        wm.context_menu_open = false;
+        wm.damage.mark_dirty(pr);
+        return;
+    }
     if wm.topbar_personalize_btn_rect().contains(cx, cy) {
         open_or_focus_dock_target(wm, DockTarget::Personalize, volume, mod_cap, net_sock_cap);
         return;
@@ -737,6 +842,61 @@ fn handle_topbar_press(
     if wm.topbar_kb_btn_rect().contains(cx, cy) {
         wm.start_menu_open = false;
         launch_icon_action(wm, IconAction::Keyboard, volume, mod_cap, net_sock_cap);
+        return;
+    }
+    if wm.topbar_peek_btn_rect().contains(cx, cy) {
+        wm.toggle_show_desktop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_win11_bar_press(
+    wm: &mut WindowManager,
+    cx: i32,
+    cy: i32,
+    volume: &mut GuiVfsClient,
+    mod_cap: Option<u64>,
+    power_cap: Option<u64>,
+    net_sock_cap: Option<u64>,
+) {
+    if wm.win11_start_btn_rect().contains(cx, cy) {
+        wm.start_menu_open = !wm.start_menu_open;
+        wm.overview_open = false;
+        wm.damage.mark_dirty(wm.start_menu_rect());
+        return;
+    }
+    if wm.win11_search_btn_rect().contains(cx, cy) {
+        let pr = WindowManager::padded_shadow_rect(wm.palette.overlay_rect(wm.screen_w, wm.screen_h));
+        wm.palette.toggle();
+        wm.start_menu_open = false;
+        wm.context_menu_open = false;
+        wm.damage.mark_dirty(pr);
+        return;
+    }
+    for i in 0..WIN11_PINNED_COUNT {
+        if wm.win11_pinned_slot_rect(i).contains(cx, cy) {
+            let tgt = WIN11_PINNED_ITEMS[i].target;
+            open_or_focus_dock_target(wm, tgt, volume, mod_cap, net_sock_cap);
+            return;
+        }
+    }
+    if wm.win11_restart_btn_rect().contains(cx, cy) {
+        dispatch_power_action(power_cap, volume, POWER_MODE_RESTART, wm);
+        wm.damage.mark_full();
+        return;
+    }
+    if wm.win11_off_btn_rect().contains(cx, cy) {
+        dispatch_power_action(power_cap, volume, POWER_MODE_OFF, wm);
+        wm.damage.mark_full();
+        return;
+    }
+    if wm.win11_peek_btn_rect().contains(cx, cy) {
+        wm.toggle_show_desktop();
+        return;
+    }
+    if wm.start_menu_open {
+        wm.damage.mark_dirty(wm.start_menu_rect());
+        wm.start_menu_open = false;
     }
 }
 
@@ -1040,22 +1200,52 @@ pub fn compute_cursor_shape(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
     if wm.dragging_win.is_some() || wm.dragging_icon.is_some() {
         return 0;
     }
+    if wm.palette.open {
+        let pr = wm.palette.overlay_rect(wm.screen_w, wm.screen_h);
+        if pr.contains(cx, cy) {
+            if wm.palette.input_rect(wm.screen_w, wm.screen_h).contains(cx, cy) {
+                return 2;
+            }
+            if wm.palette.hover_row(wm.screen_w, wm.screen_h, cx, cy).is_some() {
+                return 1;
+            }
+        }
+        return 0;
+    }
     if wm.context_menu_open && wm.context_menu_rect().contains(cx, cy) {
         return 1;
     }
-    if cy < TOPBAR_H {
+    if wm.shell_paradigm.has_topbar() && cy < wm.shell_paradigm.top_inset() {
         if wm.topbar_overview_btn_rect().contains(cx, cy)
             || wm.topbar_layout_btn_rect().contains(cx, cy)
+            || wm.topbar_search_btn_rect().contains(cx, cy)
             || wm.topbar_personalize_btn_rect().contains(cx, cy)
             || wm.topbar_kb_btn_rect().contains(cx, cy)
+            || wm.topbar_peek_btn_rect().contains(cx, cy)
         {
             return 1;
         }
         return 0;
     }
-    if cy >= wm.screen_h - DOCK_H {
+    if wm.shell_paradigm.has_macos_dock() && cy >= wm.screen_h - wm.shell_paradigm.bottom_inset() {
         for i in 0..MAX_DOCK_ITEMS {
             if wm.dock_slot_rect(i).contains(cx, cy) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if wm.shell_paradigm.has_win11_bar() && cy >= wm.screen_h - wm.shell_paradigm.bottom_inset() {
+        if wm.win11_start_btn_rect().contains(cx, cy)
+            || wm.win11_search_btn_rect().contains(cx, cy)
+            || wm.win11_restart_btn_rect().contains(cx, cy)
+            || wm.win11_off_btn_rect().contains(cx, cy)
+            || wm.win11_peek_btn_rect().contains(cx, cy)
+        {
+            return 1;
+        }
+        for i in 0..WIN11_PINNED_COUNT {
+            if wm.win11_pinned_slot_rect(i).contains(cx, cy) {
                 return 1;
             }
         }
@@ -1116,6 +1306,16 @@ pub fn compute_cursor_shape(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
 
 /// Returns a compact unique ID for the hovered UI target (`0` if none).
 pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
+    if wm.palette.open {
+        let pr = wm.palette.overlay_rect(wm.screen_w, wm.screen_h);
+        if pr.contains(cx, cy) {
+            if let Some(v) = wm.palette.hover_row(wm.screen_w, wm.screen_h, cx, cy) {
+                return 0x8000 | (v as u32);
+            }
+            return 0x80FF;
+        }
+        return 0;
+    }
     if wm.context_menu_open {
         let cm = wm.context_menu_rect();
         if cm.contains(cx, cy) {
@@ -1129,7 +1329,7 @@ pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
             return 0x10FF;
         }
     }
-    if cy < TOPBAR_H {
+    if wm.shell_paradigm.has_topbar() && cy < wm.shell_paradigm.top_inset() {
         if wm.topbar_overview_btn_rect().contains(cx, cy) {
             return 0x4001;
         }
@@ -1142,12 +1342,41 @@ pub fn compute_hover_target(wm: &WindowManager, cx: i32, cy: i32) -> u32 {
         if wm.topbar_kb_btn_rect().contains(cx, cy) {
             return 0x4004;
         }
+        if wm.topbar_search_btn_rect().contains(cx, cy) {
+            return 0x4005;
+        }
+        if wm.topbar_peek_btn_rect().contains(cx, cy) {
+            return 0x4006;
+        }
         return 0;
     }
-    if cy >= wm.screen_h - DOCK_H {
+    if wm.shell_paradigm.has_macos_dock() && cy >= wm.screen_h - wm.shell_paradigm.bottom_inset() {
         for i in 0..MAX_DOCK_ITEMS {
             if wm.dock_slot_rect(i).contains(cx, cy) {
                 return 0x5000 | (i as u32);
+            }
+        }
+        return 0;
+    }
+    if wm.shell_paradigm.has_win11_bar() && cy >= wm.screen_h - wm.shell_paradigm.bottom_inset() {
+        if wm.win11_start_btn_rect().contains(cx, cy) {
+            return 0x9001;
+        }
+        if wm.win11_search_btn_rect().contains(cx, cy) {
+            return 0x9002;
+        }
+        if wm.win11_restart_btn_rect().contains(cx, cy) {
+            return 0x9003;
+        }
+        if wm.win11_off_btn_rect().contains(cx, cy) {
+            return 0x9004;
+        }
+        if wm.win11_peek_btn_rect().contains(cx, cy) {
+            return 0x9005;
+        }
+        for i in 0..WIN11_PINNED_COUNT {
+            if wm.win11_pinned_slot_rect(i).contains(cx, cy) {
+                return 0x9100 | (i as u32);
             }
         }
         return 0;
@@ -1226,6 +1455,8 @@ pub fn hover_target_rect(wm: &WindowManager, target: u32) -> Option<Rect> {
             0x4002 => Some(wm.topbar_layout_btn_rect()),
             0x4003 => Some(wm.topbar_personalize_btn_rect()),
             0x4004 => Some(wm.topbar_kb_btn_rect()),
+            0x4005 => Some(wm.topbar_search_btn_rect()),
+            0x4006 => Some(wm.topbar_peek_btn_rect()),
             _ => Some(wm.topbar_rect()),
         },
         0x5000 => Some(wm.dock_damage_rect()),
@@ -1244,6 +1475,25 @@ pub fn hover_target_rect(wm: &WindowManager, target: u32) -> Option<Rect> {
             }
         }
         0x7000 => wm.focused_window().map(|s| win_ref(s).rect),
+        0x8000 => Some(WindowManager::padded_shadow_rect(
+            wm.palette.overlay_rect(wm.screen_w, wm.screen_h),
+        )),
+        0x9000 => match target {
+            0x9001 => Some(wm.win11_start_btn_rect()),
+            0x9002 => Some(wm.win11_search_btn_rect()),
+            0x9003 => Some(wm.win11_restart_btn_rect()),
+            0x9004 => Some(wm.win11_off_btn_rect()),
+            0x9005 => Some(wm.win11_peek_btn_rect()),
+            t if (t & 0xFF00) == 0x9100 => {
+                let idx = (t & 0x00FF) as usize;
+                if idx < WIN11_PINNED_COUNT {
+                    Some(wm.win11_pinned_slot_rect(idx))
+                } else {
+                    None
+                }
+            }
+            _ => Some(wm.win11_bar_rect()),
+        },
         _ => None,
     }
 }

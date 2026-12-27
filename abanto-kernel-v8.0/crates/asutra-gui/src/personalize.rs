@@ -7,6 +7,7 @@
 use crate::compositor::GpuCanvas;
 use crate::core::LineFmt;
 use crate::layout::{Rect, CORNER_RADIUS_DEFAULT};
+use crate::shell_modes::{set_shell_paradigm, ShellParadigm};
 use crate::window::{win_mut, LayoutMode, Window, WindowManager};
 use crate::xml_ui::{eval_xml_ui, parse_theme_xml, XmlTheme};
 
@@ -105,14 +106,14 @@ pub fn personalize_mut() -> &'static mut PersonalizeState {
 }
 
 struct XmlWriter {
-    buf: [u8; 1536],
+    buf: [u8; 3072],
     len: usize,
 }
 
 impl XmlWriter {
     const fn new() -> Self {
         Self {
-            buf: [0; 1536],
+            buf: [0; 3072],
             len: 0,
         }
     }
@@ -187,12 +188,30 @@ fn build_personalize_xml(wm: &WindowManager, ps: &PersonalizeState, out: &mut Xm
     out.push_str("<button w=\"164\" h=\"28\" text=\"OPEN ACTIVITIES GRID\" bg=\"#1E3A8A\" hover_bg=\"#38BDF8\" pressed_bg=\"#0284C7\" action=\"open:overview\"/>");
     out.push_str("</row>");
 
-    out.push_str("<panel title=\"ACTIVE COMPOSITOR TELEMETRY\" h=\"108\" pad=\"8\" gap=\"6\">");
-    out.push_str("<label text=\"THEME: ");
+    let mac_bg = if wm.shell_paradigm == ShellParadigm::MacOsDock { "#0284C7" } else { "#1E293B" };
+    let win_bg = if wm.shell_paradigm == ShellParadigm::Windows11Bar { "#0284C7" } else { "#1E293B" };
+    let hyp_bg = if wm.shell_paradigm == ShellParadigm::HyprlandTile { "#059669" } else { "#1E293B" };
+    out.push_str("<label text=\"3. LIVE SHELL PARADIGM (KEEP APPS OPEN)\"/>");
+    out.push_str("<row h=\"30\" gap=\"8\" pad=\"0\">");
+    out.push_str("<button w=\"106\" h=\"28\" text=\"MACOS\" bg=\"");
+    out.push_str(mac_bg);
+    out.push_str("\" hover_bg=\"#38BDF8\" pressed_bg=\"#0284C7\" action=\"shell:macos\"/>");
+    out.push_str("<button w=\"106\" h=\"28\" text=\"WIN11\" bg=\"");
+    out.push_str(win_bg);
+    out.push_str("\" hover_bg=\"#38BDF8\" pressed_bg=\"#0284C7\" action=\"shell:win11\"/>");
+    out.push_str("<button w=\"108\" h=\"28\" text=\"HYPRLAND\" bg=\"");
+    out.push_str(hyp_bg);
+    out.push_str("\" hover_bg=\"#34D399\" pressed_bg=\"#059669\" action=\"shell:hyprland\"/>");
+    out.push_str("</row>");
+
+    out.push_str("<panel title=\"ACTIVE COMPOSITOR TELEMETRY\" h=\"98\" pad=\"8\" gap=\"5\">");
+    out.push_str("<label text=\"SHELL: ");
+    out.push_bytes(wm.shell_paradigm.name_bytes());
+    out.push_str(" | THEME: ");
     out.push_bytes(ps.theme_id.name_bytes());
-    out.push_str(" | SDF RADIUS: ");
+    out.push_str(" | R:");
     out.push_u64(ps.corner_radius as u64);
-    out.push_str("px | SWAR 64-BIT GLASS\"/>");
+    out.push_str("px\"/>");
     out.push_str("<progress h=\"18\" value=\"");
     out.push_u64(theme_pct);
     out.push_str("\" max=\"100\" fg=\"#38BDF8\" hover_bg=\"#7DD3FC\" text=\"ASBC SHADER + XML THEME SYNC\"/>");
@@ -316,6 +335,14 @@ pub fn handle_personalize_click(slot: usize, wm: &mut WindowManager, cx: i32, cy
         win_mut(slot).set_status(b"Updated SDF Corner Radius across all windows");
     } else if act == b"open:overview" {
         wm.overview_open = true;
+    } else if let Some(paradigm) = ShellParadigm::from_action(act) {
+        set_shell_paradigm(wm, paradigm);
+        let msg: &[u8] = match paradigm {
+            ShellParadigm::MacOsDock => b"Live-switched to macOS Dock shell",
+            ShellParadigm::Windows11Bar => b"Live-switched to Windows 11 Taskbar shell",
+            ShellParadigm::HyprlandTile => b"Live-switched to Hyprland Auto-Tile shell",
+        };
+        win_mut(slot).set_status(msg);
     }
     wm.damage.mark_full();
 }

@@ -5,11 +5,13 @@ pub mod chrome_view;
 
 use abanto_abi::asutra_ring::AsutraGpuCommand;
 
+use crate::command_palette::render_command_palette;
 use crate::compositor::{clip_window_rect, GpuCanvas, WINDOW_SURFACE_CACHE};
 use crate::core::{GuiVfsClient, LineFmt};
 use crate::font8x8::{clip_text_fit, format_clock_fps, measure_text_px};
 use crate::layout::{DockTarget, Rect, DOCK_ITEMS, MAX_DOCK_ITEMS, TITLE_H, TOPBAR_H};
 use crate::personalize::{personalize_ref, render_personalize_body};
+use crate::shell_modes::{ShellParadigm, WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS, WIN11_TASKBAR_H};
 use crate::surface_grant::surface_grants_ref;
 use crate::window::{
     win_ref, IconAction, LayoutMode, SnapMode, Window, WindowKind, WindowManager, MAX_GUI_DAMAGE,
@@ -353,14 +355,23 @@ fn render_scene_region(
         }
     }
 
-    let tb_rect = wm.topbar_rect();
-    if clip_opt.map(|c| tb_rect.intersects(c)).unwrap_or(true) {
-        render_topbar(dc, wm, volume, focused, clock_ticks, fps, cx, cy, theme, glass_on);
+    if wm.shell_paradigm.has_topbar() {
+        let tb_rect = wm.topbar_rect();
+        if clip_opt.map(|c| tb_rect.intersects(c)).unwrap_or(true) {
+            render_topbar(dc, wm, volume, focused, clock_ticks, fps, cx, cy, theme, glass_on);
+        }
     }
 
-    let dock_area = wm.dock_damage_rect();
-    if clip_opt.map(|c| dock_area.intersects(c)).unwrap_or(true) {
-        render_floating_dock(dc, wm, cx, cy, theme, glass_on, corner_r);
+    if wm.shell_paradigm.has_macos_dock() {
+        let dock_area = wm.dock_damage_rect();
+        if clip_opt.map(|c| dock_area.intersects(c)).unwrap_or(true) {
+            render_floating_dock(dc, wm, cx, cy, theme, glass_on, corner_r);
+        }
+    } else if wm.shell_paradigm.has_win11_bar() {
+        let bar_rect = wm.win11_bar_rect();
+        if clip_opt.map(|c| bar_rect.intersects(c)).unwrap_or(true) {
+            render_win11_taskbar(dc, wm, volume, clock_ticks, fps, cx, cy, theme, glass_on, corner_r);
+        }
     }
 
     if wm.start_menu_open
@@ -377,6 +388,17 @@ fn render_scene_region(
             .unwrap_or(true)
     {
         render_context_menu(dc, wm, cx, cy, theme, corner_r);
+    }
+
+    if wm.palette.open
+        && clip_opt
+            .map(|c| {
+                WindowManager::padded_shadow_rect(wm.palette.overlay_rect(wm.screen_w, wm.screen_h))
+                    .intersects(c)
+            })
+            .unwrap_or(true)
+    {
+        render_command_palette(dc, wm, cx, cy, theme, glass_on, corner_r);
     }
 
     if wm.drag_payload.active != 0
@@ -592,11 +614,12 @@ fn render_topbar(
         6,
         242,
     );
-    canvas.text(ov_btn.x + 10, ov_btn.y + 7, 0xFFF8_FAFC, 1, b"OVERVIEW");
+    canvas.text(ov_btn.x + 8, ov_btn.y + 7, 0xFFF8_FAFC, 1, b"OVERVIEW");
 
     let lay_btn = wm.topbar_layout_btn_rect();
     let lay_hover = lay_btn.contains(cx, cy);
     let is_tile = wm.layout_mode == LayoutMode::AutoTile;
+    let is_hypr = wm.shell_paradigm == ShellParadigm::HyprlandTile;
     canvas.panel(
         lay_btn.x,
         lay_btn.y,
@@ -614,17 +637,45 @@ fn render_topbar(
         6,
         238,
     );
-    canvas.text(
-        lay_btn.x + 10,
+    let lay_lbl: &[u8] = if is_hypr {
+        b"HYPRLAND"
+    } else if is_tile {
+        b"AUTO-TILE"
+    } else {
+        b"FLOATING"
+    };
+    let lw = measure_text_px(lay_lbl, 1);
+    canvas.text_fit(
+        lay_btn.x + ((lay_btn.w - lw) / 2).max(4),
         lay_btn.y + 7,
+        lay_btn.w - 6,
         0xFFF8_FAFC,
         1,
-        if is_tile { b"AUTO-TILE" } else { b"FLOATING" },
+        lay_lbl,
     );
 
+    let search_btn = wm.topbar_search_btn_rect();
+    let search_hover = search_btn.contains(cx, cy);
+    canvas.panel(
+        search_btn.x,
+        search_btn.y,
+        search_btn.w,
+        search_btn.h,
+        if wm.palette.open || search_hover {
+            theme.accent
+        } else {
+            0xFF13_294B
+        },
+        if wm.palette.open { theme.accent } else { theme.window_border_idle },
+        0,
+        6,
+        238,
+    );
+    canvas.text(search_btn.x + 8, search_btn.y + 7, 0xFFF8_FAFC, 1, b"SEARCH");
+
     let pers_btn = wm.topbar_personalize_btn_rect();
-    let center_x0 = lay_btn.x + lay_btn.w + 12;
-    let center_max_w = (pers_btn.x - center_x0 - 12).max(40);
+    let center_x0 = search_btn.x + search_btn.w + 10;
+    let center_max_w = (pers_btn.x - center_x0 - 10).max(40);
     if center_max_w >= 80 {
         if let Some(slot) = focused {
             let title = clip_text_fit(win_ref(slot).title_bytes(), center_max_w, 1);
@@ -638,7 +689,11 @@ fn render_topbar(
                 title,
             );
         } else {
-            let idle = b"ASUTRA DESKTOP";
+            let idle = if is_hypr {
+                b"HYPRLAND TILE"
+            } else {
+                b"ASUTRA DESKTOP"
+            };
             let tw = measure_text_px(idle, 1);
             canvas.text_fit(
                 center_x0 + ((center_max_w - tw) / 2).max(0),
@@ -683,9 +738,10 @@ fn render_topbar(
         5,
         238,
     );
-    canvas.text(kb_btn.x + 7, kb_btn.y + 7, 0xFFF8_FAFC, 1, b"KB");
+    canvas.text(kb_btn.x + 6, kb_btn.y + 7, 0xFFF8_FAFC, 1, b"KB");
 
-    let right_x = kb_btn.x + kb_btn.w + 8;
+    let peek_btn = wm.topbar_peek_btn_rect();
+    let right_x = kb_btn.x + kb_btn.w + 6;
     let sg_cnt = surface_grants_ref().active_count();
     let vfs_col = if volume.disk_backed {
         0xFF34_D399
@@ -698,7 +754,32 @@ fn render_topbar(
 
     let mut clk = LineFmt::new();
     format_clock_fps(clock_ticks, fps, &mut clk);
-    canvas.text_fit(right_x + 30, 11, (w - right_x - 36).max(60), 0xFFF8_FAFC, 1, clk.as_bytes());
+    canvas.text_fit(
+        right_x + 28,
+        11,
+        (peek_btn.x - (right_x + 32)).max(40),
+        0xFFF8_FAFC,
+        1,
+        clk.as_bytes(),
+    );
+
+    let peek_hover = peek_btn.contains(cx, cy);
+    canvas.panel(
+        peek_btn.x,
+        peek_btn.y,
+        peek_btn.w,
+        peek_btn.h,
+        if wm.show_desktop_active || peek_hover {
+            theme.accent
+        } else {
+            0xFF1E_293B
+        },
+        if wm.show_desktop_active { theme.accent } else { theme.window_border_idle },
+        0,
+        5,
+        238,
+    );
+    canvas.text(peek_btn.x + 5, peek_btn.y + 7, 0xFFF8_FAFC, 1, b"PEEK");
 }
 
 fn render_floating_dock(
@@ -814,6 +895,192 @@ fn render_floating_dock(
         canvas.panel(tx, ty, tw, 18, 0xFF0B_1528, theme.accent, 0, 6, 245);
         canvas.text(tx + 8, ty + 5, 0xFFF8_FAFC, 1, lbl);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_win11_taskbar(
+    canvas: &GpuCanvas,
+    wm: &WindowManager,
+    volume: &GuiVfsClient,
+    clock_ticks: u64,
+    fps: u32,
+    cx: i32,
+    cy: i32,
+    theme: &XmlTheme,
+    glass_on: bool,
+    corner_r: u8,
+) {
+    let bar = wm.win11_bar_rect();
+    let btn_r = corner_r.clamp(4, 7);
+    canvas.panel(
+        bar.x,
+        bar.y,
+        bar.w,
+        WIN11_TASKBAR_H,
+        theme.topbar_bg,
+        theme.window_border_idle,
+        if glass_on { 2 } else { 0 },
+        0,
+        244,
+    );
+    if glass_on {
+        canvas.panel(bar.x, bar.y + 1, bar.w, 10, 0xFFBA_E6FD, theme.topbar_bg, 2, 0, 48);
+    }
+
+    let start = wm.win11_start_btn_rect();
+    let start_hover = start.contains(cx, cy);
+    canvas.panel(
+        start.x,
+        start.y,
+        start.w,
+        start.h,
+        if wm.start_menu_open || start_hover {
+            theme.accent
+        } else {
+            0xFF1D_4ED8
+        },
+        theme.window_border,
+        0,
+        btn_r,
+        244,
+    );
+    canvas.text(start.x + 8, start.y + 10, 0xFFF8_FAFC, 1, b"START");
+
+    let search = wm.win11_search_btn_rect();
+    let search_hover = search.contains(cx, cy);
+    canvas.panel(
+        search.x,
+        search.y,
+        search.w,
+        search.h,
+        if wm.palette.open || search_hover {
+            theme.accent
+        } else {
+            0xFF13_294B
+        },
+        if wm.palette.open { theme.accent } else { theme.window_border_idle },
+        0,
+        btn_r,
+        240,
+    );
+    canvas.text(search.x + 8, search.y + 10, 0xFFF8_FAFC, 1, b"SEARCH");
+
+    for i in 0..WIN11_PINNED_COUNT {
+        let item = WIN11_PINNED_ITEMS[i];
+        let r = wm.win11_pinned_slot_rect(i);
+        let is_hover = !wm.context_menu_open && r.contains(cx, cy);
+        let is_open = wm.win11_target_is_open(i);
+        let bdr = if is_hover {
+            theme.accent
+        } else if is_open {
+            theme.window_border
+        } else {
+            item.accent
+        };
+        if item.target == DockTarget::Chrome {
+            canvas.panel(r.x, r.y, r.w, r.h, 0xFF0F_172A, bdr, 0, btn_r, 242);
+            draw_chrome_logo(canvas, r.x + 10, r.y + 5, 18);
+        } else {
+            canvas.panel(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                if is_hover { theme.accent } else { item.fill },
+                bdr,
+                0,
+                btn_r,
+                240,
+            );
+            let bw = measure_text_px(item.badge, 1);
+            canvas.text_fit(r.x + ((r.w - bw) / 2).max(2), r.y + 10, r.w - 4, 0xFFF8_FAFC, 1, item.badge);
+        }
+        if is_open {
+            canvas.panel(
+                r.x + (r.w - 14) / 2,
+                bar.y + WIN11_TASKBAR_H - 4,
+                14,
+                3,
+                theme.accent,
+                0xFFFF_FFFF,
+                0,
+                1,
+                255,
+            );
+        }
+    }
+
+    let restart = wm.win11_restart_btn_rect();
+    let restart_hover = restart.contains(cx, cy);
+    let off = wm.win11_off_btn_rect();
+    let off_hover = off.contains(cx, cy);
+    let peek = wm.win11_peek_btn_rect();
+    let peek_hover = peek.contains(cx, cy);
+
+    let clk_x = (wm.screen_w - 332).max(480);
+    let sg_cnt = surface_grants_ref().active_count();
+    let vfs_col = if volume.disk_backed {
+        0xFF34_D399
+    } else if sg_cnt > 0 {
+        0xFFC4_B5FD
+    } else {
+        0xFFFB_BF24
+    };
+    canvas.text(clk_x, bar.y + 14, vfs_col, 1, if volume.disk_backed { b"AFS" } else { b"CAT" });
+
+    let mut clk = LineFmt::new();
+    format_clock_fps(clock_ticks, fps, &mut clk);
+    canvas.text_fit(
+        clk_x + 30,
+        bar.y + 14,
+        (restart.x - (clk_x + 34)).max(44),
+        0xFFF8_FAFC,
+        1,
+        clk.as_bytes(),
+    );
+
+    canvas.panel(
+        restart.x,
+        restart.y,
+        restart.w,
+        restart.h,
+        if restart_hover { 0xFFD9_7706 } else { 0xFF78_350F },
+        0xFFFB_BF24,
+        0,
+        btn_r,
+        242,
+    );
+    canvas.text(restart.x + 6, restart.y + 10, 0xFFF8_FAFC, 1, b"RESTART");
+
+    canvas.panel(
+        off.x,
+        off.y,
+        off.w,
+        off.h,
+        if off_hover { 0xFFDC_2626 } else { 0xFF7F_1D1D },
+        0xFFF8_7171,
+        0,
+        btn_r,
+        242,
+    );
+    canvas.text(off.x + 6, off.y + 10, 0xFFF8_FAFC, 1, b"OFF");
+
+    canvas.panel(
+        peek.x,
+        peek.y,
+        peek.w,
+        peek.h,
+        if wm.show_desktop_active || peek_hover {
+            theme.accent
+        } else {
+            0xFF1E_293B
+        },
+        if wm.show_desktop_active { theme.accent } else { theme.window_border_idle },
+        0,
+        btn_r,
+        242,
+    );
+    canvas.text(peek.x + 6, peek.y + 10, 0xFFF8_FAFC, 1, b"PEEK");
 }
 
 fn render_overview_grid(

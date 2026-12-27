@@ -4,10 +4,17 @@
 //! multi-instance cascading, title-bar drag, Windows 7 Aero Snap (Left/Right/Maximize),
 //! border resizing, draggable desktop icons, Aero Glass taskbar, and Abanto Start Menu.
 
+use crate::command_palette::CommandPaletteState;
 use crate::core::LineFmt;
 use crate::layout::{
-    dock_container_rect, dock_item_rect, osk_window_dims, DockTarget, Rect, DOCK_H, DOCK_ITEMS,
+    dock_container_rect, dock_item_rect, osk_window_dims, DockTarget, Rect, DOCK_ITEMS,
     MAX_DOCK_ITEMS, MIN_WIN_H, MIN_WIN_W, TOPBAR_H,
+};
+use crate::shell_modes::{
+    topbar_clock_damage_rect, topbar_kb_rect, topbar_layout_rect, topbar_overview_rect,
+    topbar_peek_rect, topbar_personalize_rect, topbar_search_rect, win11_clock_damage_rect,
+    win11_off_rect, win11_peek_rect, win11_pinned_rect, win11_restart_rect, win11_search_rect,
+    win11_start_rect, win11_taskbar_rect, ShellParadigm, WIN11_PINNED_ITEMS,
 };
 use crate::widgets::osk_ref;
 
@@ -635,6 +642,8 @@ pub struct WindowManager {
     pub context_menu_y: i32,
     pub show_desktop_active: bool,
     pub layout_mode: LayoutMode,
+    pub shell_paradigm: ShellParadigm,
+    pub palette: CommandPaletteState,
     pub interaction_state: InteractionState,
     pub drag_payload: DragPayload,
     pub damage: GuiDamageTracker,
@@ -1040,6 +1049,8 @@ impl WindowManager {
             context_menu_y: 0,
             show_desktop_active: false,
             layout_mode: LayoutMode::AutoTile,
+            shell_paradigm: ShellParadigm::MacOsDock,
+            palette: CommandPaletteState::EMPTY,
             interaction_state: InteractionState::Idle,
             drag_payload: DragPayload::EMPTY,
             damage: GuiDamageTracker::EMPTY,
@@ -1058,11 +1069,13 @@ impl WindowManager {
     }
 
     pub fn work_area(&self) -> Rect {
+        let top = self.shell_paradigm.top_inset();
+        let bot = self.shell_paradigm.bottom_inset();
         Rect {
             x: 0,
-            y: TOPBAR_H,
+            y: top,
             w: self.screen_w,
-            h: (self.screen_h - TOPBAR_H - DOCK_H).max(240),
+            h: (self.screen_h - top - bot).max(240),
         }
     }
 
@@ -1078,7 +1091,7 @@ impl WindowManager {
     }
 
     pub fn focused_window(&self) -> Option<usize> {
-        if self.start_menu_open {
+        if self.start_menu_open || self.palette.open {
             return None;
         }
         for i in (0..self.z_count).rev() {
@@ -1158,7 +1171,7 @@ impl WindowManager {
             WindowKind::Keyboard => osk_window_dims(osk_ref().size),
             WindowKind::VideoPlayer => (440, 300),
             WindowKind::ExternalAep => (420, 270),
-            WindowKind::Personalize => ((wa.w - 200).clamp(460, 580), (wa.h - 80).clamp(350, 420)),
+            WindowKind::Personalize => ((wa.w - 200).clamp(460, 580), (wa.h - 60).clamp(390, 460)),
         };
 
         let (x, y) = if kind == WindowKind::Keyboard {
@@ -1548,10 +1561,14 @@ impl WindowManager {
         }
         self.start_menu_open = false;
         self.overview_open = false;
+        self.palette.close();
+        self.damage.mark_full();
     }
 
     pub fn hit_test_window(&self, cx: i32, cy: i32) -> Option<usize> {
-        if self.overview_open || cy < TOPBAR_H || cy >= self.screen_h - DOCK_H {
+        let top = self.shell_paradigm.top_inset();
+        let bot = self.shell_paradigm.bottom_inset();
+        if self.overview_open || self.palette.open || cy < top || cy >= self.screen_h - bot {
             return None;
         }
         for i in (0..self.z_count).rev() {
@@ -1566,6 +1583,9 @@ impl WindowManager {
 
     #[inline]
     pub fn topbar_rect(&self) -> Rect {
+        if !self.shell_paradigm.has_topbar() {
+            return Rect::ZERO;
+        }
         Rect {
             x: 0,
             y: 0,
@@ -1576,42 +1596,32 @@ impl WindowManager {
 
     #[inline]
     pub fn topbar_overview_btn_rect(&self) -> Rect {
-        Rect {
-            x: 8,
-            y: 4,
-            w: 88,
-            h: TOPBAR_H - 8,
-        }
+        topbar_overview_rect()
     }
 
     #[inline]
     pub fn topbar_layout_btn_rect(&self) -> Rect {
-        Rect {
-            x: 102,
-            y: 4,
-            w: 96,
-            h: TOPBAR_H - 8,
-        }
+        topbar_layout_rect()
+    }
+
+    #[inline]
+    pub fn topbar_search_btn_rect(&self) -> Rect {
+        topbar_search_rect()
     }
 
     #[inline]
     pub fn topbar_personalize_btn_rect(&self) -> Rect {
-        Rect {
-            x: (self.screen_w - 304).max(210),
-            y: 4,
-            w: 104,
-            h: TOPBAR_H - 8,
-        }
+        topbar_personalize_rect(self.screen_w)
     }
 
     #[inline]
     pub fn topbar_kb_btn_rect(&self) -> Rect {
-        Rect {
-            x: (self.screen_w - 194).max(320),
-            y: 4,
-            w: 30,
-            h: TOPBAR_H - 8,
-        }
+        topbar_kb_rect(self.screen_w)
+    }
+
+    #[inline]
+    pub fn topbar_peek_btn_rect(&self) -> Rect {
+        topbar_peek_rect(self.screen_w)
     }
 
     #[inline]
@@ -1626,14 +1636,53 @@ impl WindowManager {
 
     #[inline]
     pub fn topbar_clock_rect(&self) -> Rect {
-        let kb = self.topbar_kb_btn_rect();
-        let x0 = (kb.x + kb.w + 4).max(0);
-        Rect {
-            x: x0,
-            y: 0,
-            w: (self.screen_w - x0).max(64),
-            h: TOPBAR_H,
+        if self.shell_paradigm.has_win11_bar() {
+            win11_clock_damage_rect(self.screen_w, self.screen_h)
+        } else {
+            topbar_clock_damage_rect(self.screen_w)
         }
+    }
+
+    #[inline]
+    pub fn win11_bar_rect(&self) -> Rect {
+        win11_taskbar_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn win11_start_btn_rect(&self) -> Rect {
+        win11_start_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn win11_search_btn_rect(&self) -> Rect {
+        win11_search_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn win11_pinned_slot_rect(&self, idx: usize) -> Rect {
+        win11_pinned_rect(self.screen_w, self.screen_h, idx)
+    }
+
+    #[inline]
+    pub fn win11_restart_btn_rect(&self) -> Rect {
+        win11_restart_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn win11_off_btn_rect(&self) -> Rect {
+        win11_off_rect(self.screen_w, self.screen_h)
+    }
+
+    #[inline]
+    pub fn win11_peek_btn_rect(&self) -> Rect {
+        win11_peek_rect(self.screen_w, self.screen_h)
+    }
+
+    pub fn win11_target_is_open(&self, idx: usize) -> bool {
+        if idx >= WIN11_PINNED_ITEMS.len() {
+            return false;
+        }
+        self.find_window_by_dock_target(WIN11_PINNED_ITEMS[idx].target).is_some()
     }
 
     #[inline]
@@ -1643,6 +1692,12 @@ impl WindowManager {
 
     #[inline]
     pub fn dock_damage_rect(&self) -> Rect {
+        if self.shell_paradigm.has_win11_bar() {
+            return self.win11_bar_rect();
+        }
+        if !self.shell_paradigm.has_macos_dock() {
+            return Rect::ZERO;
+        }
         let d = self.dock_rect();
         Rect {
             x: (d.x - 40).max(0),
@@ -1760,11 +1815,18 @@ impl WindowManager {
     }
 
     pub fn start_menu_rect(&self) -> Rect {
-        let h = 420.min(self.screen_h - TOPBAR_H - DOCK_H - 16);
-        let w = 440.min(self.screen_w - 16);
+        let top = self.shell_paradigm.top_inset();
+        let bot = self.shell_paradigm.bottom_inset();
+        let h = 420.min((self.screen_h - top - bot - 16).max(200));
+        let w = 440.min((self.screen_w - 16).max(240));
+        let x = if self.shell_paradigm.has_win11_bar() {
+            6
+        } else {
+            ((self.screen_w - w) / 2).max(8)
+        };
         Rect {
-            x: ((self.screen_w - w) / 2).max(8),
-            y: self.screen_h - DOCK_H - h - 6,
+            x,
+            y: (self.screen_h - bot - h - 6).max(top + 4),
             w,
             h,
         }

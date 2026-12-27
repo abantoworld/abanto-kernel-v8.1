@@ -893,35 +893,52 @@ pub fn commit_gdi_compositor_pass(
                 }
             }
 
-            let topbar = Rect {
-                x: 0,
-                y: 0,
-                w: wm.screen_w,
-                h: TOPBAR_H,
-            };
-            if topbar.intersects(dirty_bounds) {
-                gdi.push_border_rect(
-                    topbar.x,
-                    topbar.y,
-                    topbar.w,
-                    topbar.h,
-                    theme.topbar_bg,
-                    theme.window_border_idle,
-                    236,
-                );
+            if wm.shell_paradigm.has_topbar() {
+                let topbar = Rect {
+                    x: 0,
+                    y: 0,
+                    w: wm.screen_w,
+                    h: TOPBAR_H,
+                };
+                if topbar.intersects(dirty_bounds) {
+                    gdi.push_border_rect(
+                        topbar.x,
+                        topbar.y,
+                        topbar.w,
+                        topbar.h,
+                        theme.topbar_bg,
+                        theme.window_border_idle,
+                        236,
+                    );
+                }
             }
 
-            let dock = dock_container_rect(wm.screen_w, wm.screen_h);
-            if dock.intersects(dirty_bounds) {
-                gdi.push_border_rect(
-                    dock.x,
-                    dock.y,
-                    dock.w,
-                    dock.h,
-                    theme.dock_bg,
-                    theme.accent,
-                    236,
-                );
+            if wm.shell_paradigm.has_macos_dock() {
+                let dock = dock_container_rect(wm.screen_w, wm.screen_h);
+                if dock.intersects(dirty_bounds) {
+                    gdi.push_border_rect(
+                        dock.x,
+                        dock.y,
+                        dock.w,
+                        dock.h,
+                        theme.dock_bg,
+                        theme.accent,
+                        236,
+                    );
+                }
+            } else if wm.shell_paradigm.has_win11_bar() {
+                let bar = wm.win11_bar_rect();
+                if bar.intersects(dirty_bounds) {
+                    gdi.push_border_rect(
+                        bar.x,
+                        bar.y,
+                        bar.w,
+                        bar.h,
+                        theme.topbar_bg,
+                        theme.window_border_idle,
+                        236,
+                    );
+                }
             }
 
             let _ = gdi.submit_commands();
@@ -1125,35 +1142,52 @@ pub fn prepare_gdi_shadow_pass(
             }
         }
 
-        let topbar = Rect {
-            x: 0,
-            y: 0,
-            w: wm.screen_w,
-            h: TOPBAR_H,
-        };
-        if topbar.intersects(dirty_bounds) {
-            gdi.push_border_rect(
-                topbar.x,
-                topbar.y,
-                topbar.w,
-                topbar.h,
-                theme.topbar_bg,
-                theme.window_border_idle,
-                236,
-            );
+        if wm.shell_paradigm.has_topbar() {
+            let topbar = Rect {
+                x: 0,
+                y: 0,
+                w: wm.screen_w,
+                h: TOPBAR_H,
+            };
+            if topbar.intersects(dirty_bounds) {
+                gdi.push_border_rect(
+                    topbar.x,
+                    topbar.y,
+                    topbar.w,
+                    topbar.h,
+                    theme.topbar_bg,
+                    theme.window_border_idle,
+                    236,
+                );
+            }
         }
 
-        let dock = dock_container_rect(wm.screen_w, wm.screen_h);
-        if dock.intersects(dirty_bounds) {
-            gdi.push_border_rect(
-                dock.x,
-                dock.y,
-                dock.w,
-                dock.h,
-                theme.dock_bg,
-                theme.accent,
-                236,
-            );
+        if wm.shell_paradigm.has_macos_dock() {
+            let dock = dock_container_rect(wm.screen_w, wm.screen_h);
+            if dock.intersects(dirty_bounds) {
+                gdi.push_border_rect(
+                    dock.x,
+                    dock.y,
+                    dock.w,
+                    dock.h,
+                    theme.dock_bg,
+                    theme.accent,
+                    236,
+                );
+            }
+        } else if wm.shell_paradigm.has_win11_bar() {
+            let bar = wm.win11_bar_rect();
+            if bar.intersects(dirty_bounds) {
+                gdi.push_border_rect(
+                    bar.x,
+                    bar.y,
+                    bar.w,
+                    bar.h,
+                    theme.topbar_bg,
+                    theme.window_border_idle,
+                    236,
+                );
+            }
         }
 
         let _ = gdi.submit_commands();
