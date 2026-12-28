@@ -538,6 +538,7 @@ pub enum IconAction {
     UsersFolder,
     Personalize,
     Setup,
+    Ajs,
 }
 
 #[derive(Copy, Clone)]
@@ -1831,7 +1832,7 @@ impl WindowManager {
     pub fn start_menu_rect(&self) -> Rect {
         let top = self.shell_paradigm.top_inset();
         let bot = self.shell_paradigm.bottom_inset();
-        let h = 420.min((self.screen_h - top - bot - 16).max(200));
+        let h = 456.min((self.screen_h - top - bot - 16).max(200));
         let w = 440.min((self.screen_w - 16).max(240));
         let x = if self.shell_paradigm.has_win11_bar() {
             6

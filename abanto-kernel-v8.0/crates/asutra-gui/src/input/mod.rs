@@ -1002,7 +1002,7 @@ fn handle_start_menu_click(
 ) {
     let sm = wm.start_menu_rect();
     let left_w = 236;
-    let actions: [IconAction; 9] = [
+    let actions: [IconAction; 10] = [
         IconAction::Chrome,
         IconAction::Terminal,
         IconAction::Explorer,
@@ -1012,6 +1012,7 @@ fn handle_start_menu_click(
         IconAction::VideoPlayer,
         IconAction::Personalize,
         IconAction::Setup,
+        IconAction::Ajs,
     ];
     for (i, &act) in actions.iter().enumerate() {
         let ay = sm.y + 36 + (i as i32) * 38;

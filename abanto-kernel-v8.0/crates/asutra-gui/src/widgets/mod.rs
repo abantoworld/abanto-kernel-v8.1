@@ -147,6 +147,16 @@ pub fn launch_icon_action(
             setup_refresh(volume);
             let _ = wm.spawn_window(WindowKind::Setup, None, Some(b"setup"));
         }
+        IconAction::Ajs => {
+            launch_aep_by_name(
+                wm,
+                b"ajs",
+                b"abanto://apps/ajs.aep",
+                volume,
+                mod_cap,
+                net_sock_cap,
+            );
+        }
     }
 }
 

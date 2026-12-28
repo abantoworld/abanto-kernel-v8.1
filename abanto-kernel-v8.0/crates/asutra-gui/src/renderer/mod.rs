@@ -1244,7 +1244,7 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
     canvas.panel(sm.x + 8, sm.y + 8, left_w, sm.h - 16, theme.window_body, theme.window_border_idle, 0, 6, 248);
     canvas.text(sm.x + 18, sm.y + 18, theme.accent, 1, b"ABANTO APPLICATIONS");
 
-    let apps: [(&[u8], &[u8], u32, bool); 9] = [
+    let apps: [(&[u8], &[u8], u32, bool); 10] = [
         (b"CH", b"Google Chrome", 0xFF38_BDF8, true),
         (b">_", b"Asutra Terminal", 0xFF38_BDF8, false),
         (b"FS", b"Abanto Files", 0xFF60_A5FA, false),
@@ -1254,6 +1254,7 @@ fn render_start_menu(canvas: &GpuCanvas, wm: &WindowManager, theme: &XmlTheme, c
         (b"VD", b"4K Video Player", 0xFFA7_8BFA, false),
         (b"TH", b"Asutra Personalize", 0xFF2D_D4BF, false),
         (b"OS", b"Abanto OS Setup", 0xFF34_D399, false),
+        (b"JS", b"Abanto JS Apps", 0xFFFA_CC15, false),
     ];
     for (i, &(badge, name, col, is_chrome)) in apps.iter().enumerate() {
         let ay = sm.y + 36 + (i as i32) * 38;

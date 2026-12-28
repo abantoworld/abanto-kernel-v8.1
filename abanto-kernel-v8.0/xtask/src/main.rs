@@ -67,6 +67,7 @@ const ADM_ID_ASUTRA_GPU: u16 = 217;
 const AEP_ID_SETUP: u16 = 0;
 const AEP_ID_CHROME: u16 = 203;
 const AEP_ID_KEYBOARD: u16 = 204;
+const AEP_ID_AJS: u16 = 206;
 
 struct BuildOptions {
     release: bool,
@@ -739,6 +740,28 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         );
     }
 
+    if !incremental || !build_dir.join("ajs.aep").exists() {
+        let ajs_ld = root.join("crates/app-ajs/app-aep.ld");
+        let ajs_flags = format!(
+            "-C link-arg=-T{} -C relocation-model=static -C code-model=small",
+            ajs_ld.display()
+        );
+        let ajs_elf = cargo_build_crate(
+            root,
+            "app-ajs",
+            "x86_64-unknown-none",
+            opts.release,
+            &ajs_flags,
+        );
+        pack_aep_legacy_file(
+            &ajs_elf,
+            &build_dir.join("ajs.aep"),
+            AEP_ID_AJS,
+            1,
+            1,
+        );
+    }
+
     let kernel_bytes = fs::read(build_dir.join("abanto-kernel.akb")).expect("read abanto-kernel.akb");
     let os_bytes = fs::read(build_dir.join("abanto-os.aos")).expect("read abanto-os.aos");
     let gui_bytes = fs::read(build_dir.join("asutra-gui.aui")).expect("read asutra-gui.aui");
@@ -759,6 +782,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
     let aep_chrome_bytes = fs::read(build_dir.join("chrome.aep")).expect("read chrome.aep");
     let aep_keyboard_bytes = fs::read(build_dir.join("keyboard.aep")).expect("read keyboard.aep");
     let aep_setup_bytes = fs::read(build_dir.join("setup.aep")).expect("read setup.aep");
+    let aep_ajs_bytes = fs::read(build_dir.join("ajs.aep")).expect("read ajs.aep");
     let bios_elf = fs::read(build_dir.join("abanto-bios-boot.elf")).expect("read abanto-bios-boot.elf");
     let uefi_bytes = fs::read(build_dir.join("BOOTX64.EFI")).expect("read BOOTX64.EFI");
     let limine_conf = fs::read(root.join("limine.conf")).unwrap_or_default();
@@ -793,6 +817,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         &aep_chrome_bytes,
         &aep_keyboard_bytes,
         &aep_setup_bytes,
+        &aep_ajs_bytes,
     );
 
     write_catalog_bundle(
@@ -814,6 +839,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
             ("abanto://samples/chrome.aep", 2, &aep_chrome_bytes),
             ("abanto://samples/keyboard.aep", 2, &aep_keyboard_bytes),
             ("abanto://samples/setup.aep", 2, &aep_setup_bytes),
+            ("abanto://samples/ajs.aep", 2, &aep_ajs_bytes),
             ("abanto://updates/abantofs_v25.adm", 1, &adm_abantofs_v25_bytes),
         ],
     );
@@ -840,6 +866,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
          - build/chrome.aep        ({} bytes, magic=AEP8, id=203, fnv64={:#018x})\n  \
          - build/keyboard.aep      ({} bytes, magic=AEP8, id=204, fnv64={:#018x})\n  \
          - build/setup.aep         ({} bytes, magic=AEP8, auto-id=0, fnv64={:#018x})\n  \
+         - build/ajs.aep           ({} bytes, magic=AEP8, id=206, fnv64={:#018x})\n  \
          - build/BOOTX64.EFI       ({} bytes)\n  \
          - build/abanto.img        ({} MiB Sparse Dual-GPT: Part1=ABANTO-ESP FAT32, Part2=ABANTO-AFS24)",
         kernel_bytes.len(),
@@ -882,6 +909,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         read_u64_le(&aep_keyboard_bytes, 24),
         aep_setup_bytes.len(),
         read_u64_le(&aep_setup_bytes, 24),
+        aep_ajs_bytes.len(),
+        read_u64_le(&aep_ajs_bytes, 24),
         uefi_bytes.len(),
         opts.disk_size_mb
     );
@@ -2818,6 +2847,7 @@ fn assemble_hybrid_disk_image(
     aep_chrome_bytes: &[u8],
     aep_keyboard_bytes: &[u8],
     aep_setup_bytes: &[u8],
+    aep_ajs_bytes: &[u8],
 ) {
     let total_sectors = (disk_size_mb as u64) * 1024 * 1024 / (SECTOR_SIZE as u64);
     let afs24_part_start_lba = AFS24_PART_START_LBA as u64;
@@ -2888,6 +2918,7 @@ fn assemble_hybrid_disk_image(
         let (chr_c, _) = fat.write_file(aep_chrome_bytes);
         let (kb_c, _) = fat.write_file(aep_keyboard_bytes);
         let (stp_c, _) = fat.write_file(aep_setup_bytes);
+        let (ajs_c, _) = fat.write_file(aep_ajs_bytes);
 
         fat.write_dir_entries(
             root_c,
@@ -2950,6 +2981,7 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 14, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
                 FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 15, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
                 FatDirItem { name: "setup.aep".into(), sfn_idx: 16, is_dir: false, cluster: stp_c, size: aep_setup_bytes.len() as u32 },
+                FatDirItem { name: "ajs.aep".into(), sfn_idx: 17, is_dir: false, cluster: ajs_c, size: aep_ajs_bytes.len() as u32 },
             ],
         );
         fat.write_dir_entries(
@@ -3038,6 +3070,7 @@ fn assemble_hybrid_disk_image(
             ("/samples/chrome.aep", aep_chrome_bytes),
             ("/samples/keyboard.aep", aep_keyboard_bytes),
             ("/samples/setup.aep", aep_setup_bytes),
+            ("/samples/ajs.aep", aep_ajs_bytes),
             ("/system/drivers/abantofs.adm", adm_abantofs_bytes),
             ("/system/drivers/ata_ahci.adm", adm_ata_ahci_bytes),
             ("/system/drivers/acpi_power.adm", adm_acpi_power_bytes),
@@ -3048,6 +3081,7 @@ fn assemble_hybrid_disk_image(
             ("/system/drivers/asutra_gpu.adm", adm_asutra_gpu_bytes),
             ("/system/drivers/disk_setup.adm", adm_disk_setup_bytes),
             ("/apps/setup.aep", aep_setup_bytes),
+            ("/apps/ajs.aep", aep_ajs_bytes),
             ("/updates/abantofs_v25.adm", adm_abantofs_v25_bytes),
         ],
     );
@@ -3187,7 +3221,9 @@ fn export_sdk_kit(root: &Path) {
     let lnk_dir = kit_dir.join("linker");
     let tpl_dir = kit_dir.join("templates");
     let ex_dir = tpl_dir.join("c_examples");
-    for d in [&bin_dir, &lib_dir, &inc_dir, &lnk_dir, &tpl_dir, &ex_dir] {
+    let js_ex_dir = tpl_dir.join("js_examples");
+    let tools_dir = kit_dir.join("tools");
+    for d in [&bin_dir, &lib_dir, &inc_dir, &lnk_dir, &tpl_dir, &ex_dir, &js_ex_dir, &tools_dir] {
         fs::create_dir_all(d).unwrap_or_else(|e| {
             eprintln!("[xtask] Failed to create {}: {e}", d.display());
             exit(1);
@@ -3260,6 +3296,8 @@ fn export_sdk_kit(root: &Path) {
         ("crates/abanto-sdk/examples/hello_c_app.c", ex_dir.join("hello_c_app.c")),
         ("crates/abanto-sdk/examples/hello_c_drv.c", ex_dir.join("hello_c_drv.c")),
         ("crates/abanto-sdk/examples/hello_thread_mmap.c", ex_dir.join("hello_thread_mmap.c")),
+        ("crates/abanto-sdk/examples/hello_desktop_app.js", js_ex_dir.join("hello_desktop_app.js")),
+        ("crates/abanto-sdk/tools/abanto_js_pack.py", tools_dir.join("abanto_js_pack.py")),
     ] {
         let src = root.join(src_rel);
         fs::copy(&src, &dst_path).unwrap_or_else(|e| {
