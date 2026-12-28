@@ -22,7 +22,7 @@ pub const MAX_WINDOWS: usize = 128;
 pub const MAX_TERM_SLOTS: usize = 48;
 pub const MAX_EXP_SLOTS: usize = 48;
 pub const MAX_CHROME_SLOTS: usize = 8;
-pub const MAX_DESKTOP_ICONS: usize = 9;
+pub const MAX_DESKTOP_ICONS: usize = 12;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum WindowKind {
@@ -541,9 +541,17 @@ pub enum IconAction {
     Ajs,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum ContextMenuTarget {
+    Desktop,
+    DesktopIcon(usize),
+    StartMenuApp(IconAction),
+}
+
 #[derive(Copy, Clone)]
 pub struct DesktopIcon {
     pub action: IconAction,
+    pub visible: bool,
     pub x: i32,
     pub y: i32,
     pub badge: [u8; 4],
@@ -578,6 +586,7 @@ impl DesktopIcon {
         }
         Self {
             action,
+            visible: true,
             x,
             y,
             badge,
@@ -587,6 +596,20 @@ impl DesktopIcon {
             fill,
             accent,
         }
+    }
+
+    const fn make_hidden(
+        action: IconAction,
+        x: i32,
+        y: i32,
+        badge_src: &[u8],
+        label_src: &[u8],
+        fill: u32,
+        accent: u32,
+    ) -> Self {
+        let mut ic = Self::make(action, x, y, badge_src, label_src, fill, accent);
+        ic.visible = false;
+        ic
     }
 
     pub fn rect(&self) -> Rect {
@@ -647,6 +670,7 @@ pub struct WindowManager {
     pub context_menu_open: bool,
     pub context_menu_x: i32,
     pub context_menu_y: i32,
+    pub context_menu_target: ContextMenuTarget,
     pub show_desktop_active: bool,
     pub layout_mode: LayoutMode,
     pub shell_paradigm: ShellParadigm,
@@ -1022,6 +1046,9 @@ impl WindowManager {
                 DesktopIcon::make(IconAction::VideoPlayer, 118, TOPBAR_H + 188, b"VID", b"VideoPlay", 0xFF5B_21B6, 0xFFA7_8BFA),
                 DesktopIcon::make(IconAction::Personalize, 118, TOPBAR_H + 274, b"CFG", b"Themes", 0xFF0F_766E, 0xFF2D_D4BF),
                 DesktopIcon::make(IconAction::Setup, 214, TOPBAR_H + 16, b"OS", b"Install OS", 0xFF04_7857, 0xFF34_D399),
+                DesktopIcon::make_hidden(IconAction::Keyboard, 214, TOPBAR_H + 102, b"KB", b"Keyboard", 0xFF0F_172A, 0xFF38_BDF8),
+                DesktopIcon::make_hidden(IconAction::Ajs, 214, TOPBAR_H + 188, b"JS", b"JS Apps", 0xFF42_2006, 0xFFFA_CC15),
+                DesktopIcon::make_hidden(IconAction::UsersFolder, 214, TOPBAR_H + 274, b"USR", b"Users", 0xFF1E_3A8A, 0xFF93_C5FD),
             ],
             selected_icon: None,
             dragging_icon: None,
@@ -1055,6 +1082,7 @@ impl WindowManager {
             context_menu_open: false,
             context_menu_x: 0,
             context_menu_y: 0,
+            context_menu_target: ContextMenuTarget::Desktop,
             show_desktop_active: false,
             layout_mode: LayoutMode::AutoTile,
             shell_paradigm: ShellParadigm::MacOsDock,
@@ -1069,11 +1097,45 @@ impl WindowManager {
 
     pub fn context_menu_rect(&self) -> Rect {
         let wa = self.work_area();
-        let cw = 180;
-        let ch = 158;
+        let cw = 196;
+        let ch = match self.context_menu_target {
+            ContextMenuTarget::Desktop => 158,
+            ContextMenuTarget::DesktopIcon(_) | ContextMenuTarget::StartMenuApp(_) => 182,
+        };
         let x = self.context_menu_x.clamp(4, (wa.w - cw - 4).max(4));
         let y = self.context_menu_y.clamp(wa.y + 4, (wa.y + wa.h - ch - 4).max(wa.y + 4));
         Rect { x, y, w: cw, h: ch }
+    }
+
+    pub fn shortcut_uri_for_action(action: IconAction) -> Option<&'static [u8]> {
+        match action {
+            IconAction::Explorer => Some(b"abanto://desktop/explorer.ash"),
+            IconAction::Terminal => Some(b"abanto://desktop/terminal.ash"),
+            IconAction::ApmCenter => Some(b"abanto://desktop/apm.ash"),
+            IconAction::DeviceManager => Some(b"abanto://desktop/devmgr.ash"),
+            IconAction::Chrome => Some(b"abanto://desktop/chrome.ash"),
+            IconAction::Firefox => Some(b"abanto://desktop/firefox.ash"),
+            IconAction::VideoPlayer => Some(b"abanto://desktop/videoplayer.ash"),
+            IconAction::Personalize => Some(b"abanto://desktop/personalize.ash"),
+            IconAction::Setup => Some(b"abanto://desktop/setup.ash"),
+            IconAction::Keyboard => Some(b"abanto://desktop/keyboard.ash"),
+            IconAction::Ajs => Some(b"abanto://desktop/ajs.ash"),
+            IconAction::UsersFolder => Some(b"abanto://desktop/users.ash"),
+        }
+    }
+
+    pub fn has_desktop_shortcut(&self, action: IconAction) -> bool {
+        self.icons.iter().any(|ic| ic.action == action && ic.visible)
+    }
+
+    pub fn set_desktop_shortcut_visible(&mut self, action: IconAction, visible: bool) -> bool {
+        for ic in self.icons.iter_mut() {
+            if ic.action == action {
+                ic.visible = visible;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn work_area(&self) -> Rect {

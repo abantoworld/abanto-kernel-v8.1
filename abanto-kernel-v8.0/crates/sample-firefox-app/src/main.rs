@@ -288,15 +288,8 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
     if a.gpu_ring_cap.is_valid() && a.gpu_ring_cap.base_vaddr != 0 {
         let ring = unsafe { &*(a.gpu_ring_cap.base_vaddr as *const AsutraCommandRing) };
         if ring.magic == AsutraCommandRing::RING_MAGIC {
-            browser.render_active_to_ring(
-                ring,
-                a.gpu_ring_cap.handle,
-                a.window_x,
-                a.window_y,
-                a.window_w,
-                a.window_h,
-                appdata_ready,
-            );
+            // Primary Madify/Ember UI render path (volcano backdrop, flame tab,
+            // 4 MB RAM badge, bookmark bar, 12:00 clock, search pill, Ember tab & Wallpaper).
             render_madify_ember_elements(
                 ring,
                 a.gpu_ring_cap.handle,
@@ -305,25 +298,14 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
                 a.window_w,
                 a.window_h,
             );
-            render_madify_ember_elements_rtl(
+            dom.render_dom_to_ring(
                 ring,
                 a.gpu_ring_cap.handle,
                 a.window_x,
-                a.window_y,
+                a.window_y.saturating_add(96),
                 a.window_w,
-                a.window_h,
-                UiLanguage::English,
+                a.window_h.saturating_sub(96),
             );
-            if dom.dirty {
-                dom.render_dom_to_ring(
-                    ring,
-                    a.gpu_ring_cap.handle,
-                    a.window_x,
-                    a.window_y.saturating_add(96),
-                    a.window_w,
-                    a.window_h.saturating_sub(96),
-                );
-            }
             a.status_flags |= 0x2;
         }
     }
@@ -1801,11 +1783,57 @@ pub fn render_madify_ember_elements(
         b":",
     ));
 
-    // 3. New Tab Page / Start Page: Digital clock (12:00), Search Pill, Wallpaper button
-    let content_y = nav_y + (nav_h as i32);
-    let content_h = h.saturating_sub(tab_bar_h).saturating_sub(nav_h);
+    // 2b. Bookmark Bar (`abanto://home`, `Ember`, `Docs`, `JS Arena`) — 28px height (32 + 36 + 28 = 96px)
+    let bm_y = nav_y + (nav_h as i32);
+    let bm_h: u32 = 28;
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        x,
+        bm_y,
+        w,
+        bm_h,
+        0xFF0B_1120,
+        0xFF1E_293B,
+        0,
+        0,
+        242,
+    ));
+    let bookmarks: [(i32, u32, &[u8]); 4] = [
+        (x + 8, 108, b"abanto://home"),
+        (x + 122, 58, b"Ember"),
+        (x + 186, 52, b"Docs"),
+        (x + 244, 74, b"JS Arena"),
+    ];
+    for &(bx, bw, blabel) in &bookmarks {
+        if bx + (bw as i32) <= x + (w as i32).saturating_sub(8) {
+            let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+                bx,
+                bm_y + 4,
+                bw,
+                20,
+                0xFF16_2033,
+                0xFF33_4155,
+                0,
+                5,
+                232,
+            ));
+            let _ = ring.try_push(&AsutraGpuCommand::draw_text(
+                bx + 8,
+                bm_y + 8,
+                0xFFCB_D5E1,
+                1,
+                blabel,
+            ));
+        }
+    }
 
-    // Custom Night Sky & Volcano Gradient Background
+    // 3. New Tab Page / Start Page: Volcano Crater Backdrop, Digital clock (12:00), Search Pill, Wallpaper button
+    let content_y = bm_y + (bm_h as i32);
+    let content_h = h
+        .saturating_sub(tab_bar_h)
+        .saturating_sub(nav_h)
+        .saturating_sub(bm_h);
+
+    // Custom Night Sky & Layered Volcano Crater Background
     let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
         x,
         content_y,
@@ -1816,6 +1844,46 @@ pub fn render_madify_ember_elements(
         0,
         0,
         255,
+    ));
+    let sky_band_h = content_h / 2;
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        x,
+        content_y.saturating_add(sky_band_h as i32),
+        w,
+        content_h.saturating_sub(sky_band_h),
+        0xFF2B_131E,
+        0xFF7C_2D12,
+        0,
+        0,
+        210,
+    ));
+    let peak_w = (w / 2).max(140);
+    let peak_x = x + (w as i32 - peak_w as i32) / 2;
+    let peak_h = (content_h / 3).max(48);
+    let peak_y = content_y + (content_h as i32).saturating_sub(peak_h as i32);
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        peak_x,
+        peak_y,
+        peak_w,
+        peak_h,
+        0xFF1A_0E16,
+        0xFF9A_3412,
+        0,
+        18,
+        245,
+    ));
+    let crater_w = (peak_w / 3).max(60);
+    let crater_x = x + (w as i32 - crater_w as i32) / 2;
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        crater_x,
+        peak_y.saturating_sub(4),
+        crater_w,
+        10,
+        0xFFFB_923C,
+        0xFFF9_7316,
+        0,
+        5,
+        235,
     ));
 
     // Digital Clock (`12:00`) centered

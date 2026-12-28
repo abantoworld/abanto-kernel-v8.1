@@ -449,10 +449,49 @@ pub fn process_pointer_pulse(
         if wm.context_menu_open {
             wm.damage.mark_dirty(wm.context_menu_rect());
         }
-        if wm.start_menu_open {
-            wm.damage.mark_dirty(wm.start_menu_rect());
+        let mut next_target = crate::window::ContextMenuTarget::Desktop;
+        let mut keep_start_open = false;
+        if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
+            let sm = wm.start_menu_rect();
+            let left_w = 236;
+            let actions: [IconAction; 10] = [
+                IconAction::Chrome,
+                IconAction::Terminal,
+                IconAction::Explorer,
+                IconAction::ApmCenter,
+                IconAction::Keyboard,
+                IconAction::Firefox,
+                IconAction::VideoPlayer,
+                IconAction::Personalize,
+                IconAction::Setup,
+                IconAction::Ajs,
+            ];
+            for (i, &act) in actions.iter().enumerate() {
+                let ay = sm.y + 36 + (i as i32) * 38;
+                if ay + 32 > sm.y + sm.h - 14 {
+                    break;
+                }
+                let r = Rect { x: sm.x + 14, y: ay, w: left_w - 12, h: 32 };
+                if r.contains(cx, cy) {
+                    next_target = crate::window::ContextMenuTarget::StartMenuApp(act);
+                    keep_start_open = true;
+                    break;
+                }
+            }
+        } else if wm.hit_test_window(cx, cy).is_none() {
+            for (i, icon) in wm.icons.iter().enumerate() {
+                if icon.visible && icon.rect().contains(cx, cy) {
+                    next_target = crate::window::ContextMenuTarget::DesktopIcon(i);
+                    break;
+                }
+            }
         }
-        wm.start_menu_open = false;
+        if !keep_start_open {
+            if wm.start_menu_open {
+                wm.damage.mark_dirty(wm.start_menu_rect());
+            }
+            wm.start_menu_open = false;
+        }
         if wm.overview_open {
             wm.overview_open = false;
             wm.damage.mark_full();
@@ -461,9 +500,11 @@ pub fn process_pointer_pulse(
             wm.context_menu_open = true;
             wm.context_menu_x = cx;
             wm.context_menu_y = cy;
+            wm.context_menu_target = next_target;
             wm.damage.mark_dirty(wm.context_menu_rect());
         } else {
             wm.context_menu_open = false;
+            wm.context_menu_target = crate::window::ContextMenuTarget::Desktop;
         }
     }
 
@@ -697,7 +738,7 @@ pub fn process_pointer_pulse(
         if let Some(ic_idx) = wm.dragging_icon {
             if !wm.icon_moved {
                 let is_dbl = wm.last_icon_click_idx == Some(ic_idx)
-                    && clock_ticks.saturating_sub(wm.last_icon_click_frame) <= 45
+                    && clock_ticks.saturating_sub(wm.last_icon_click_frame) <= 40
                     && (cx - wm.last_icon_click_x).abs() <= 6
                     && (cy - wm.last_icon_click_y).abs() <= 6;
                 if is_dbl {
@@ -1165,6 +1206,9 @@ fn handle_window_press(
 
 fn handle_desktop_icon_press(wm: &mut WindowManager, cx: i32, cy: i32) {
     for (i, icon) in wm.icons.iter().enumerate() {
+        if !icon.visible {
+            continue;
+        }
         if icon.rect().contains(cx, cy) {
             wm.selected_icon = Some(i);
             wm.dragging_icon = Some(i);
@@ -1212,6 +1256,40 @@ fn handle_context_menu_click(
         5 => {
             let _ = volume.refresh_status();
             refresh_adm_state(mod_cap);
+        }
+        6 => {
+            match wm.context_menu_target {
+                crate::window::ContextMenuTarget::DesktopIcon(idx) => {
+                    if idx < wm.icons.len() && wm.icons[idx].visible {
+                        let act = wm.icons[idx].action;
+                        if let Some(uri) = WindowManager::shortcut_uri_for_action(act) {
+                            let _ = volume.rm(uri);
+                        }
+                        let r = wm.icons[idx].rect();
+                        wm.icons[idx].visible = false;
+                        if wm.selected_icon == Some(idx) {
+                            wm.selected_icon = None;
+                        }
+                        wm.damage.mark_dirty(r);
+                    }
+                }
+                crate::window::ContextMenuTarget::StartMenuApp(act) => {
+                    let already = wm.has_desktop_shortcut(act);
+                    if let Some(uri) = WindowManager::shortcut_uri_for_action(act) {
+                        if already {
+                            let _ = volume.rm(uri);
+                        } else {
+                            let mut scratch = [0u8; 64];
+                            let _ = volume.mkdir(b"abanto://desktop");
+                            let _ = volume.write_file(uri, b"ASH1:shortcut\n", &mut scratch);
+                        }
+                    }
+                    let _ = wm.set_desktop_shortcut_visible(act, !already);
+                    wm.damage.mark_full();
+                }
+                crate::window::ContextMenuTarget::Desktop => {}
+            }
+            wm.context_menu_target = crate::window::ContextMenuTarget::Desktop;
         }
         _ => {}
     }

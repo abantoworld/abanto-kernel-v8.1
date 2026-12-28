@@ -9,7 +9,7 @@
 //! - 12 built-in visual themes + `DARKEN` reader contrast override
 //! - `Ctrl+F` in-page search match counter & `Ctrl+Enter` (`www.<name>.com`) URL autocomplete
 
-use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
+use abanto_abi::asutra_ring::AsutraCommandRing;
 use abanto_abi::net_socket::{NetIpAddr, NetProto, NetSocketOp, NetSocketRequest};
 use abanto_abi::syscall::sys_gpu_submit;
 
@@ -602,7 +602,8 @@ impl MadifyBrowser {
         self.find_matches = count;
     }
 
-    /// Renders ONLY the active non-sleeping tab to `AsutraCommandRing` / `SurfaceGrant`.
+    /// Renders ONLY the active non-sleeping tab to `AsutraCommandRing` / `SurfaceGrant`
+    /// using the Madify/Ember UI renderer.
     pub fn render_active_to_ring(
         &self,
         ring: &AsutraCommandRing,
@@ -611,47 +612,15 @@ impl MadifyBrowser {
         y: i32,
         w: u32,
         h: u32,
-        appdata_ready: bool,
+        _appdata_ready: bool,
     ) {
         let pal = self.theme.palette();
-        let bg = if self.darken && pal.is_light { 0xFF0B_0F19 } else { pal.bg };
-        let fg = if self.darken && pal.is_light { 0xFFF8_FAFC } else { pal.text };
-        let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
-            x, y, w, h, bg, pal.accent, 0, 12, 244,
-        ));
         let tab = &self.tabs[self.active_tab];
         if tab.active && !tab.sleeping {
-            let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                x + 14,
-                y + 12,
-                pal.accent,
-                1,
-                if tab.ember {
-                    b"firefox.aep [EMBER PRIVATE] | Tab Sleep Active"
-                } else {
-                    b"firefox.aep [Madify Zero-Heap] | Living Crater"
-                },
-            ));
-            let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                x + 14,
-                y + 34,
-                fg,
-                1,
-                tab.url_bytes(),
-            ));
-            let _ = ring.try_push(&AsutraGpuCommand::draw_text(
-                x + 14,
-                y + 56,
-                pal.muted,
-                1,
-                if appdata_ready {
-                    b"AppData: abanto://users/appdata/firefox/ | ZERO HW Caps"
-                } else {
-                    b"Zero-HW Sandbox: AFS + NetClient + SurfaceGrant"
-                },
-            ));
+            crate::render_madify_ember_elements(ring, ring_cap_handle, x, y, w, h);
+        } else {
+            let _ = sys_gpu_submit(ring_cap_handle);
         }
-        let _ = sys_gpu_submit(ring_cap_handle);
         self.downloads
             .render_drawer_to_ring(ring, ring_cap_handle, x, y, w, pal.accent);
     }

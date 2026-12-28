@@ -185,6 +185,9 @@ fn render_scene_region(
 ) {
     if !wm.overview_open {
         for (i, icon) in wm.icons.iter().enumerate() {
+            if !icon.visible {
+                continue;
+            }
             let ir = icon.rect();
             if let Some(clip_r) = clip_opt {
                 if !ir.intersects(clip_r) {
@@ -1341,6 +1344,37 @@ fn render_context_menu(
             row_rect.x + 10,
             row_rect.y + 7,
             if is_hover { 0xFFFF_FFFF } else { theme.text_fg },
+            1,
+            label,
+        );
+    }
+    let extra_label: Option<&[u8]> = match wm.context_menu_target {
+        crate::window::ContextMenuTarget::Desktop => None,
+        crate::window::ContextMenuTarget::DesktopIcon(_) => Some(b"Remove from Desktop"),
+        crate::window::ContextMenuTarget::StartMenuApp(act) => {
+            if wm.has_desktop_shortcut(act) {
+                Some(b"Remove from Desktop")
+            } else {
+                Some(b"Create Desktop Shortcut")
+            }
+        }
+    };
+    if let Some(label) = extra_label {
+        let ry = cm.y + 8 + 6 * 24;
+        let row_rect = Rect {
+            x: cm.x + 6,
+            y: ry,
+            w: cm.w - 12,
+            h: 22,
+        };
+        let is_hover = row_rect.contains(cx, cy);
+        if is_hover {
+            canvas.panel(row_rect.x, row_rect.y, row_rect.w, row_rect.h, 0xFF1D_4ED8, theme.accent, 0, 4, 235);
+        }
+        canvas.text(
+            row_rect.x + 10,
+            row_rect.y + 7,
+            if is_hover { 0xFFFF_FFFF } else { 0xFF38_BDF8 },
             1,
             label,
         );

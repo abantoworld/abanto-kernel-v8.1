@@ -21,6 +21,10 @@ interface StartMenuProps {
   onLaunch: (kind: WindowKind, opts?: { apmTab?: 'ALL' | 'samples' | 'system/drivers' | 'apps' | 'DeviceMgr'; initialPath?: string }) => void;
   onPowerAction: (action: 'sleep' | 'restart' | 'off') => void;
   onClose: () => void;
+  onItemContextMenu?: (
+    e: React.MouseEvent,
+    item: { kind: WindowKind; label: string; desc: string; apmTab?: 'ALL' | 'samples' | 'system/drivers' | 'apps' | 'DeviceMgr' },
+  ) => void;
 }
 
 export const StartMenu: React.FC<StartMenuProps> = ({
@@ -29,6 +33,7 @@ export const StartMenu: React.FC<StartMenuProps> = ({
   onLaunch,
   onPowerAction,
   onClose,
+  onItemContextMenu,
 }) => {
   if (!open) return null;
 
@@ -121,6 +126,13 @@ export const StartMenu: React.FC<StartMenuProps> = ({
             onClick={() => {
               onLaunch(item.kind, { apmTab: item.apmTab });
               onClose();
+            }}
+            onContextMenu={(e) => {
+              if (onItemContextMenu) {
+                e.preventDefault();
+                e.stopPropagation();
+                onItemContextMenu(e, item);
+              }
             }}
             className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-sky-400/20"
           >

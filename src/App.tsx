@@ -21,7 +21,7 @@ import { Taskbar } from './components/Taskbar';
 import { TerminalApp } from './components/TerminalApp';
 import { VideoPlayerApp } from './components/VideoPlayerApp';
 import { TASKBAR_HEIGHT, WindowFrame } from './components/WindowFrame';
-import { createInitialOsState } from './os/engine';
+import { createInitialOsState, vfsMkdir, vfsRemove, vfsWriteFile } from './os/engine';
 import { OsSystemState } from './os/types';
 import { DesktopIconItem, OsWindow, SnapMode, WindowKind, WindowRect } from './os/wmTypes';
 
@@ -103,6 +103,15 @@ export function App() {
   const [startMenuOpen, setStartMenuOpen] = useState(false);
   const [snapPreview, setSnapPreview] = useState<SnapMode>('none');
   const [oskSignal, setOskSignal] = useState<{ seq: number; key: string } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    target:
+      | { type: 'desktop' }
+      | { type: 'icon'; icon: DesktopIconItem }
+      | { type: 'start'; kind: WindowKind; label: string; desc: string; apmTab?: ApmTab };
+  } | null>(null);
+  const lastIconClickRef = useRef<{ id: string; ts: number } | null>(null);
 
   const zCounterRef = useRef(20);
   const winSeqRef = useRef(2);
@@ -319,6 +328,48 @@ export function App() {
     setOskSignal((prev) => ({ seq: (prev?.seq ?? 0) + 1, key }));
   };
 
+  const shortcutKey = (kind: WindowKind, apmTab?: ApmTab) =>
+    kind === 'apm' && apmTab === 'DeviceMgr' ? 'devmgr' : kind;
+
+  const hasShortcut = (kind: WindowKind, apmTab?: ApmTab) =>
+    icons.some((ic) => ic.kind === kind && (ic.apmTab ?? undefined) === (apmTab ?? undefined));
+
+  const removeDesktopShortcut = (ic: DesktopIconItem) => {
+    const uri = `abanto://desktop/${shortcutKey(ic.kind, ic.apmTab)}.ash`;
+    setIcons((prev) => prev.filter((item) => item.id !== ic.id));
+    setSelectedIconId((prev) => (prev === ic.id ? null : prev));
+    setOsState((prev) => {
+      const rm = vfsRemove(prev, uri);
+      return rm.ok ? rm.state : prev;
+    });
+    setContextMenu(null);
+  };
+
+  const createDesktopShortcut = (item: { kind: WindowKind; label: string; desc: string; apmTab?: ApmTab }) => {
+    const key = shortcutKey(item.kind, item.apmTab);
+    const uri = `abanto://desktop/${key}.ash`;
+    const slot = icons.length;
+    const col = Math.floor(slot / 5);
+    const row = slot % 5;
+    const newIcon: DesktopIconItem = {
+      id: `ic-${key}-${Date.now()}`,
+      kind: item.kind,
+      label: item.label.replace(/^Abanto\s+/i, '').slice(0, 12),
+      sublabel: `${key}.aep`,
+      x: Math.min(bounds.width - 108, 20 + col * 96),
+      y: Math.min(bounds.height - TASKBAR_HEIGHT - 96, 20 + row * 92),
+      apmTab: item.apmTab,
+    };
+    setIcons((prev) => [...prev, newIcon]);
+    setOsState((prev) => {
+      const mk = vfsMkdir(prev, 'abanto://desktop');
+      const base = mk.ok ? mk.state : prev;
+      const wr = vfsWriteFile(base, uri, `ASH1:shortcut=${key}\n`);
+      return wr.ok ? wr.state : base;
+    });
+    setContextMenu(null);
+  };
+
   // Power state overlays (ACPI S3 Sleep / Restart / Power Off)
   if (osState.powerState !== 'running') {
     return (
@@ -356,6 +407,12 @@ export function App() {
       onMouseDown={() => {
         setSelectedIconId(null);
         setStartMenuOpen(false);
+        setContextMenu(null);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setStartMenuOpen(false);
+        setContextMenu({ x: e.clientX, y: e.clientY, target: { type: 'desktop' } });
       }}
       className="relative h-screen w-screen overflow-hidden bg-gradient-to-br from-[#0D2E5C] via-[#091D3A] to-[#061224]"
     >
@@ -392,10 +449,30 @@ export function App() {
             key={ic.id}
             type="button"
             style={{ left: ic.x, top: ic.y }}
-            onMouseDown={(e) => handleIconMouseDown(e, ic)}
+            onMouseDown={(e) => {
+              if (e.button === 0) {
+                const now = Date.now();
+                const prev = lastIconClickRef.current;
+                if (prev && prev.id === ic.id && now - prev.ts <= 400) {
+                  lastIconClickRef.current = null;
+                  launchWindow(ic.kind, { apmTab: ic.apmTab });
+                } else {
+                  lastIconClickRef.current = { id: ic.id, ts: now };
+                }
+              }
+              handleIconMouseDown(e, ic);
+            }}
             onDoubleClick={(e) => {
               e.stopPropagation();
+              lastIconClickRef.current = null;
               launchWindow(ic.kind, { apmTab: ic.apmTab });
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setSelectedIconId(ic.id);
+              setStartMenuOpen(false);
+              setContextMenu({ x: e.clientX, y: e.clientY, target: { type: 'icon', icon: ic } });
             }}
             className={`fixed z-1 flex w-22 flex-col items-center gap-1 rounded-lg border p-2 text-center transition-colors ${
               selected
@@ -479,6 +556,13 @@ export function App() {
             }))
           }
           onClose={() => setStartMenuOpen(false)}
+          onItemContextMenu={(e, item) => {
+            setContextMenu({
+              x: e.clientX,
+              y: e.clientY,
+              target: { type: 'start', kind: item.kind, label: item.label, desc: item.desc, apmTab: item.apmTab },
+            });
+          }}
         />
         <Taskbar
           windows={windows}
@@ -490,6 +574,90 @@ export function App() {
           getWindowIcon={getWindowIcon}
         />
       </div>
+
+      {/* Right-Click Context Menu */}
+      {contextMenu && (
+        <div
+          style={{
+            left: Math.min(contextMenu.x, bounds.width - 216),
+            top: Math.min(contextMenu.y, bounds.height - TASKBAR_HEIGHT - 210),
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[10000] w-52 rounded-lg border border-sky-300/45 bg-[#0b1f3d]/95 p-1.5 text-xs text-slate-100 shadow-[0_14px_38px_rgba(0,0,0,0.72)] backdrop-blur-xl"
+        >
+          {[
+            { label: 'New Terminal', act: () => launchWindow('terminal') },
+            { label: 'Open Files', act: () => launchWindow('explorer') },
+            { label: 'APM Manager', act: () => launchWindow('apm', { apmTab: 'ALL' }) },
+            { label: 'Refresh', act: () => setOsState((p) => ({ ...p })) },
+          ].map((entry) => (
+            <button
+              key={entry.label}
+              type="button"
+              onClick={() => {
+                entry.act();
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center rounded px-2.5 py-1.5 text-left hover:bg-sky-500/30"
+            >
+              {entry.label}
+            </button>
+          ))}
+          {contextMenu.target.type === 'icon' && (
+            <>
+              <div className="my-1 border-t border-white/15" />
+              <button
+                type="button"
+                onClick={() => {
+                  if (contextMenu.target.type === 'icon') {
+                    removeDesktopShortcut(contextMenu.target.icon);
+                  }
+                }}
+                className="flex w-full items-center rounded px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/25"
+              >
+                Remove from Desktop
+              </button>
+            </>
+          )}
+          {contextMenu.target.type === 'start' && (
+            <>
+              <div className="my-1 border-t border-white/15" />
+              {hasShortcut(contextMenu.target.kind, contextMenu.target.apmTab) ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (contextMenu.target.type === 'start') {
+                      const target = contextMenu.target;
+                      const found = icons.find(
+                        (ic) =>
+                          ic.kind === target.kind &&
+                          (ic.apmTab ?? undefined) === (target.apmTab ?? undefined),
+                      );
+                      if (found) removeDesktopShortcut(found);
+                    }
+                  }}
+                  className="flex w-full items-center rounded px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/25"
+                >
+                  Remove from Desktop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (contextMenu.target.type === 'start') {
+                      createDesktopShortcut(contextMenu.target);
+                    }
+                  }}
+                  className="flex w-full items-center rounded px-2.5 py-1.5 text-left text-sky-300 hover:bg-sky-500/30"
+                >
+                  Create Desktop Shortcut
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
