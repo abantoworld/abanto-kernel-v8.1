@@ -334,6 +334,240 @@ int32_t abanto_doorbell_poll_pause(
 ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
 
 
+/* =========================================================================
+ * Dynamic Memory (`mmap`/`munmap`, `malloc`/`free`) & Threading (`clone`/`futex`)
+ *
+ * NOTE: Matches `crates/abanto-abi/src/syscall.rs` exact syscall numbers:
+ *   Mmap = 33, Munmap = 34, Clone = 35, Futex = 36
+ *   (Slots 17..=20 are already occupied by PowerControl=17 and NetSocket*=18..=20.)
+ * ========================================================================= */
+
+#define ABANTO_SYS_MMAP             UINT64_C(33)
+#define ABANTO_SYS_MUNMAP           UINT64_C(34)
+#define ABANTO_SYS_CLONE            UINT64_C(35)
+#define ABANTO_SYS_FUTEX            UINT64_C(36)
+#define ABANTO_SYS_EXIT_DOMAIN      UINT64_C(60)
+
+#ifndef SYS_MMAP
+#define SYS_MMAP                    ABANTO_SYS_MMAP
+#endif
+#ifndef SYS_MUNMAP
+#define SYS_MUNMAP                  ABANTO_SYS_MUNMAP
+#endif
+#ifndef SYS_CLONE
+#define SYS_CLONE                   ABANTO_SYS_CLONE
+#endif
+#ifndef SYS_FUTEX
+#define SYS_FUTEX                   ABANTO_SYS_FUTEX
+#endif
+
+#define ABANTO_PROT_NONE            UINT64_C(0x0)
+#define ABANTO_PROT_READ            UINT64_C(0x1)
+#define ABANTO_PROT_WRITE           UINT64_C(0x2)
+#define ABANTO_PROT_EXEC            UINT64_C(0x4)
+
+#define ABANTO_MAP_PRIVATE          UINT64_C(0x02)
+#define ABANTO_MAP_ANONYMOUS        UINT64_C(0x20)
+
+#define ABANTO_FUTEX_WAIT           ((uint32_t)0)
+#define ABANTO_FUTEX_WAKE           ((uint32_t)1)
+
+#define ABANTO_PAGE_SIZE            ((size_t)4096)
+#define ABANTO_MALLOC_MAGIC         UINT64_C(0x414D414C4C4F4338) /* "AMALLOC8" */
+
+typedef struct AbantoMallocHeader {
+    size_t   total_len;
+    uint64_t magic;
+} AbantoMallocHeader;
+
+static inline intptr_t abanto_syscall4_raw(
+    uint64_t num,
+    uint64_t arg0,
+    uint64_t arg1,
+    uint64_t arg2,
+    uint64_t arg3
+) {
+#if defined(__x86_64__)
+    intptr_t ret;
+    register uint64_t r10 __asm__("r10") = arg3;
+    __asm__ __volatile__(
+        "syscall"
+        : "=a"(ret)
+        : "a"(num), "D"(arg0), "S"(arg1), "d"(arg2), "r"(r10)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+#else
+    (void)num;
+    (void)arg0;
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+    return -1;
+#endif
+}
+
+/**
+ * @brief Maps anonymous zeroed Ring-3 memory pages via `SYS_MMAP`.
+ * @return Mapped virtual address on success, or `NULL` on failure.
+ */
+static inline void *abanto_mmap(
+    void *addr_hint,
+    size_t len,
+    uint64_t prot,
+    uint64_t flags
+) {
+    if (len == 0) {
+        return NULL;
+    }
+    intptr_t ret = abanto_syscall4_raw(
+        ABANTO_SYS_MMAP,
+        (uint64_t)(uintptr_t)addr_hint,
+        (uint64_t)len,
+        prot,
+        flags
+    );
+    if (ret <= 0) {
+        return NULL;
+    }
+    return (void *)(uintptr_t)ret;
+}
+
+/**
+ * @brief Unmaps a region previously mapped with `abanto_mmap` via `SYS_MUNMAP`.
+ * @return 0 on success, or negative error code.
+ */
+static inline int abanto_munmap(void *addr, size_t len) {
+    if (addr == NULL || len == 0) {
+        return -1;
+    }
+    intptr_t ret = abanto_syscall4_raw(
+        ABANTO_SYS_MUNMAP,
+        (uint64_t)(uintptr_t)addr,
+        (uint64_t)len,
+        0,
+        0
+    );
+    return (ret < 0) ? (int)ret : 0;
+}
+
+/**
+ * @brief Spawns a new Ring-3 thread sharing the caller's CR3 address space via `SYS_CLONE`.
+ * @param entry           Thread entry function receiving `arg` in `rdi`.
+ * @param child_stack_top Top (highest address) of the child stack; aligned down to 16 bytes.
+ * @param arg             Opaque pointer forwarded to `entry`.
+ * @return Positive thread/domain ID on success, or negative error code.
+ */
+static inline intptr_t abanto_thread_spawn(
+    void (*entry)(void *),
+    void *child_stack_top,
+    void *arg
+) {
+    if (entry == NULL || child_stack_top == NULL) {
+        return -1;
+    }
+    uintptr_t aligned_rsp = ((uintptr_t)child_stack_top) & ~(uintptr_t)15u;
+    return abanto_syscall4_raw(
+        ABANTO_SYS_CLONE,
+        (uint64_t)(uintptr_t)entry,
+        (uint64_t)aligned_rsp,
+        (uint64_t)(uintptr_t)arg,
+        0
+    );
+}
+
+/**
+ * @brief Waits on a 32-bit futex word while `*uaddr == expected_val` (`ABANTO_FUTEX_WAIT`).
+ * @return 0 on wakeup or mismatch, or negative error code.
+ */
+static inline intptr_t abanto_futex_wait(
+    const uint32_t *uaddr,
+    uint32_t expected_val,
+    uint64_t timeout_ms
+) {
+    if (uaddr == NULL) {
+        return -1;
+    }
+    return abanto_syscall4_raw(
+        ABANTO_SYS_FUTEX,
+        (uint64_t)(uintptr_t)uaddr,
+        (uint64_t)ABANTO_FUTEX_WAIT,
+        (uint64_t)expected_val,
+        timeout_ms
+    );
+}
+
+/**
+ * @brief Wakes up to `wake_count` waiters blocked on `uaddr` (`ABANTO_FUTEX_WAKE`).
+ * @return Number of woken waiters (`>= 0`), or negative error code.
+ */
+static inline intptr_t abanto_futex_wake(
+    const uint32_t *uaddr,
+    uint32_t wake_count
+) {
+    if (uaddr == NULL) {
+        return -1;
+    }
+    return abanto_syscall4_raw(
+        ABANTO_SYS_FUTEX,
+        (uint64_t)(uintptr_t)uaddr,
+        (uint64_t)ABANTO_FUTEX_WAKE,
+        (uint64_t)wake_count,
+        0
+    );
+}
+
+#ifndef ABANTO_NO_LIBC_MALLOC_SHIM
+/**
+ * @brief Freestanding `malloc(size)` shim backed directly by `abanto_mmap`.
+ *        Stores a 16-byte `AbantoMallocHeader` before the returned pointer so `free()`
+ *        can safely pass the original mapped length to `abanto_munmap`.
+ */
+static inline void *malloc(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    size_t hdr_sz = sizeof(AbantoMallocHeader);
+    if (size > ((size_t)-1) - hdr_sz - (ABANTO_PAGE_SIZE - 1u)) {
+        return NULL;
+    }
+    size_t raw_len = size + hdr_sz;
+    size_t aligned_len = (raw_len + (ABANTO_PAGE_SIZE - 1u)) & ~(ABANTO_PAGE_SIZE - 1u);
+    void *base = abanto_mmap(
+        NULL,
+        aligned_len,
+        ABANTO_PROT_READ | ABANTO_PROT_WRITE,
+        ABANTO_MAP_PRIVATE | ABANTO_MAP_ANONYMOUS
+    );
+    if (base == NULL) {
+        return NULL;
+    }
+    AbantoMallocHeader *hdr = (AbantoMallocHeader *)base;
+    hdr->total_len = aligned_len;
+    hdr->magic = ABANTO_MALLOC_MAGIC;
+    return (void *)((uint8_t *)base + hdr_sz);
+}
+
+/**
+ * @brief Freestanding `free(ptr)` shim backed directly by `abanto_munmap`.
+ */
+static inline void free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    size_t hdr_sz = sizeof(AbantoMallocHeader);
+    AbantoMallocHeader *hdr = (AbantoMallocHeader *)((uint8_t *)ptr - hdr_sz);
+    if (hdr->magic != ABANTO_MALLOC_MAGIC || hdr->total_len == 0) {
+        return;
+    }
+    size_t len = hdr->total_len;
+    hdr->magic = 0;
+    hdr->total_len = 0;
+    (void)abanto_munmap((void *)hdr, len);
+}
+#endif /* ABANTO_NO_LIBC_MALLOC_SHIM */
+
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

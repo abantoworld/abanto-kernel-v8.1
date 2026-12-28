@@ -3259,6 +3259,7 @@ fn export_sdk_kit(root: &Path) {
         ("crates/sample-audio-driver/driver-adm.ld", lnk_dir.join("driver-adm.ld")),
         ("crates/abanto-sdk/examples/hello_c_app.c", ex_dir.join("hello_c_app.c")),
         ("crates/abanto-sdk/examples/hello_c_drv.c", ex_dir.join("hello_c_drv.c")),
+        ("crates/abanto-sdk/examples/hello_thread_mmap.c", ex_dir.join("hello_thread_mmap.c")),
     ] {
         let src = root.join(src_rel);
         fs::copy(&src, &dst_path).unwrap_or_else(|e| {
