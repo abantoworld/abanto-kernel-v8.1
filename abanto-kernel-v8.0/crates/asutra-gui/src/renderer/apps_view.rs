@@ -418,7 +418,15 @@ pub fn render_apm_body(canvas: &GpuCanvas, win: &Window, body: Rect) {
         canvas.text_fit(r.x + 18, ry + 7, r.w - 36, col, 1, line.as_bytes());
     }
 
-    let act_bar_y = browser_y + 5 * 24 + 8;
+    let cb_y = browser_y + 5 * 24 + 4;
+    let cb_box = Rect { x: r.x + 12, y: cb_y, w: 18, h: 18 };
+    canvas.panel(cb_box.x, cb_box.y, cb_box.w, cb_box.h, 0xFF0F_172A, 0xFF38_BDF8, 0, 3, 235);
+    if win.create_desktop_shortcut {
+        canvas.text(cb_box.x + 3, cb_box.y + 2, 0xFF34_D399, 1, b"X");
+    }
+    canvas.text_fit(cb_box.x + 24, cb_box.y + 2, r.w - 40, 0xFFF8_FAFC, 1, b"Show on Desktop");
+
+    let act_bar_y = cb_y + 26;
     let action_btns: [(i32, i32, &[u8], u32, u32); 4] = [
         (r.x + 12, 102, b"+ INSTALL", 0xFF06_5F46, 0xFF34_D399),
         (r.x + 120, 98, b"> RUN APP", 0xFF5B_21B6, 0xFFA7_8BFA),

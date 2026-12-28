@@ -145,7 +145,15 @@ pub fn handle_apm_click(
     }
 
     let browser_y = tab_y + 30;
-    let act_bar_y = browser_y + 5 * 24 + 8;
+    let cb_y = browser_y + 5 * 24 + 4;
+    let cb_box = Rect { x: r.x + 12, y: cb_y, w: 180, h: 22 };
+    if cb_box.contains(cx, cy) {
+        let w = win_mut(win_slot);
+        w.create_desktop_shortcut = !w.create_desktop_shortcut;
+        return;
+    }
+
+    let act_bar_y = cb_y + 26;
     let btn_install = Rect { x: r.x + 12, y: act_bar_y, w: 102, h: 26 };
     let btn_run = Rect { x: r.x + 120, y: act_bar_y, w: 98, h: 26 };
     let btn_update = Rect { x: r.x + 224, y: act_bar_y, w: 92, h: 26 };
@@ -167,6 +175,7 @@ pub fn handle_apm_click(
     let sel_act = (win_ref(win_slot).apm_act_sel as usize).min(act_cnt.saturating_sub(1));
 
     if btn_install.contains(cx, cy) && filtered_cnt > 0 {
+        let should_desktop = win_ref(win_slot).create_desktop_shortcut;
         if let Some(mc) = mod_cap {
             let entry = cat.entries[filtered[sel_cat]];
             let stem = strip_ver_suffix(derive_module_name_from_path(entry.path_bytes()));
@@ -180,6 +189,21 @@ pub fn handle_apm_click(
             let res = sys_module_install(mc, &req);
             if res >= 0 && entry.pkg_kind == PKG_KIND_AEP {
                 ensure_app_sandbox_dirs(stem, local_len, scratch, volume);
+                if should_desktop {
+                    let mut ash_path = [0u8; 96];
+                    let mut pw = crate::core::ByteWriter::new(&mut ash_path);
+                    pw.push_str("abanto://desktop/");
+                    pw.push_bytes(stem);
+                    pw.push_str(".ash");
+                    let ap = pw.as_bytes();
+
+                    let mut app_uri = [0u8; 96];
+                    let mut aw = crate::core::ByteWriter::new(&mut app_uri);
+                    aw.push_str("abanto://apps/");
+                    aw.push_bytes(stem);
+                    aw.push_str(".aep");
+                    let _ = volume.write_file(ap, aw.as_bytes(), scratch);
+                }
             }
             refresh_adm_state(Some(mc));
             let mut sf = LineFmt::new();

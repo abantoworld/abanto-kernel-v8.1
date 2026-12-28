@@ -268,6 +268,7 @@ pub struct Window {
     pub app_uri_len: u8,
     pub status: [u8; 76],
     pub status_len: u8,
+    pub create_desktop_shortcut: bool,
 }
 
 impl Window {
@@ -299,6 +300,7 @@ impl Window {
         app_uri_len: 0,
         status: [0; 76],
         status_len: 0,
+        create_desktop_shortcut: true,
     };
 
     pub fn set_title(&mut self, s: &[u8]) {
