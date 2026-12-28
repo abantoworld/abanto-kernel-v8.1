@@ -1892,7 +1892,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 }
                 0
             }
-            17 => {
+            SyscallNumber::Mmap => {
                 // sys_mmap or PowerControl fallback
                 if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::PowerControl, CapabilityRights::POWER_CONTROL) {
                     if arg1 < 1 || arg1 > 3 {
@@ -1932,7 +1932,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     0
                 }
             }
-            18 => {
+            SyscallNumber::Munmap => {
                 // sys_munmap or NetSocketOpen fallback
                 if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
                     // Route to NetSocketOpen
@@ -1962,7 +1962,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             xsave_save(&mut DOMAINS[cur_idx].xsave);
                             setup_adm_sandbox_dcb(&sb);
                             ADM_EXEC_DCB.frame.rsi = ADM_NET_REQ_VA;
-                            ADM_EXEC_PHASE = AdmExecPhase::RunningNetSocketDispatch {
+                            ADM_EXEC_PHASE = AdmExecPhase::RunningNetDispatch {
                                 caller_idx: cur_idx,
                                 slot_idx: sb.slot_idx,
                                 op_raw: abanto_abi::net_socket::NET_OP_OPEN,
@@ -1989,7 +1989,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     0
                 }
             }
-            19 => {
+            SyscallNumber::Clone => {
                 // sys_clone(entry_rip, child_rsp, arg, flags) or NetConnect fallback
                 if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
                     frame.rax = SyscallError::InvalidSyscall as i64 as u64;
@@ -1999,7 +1999,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     0
                 }
             }
-            20 => {
+            SyscallNumber::Futex => {
                 // sys_futex(uaddr, op, val, timeout_ms) or NetTlsHandshake fallback
                 if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
                     frame.rax = SyscallError::InvalidSyscall as i64 as u64;
@@ -2768,8 +2768,8 @@ unsafe fn kernel_sys_clone(dom: &DomainControlBlock, entry_rip: u64, child_rsp: 
         new_frame.rsp = child_rsp;
         new_frame.rdi = arg;
         new_frame.rax = 0;
-        new_frame.cs = USER_CS;
-        new_frame.ss = USER_DS;
+        new_frame.cs = USER_CS as u64;
+        new_frame.ss = USER_DS as u64;
         new_frame.rflags = 0x202;
 
         DOMAINS[idx] = DomainControlBlock {
