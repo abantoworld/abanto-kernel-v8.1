@@ -1893,121 +1893,20 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 0
             }
             SyscallNumber::Mmap => {
-                // sys_mmap or PowerControl fallback
-                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::PowerControl, CapabilityRights::POWER_CONTROL) {
-                    if arg1 < 1 || arg1 > 3 {
-                        frame.rax = SyscallError::InvalidSyscall as i64 as u64;
-                        return 0;
-                    }
-                    wait_and_claim_adm_sandbox(&mut lock_guard);
-                    match adm_mgr::prepare_power_control() {
-                        Ok(sb) => {
-                            DOMAINS[cur_idx].frame = *frame;
-                            xsave_save(&mut DOMAINS[cur_idx].xsave);
-                            setup_adm_sandbox_dcb(&sb);
-                            ADM_EXEC_DCB.frame.rdi = arg1;
-                            ADM_EXEC_PHASE = AdmExecPhase::RunningPowerControl {
-                                caller_idx: cur_idx,
-                                mode: arg1,
-                            };
-                            cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
-                            cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
-                            xsave_restore(&ADM_EXEC_DCB.xsave);
-                            *frame = ADM_EXEC_DCB.frame;
-                            sb.space.cr3_value(true)
-                        }
-                        Err(msg) => {
-                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                            crate::kprintln!(
-                                "[POWER] Warning: {} — load abanto://samples/acpi_power.adm first.",
-                                msg
-                            );
-                            frame.rax = SyscallError::NotFound as i64 as u64;
-                            0
-                        }
-                    }
-                } else {
-                    // sys_mmap(addr_hint, len, prot, flags)
-                    frame.rax = kernel_sys_mmap(dom, cpu_idx as u32, arg0, arg1, arg2, arg3);
-                    0
-                }
+                frame.rax = kernel_sys_mmap(dom, cpu.cpu_id, arg0, arg1, arg2, arg3);
+                0
             }
             SyscallNumber::Munmap => {
-                // sys_munmap or NetSocketOpen fallback
-                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
-                    // Route to NetSocketOpen
-                    let mut req_buf = [0u8; size_of::<NetSocketRequest>()];
-                    if (arg2 as usize) < req_buf.len() {
-                        frame.rax = SyscallError::InvalidPointer as i64 as u64;
-                        return 0;
-                    }
-                    if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                        frame.rax = e as i64 as u64;
-                        return 0;
-                    }
-                    let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const NetSocketRequest);
-                    wait_and_claim_adm_sandbox(&mut lock_guard);
-                    let dom_ref = &DOMAINS[cur_idx];
-                    let use_zero_copy = (req.flags & (NET_REQ_FLAG_ZERO_COPY_GRANT | abanto_abi::net_socket::NET_REQ_FLAG_DOORBELL_RING)) != 0;
-                    let data_user_va = req.data_ptr;
-                    let data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
-                    let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_NET_DATA_SCRATCH);
-                    let in_len = if use_zero_copy { 0 } else { (req.data_len as usize).min(ADM_NET_DATA_MAX) };
-                    if in_len > 0 {
-                        let _ = read_user_slice(dom_ref, data_user_va, in_len, &mut scratch[..in_len]);
-                    }
-                    match adm_mgr::prepare_net_socket_dispatch(abanto_abi::net_socket::NET_OP_OPEN, &req, &scratch[..in_len]) {
-                        Ok(sb) => {
-                            DOMAINS[cur_idx].frame = *frame;
-                            xsave_save(&mut DOMAINS[cur_idx].xsave);
-                            setup_adm_sandbox_dcb(&sb);
-                            ADM_EXEC_DCB.frame.rsi = ADM_NET_REQ_VA;
-                            ADM_EXEC_PHASE = AdmExecPhase::RunningNetDispatch {
-                                caller_idx: cur_idx,
-                                slot_idx: sb.slot_idx,
-                                op_raw: abanto_abi::net_socket::NET_OP_OPEN,
-                                req_user_va: arg1,
-                                data_user_va,
-                                data_cap,
-                                use_zero_copy,
-                            };
-                            cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
-                            cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
-                            xsave_restore(&ADM_EXEC_DCB.xsave);
-                            *frame = ADM_EXEC_DCB.frame;
-                            sb.space.cr3_value(true)
-                        }
-                        Err(_) => {
-                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                            frame.rax = SyscallError::NotFound as i64 as u64;
-                            0
-                        }
-                    }
-                } else {
-                    // sys_munmap(addr, len)
-                    frame.rax = kernel_sys_munmap(dom, arg0, arg1);
-                    0
-                }
+                frame.rax = kernel_sys_munmap(dom, arg0, arg1);
+                0
             }
             SyscallNumber::Clone => {
-                // sys_clone(entry_rip, child_rsp, arg, flags) or NetConnect fallback
-                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
-                    frame.rax = SyscallError::InvalidSyscall as i64 as u64;
-                    0
-                } else {
-                    frame.rax = kernel_sys_clone(dom, arg0, arg1, arg2, arg3);
-                    0
-                }
+                frame.rax = kernel_sys_clone(dom, arg0, arg1, arg2, arg3);
+                0
             }
             SyscallNumber::Futex => {
-                // sys_futex(uaddr, op, val, timeout_ms) or NetTlsHandshake fallback
-                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
-                    frame.rax = SyscallError::InvalidSyscall as i64 as u64;
-                    0
-                } else {
-                    frame.rax = kernel_sys_futex(dom, arg0 as *const u32, arg1 as u32, arg2 as u32, arg3);
-                    0
-                }
+                frame.rax = kernel_sys_futex(dom, arg0 as *const u32, arg1 as u32, arg2 as u32, arg3);
+                0
             }
 
             SyscallNumber::QueryClock => {
@@ -2663,13 +2562,15 @@ unsafe fn kernel_sys_mmap(dom: &mut DomainControlBlock, core_id: u32, addr_hint:
     let aligned_len = (len + 4095) & !4095;
     let is_2m = aligned_len >= 2 * 1024 * 1024 && (aligned_len % (2 * 1024 * 1024) == 0);
 
-    let mut target_va = if addr_hint >= USER_MMAP_BASE && addr_hint + aligned_len <= USER_MMAP_TOP {
+    let target_va = if addr_hint >= USER_MMAP_BASE
+        && addr_hint.checked_add(aligned_len).map_or(false, |end| end <= USER_MMAP_TOP)
+    {
         addr_hint & !4095
     } else {
         USER_MMAP_BASE
     };
 
-    // Find unused VA slot in MMAP_REGIONS or advance
+    // Find unused VA slot in MMAP_REGIONS
     unsafe {
         let mut slot_idx = None;
         for (i, reg) in MMAP_REGIONS.iter().enumerate() {
@@ -2682,38 +2583,43 @@ unsafe fn kernel_sys_mmap(dom: &mut DomainControlBlock, core_id: u32, addr_hint:
             return SyscallError::DeviceBusy as i64 as u64;
         };
 
-        let phys = if is_2m {
+        let (phys, got_2m) = if is_2m {
             match crate::mm::frame::alloc_2m_frame_for_core(core_id) {
-                Some(p) => p,
+                Some(p) => (p, true),
                 None => match crate::mm::frame::alloc_frame_for_core(core_id) {
-                    Some(p) => p,
+                    Some(p) => (p, false),
                     None => return SyscallError::DeviceBusy as i64 as u64,
-                }
+                },
             }
         } else {
             match crate::mm::frame::alloc_frame_for_core(core_id) {
-                Some(p) => p,
+                Some(p) => (p, false),
                 None => return SyscallError::DeviceBusy as i64 as u64,
             }
         };
 
-        // Zero physical memory
-        let hhdm = hhdm_offset();
-        let map_bytes = if is_2m && (phys & 0x1FFFFF) == 0 && aligned_len >= 2 * 1024 * 1024 {
-            2 * 1024 * 1024
+        let actual_2m = got_2m && (phys & 0x1F_FFFF) == 0 && (target_va & 0x1F_FFFF) == 0;
+        let map_bytes = if actual_2m { 2 * 1024 * 1024 } else { 4096 };
+        let base_phys = if actual_2m {
+            phys & !0x1F_FFFF
         } else {
-            4096
+            phys & 0xFFFF_FFFF_FFFF_F000
         };
-        core::ptr::write_bytes((hhdm + (phys & !0x1FFFFF)) as *mut u8, 0, map_bytes);
+        let hhdm = hhdm_offset();
+        core::ptr::write_bytes((hhdm + base_phys) as *mut u8, 0, map_bytes);
 
-        let map_res = if is_2m && map_bytes >= 2 * 1024 * 1024 {
-            dom.space.map_2m(target_va, phys & !0x1FFFFF, FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
+        let map_res = if actual_2m {
+            dom.space.map_2m(target_va, base_phys, FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
         } else {
-            dom.space.map_4k(target_va, phys & 0xFFFF_FFFF_FFFF_F000, FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
+            dom.space.map_4k(target_va, base_phys, FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
         };
 
         if map_res.is_err() {
-            crate::mm::frame::free_frame(phys);
+            if got_2m {
+                crate::mm::frame::free_2m_frame(phys);
+            } else {
+                crate::mm::frame::free_frame(phys);
+            }
             return SyscallError::InvalidPointer as i64 as u64;
         }
 
@@ -2723,7 +2629,7 @@ unsafe fn kernel_sys_mmap(dom: &mut DomainControlBlock, core_id: u32, addr_hint:
             va: target_va,
             len: aligned_len,
             phys,
-            is_2m: is_2m && map_bytes >= 2 * 1024 * 1024,
+            is_2m: actual_2m,
         };
 
         target_va

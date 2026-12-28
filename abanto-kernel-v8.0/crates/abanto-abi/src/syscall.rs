@@ -64,10 +64,10 @@ pub const SYS_GRANT_REVOKE: u64 = SyscallNumber::GrantRevoke as u64;
 pub const SYS_DOORBELL_REGISTER: u64 = SyscallNumber::DoorbellRegister as u64;
 pub const SYS_DOORBELL_RING: u64 = SyscallNumber::DoorbellRing as u64;
 pub const SYS_PIN_DOMAIN_CORE: u64 = SyscallNumber::PinDomainCore as u64;
-pub const SYS_MMAP: u64 = 17;
-pub const SYS_MUNMAP: u64 = 18;
-pub const SYS_CLONE: u64 = 19;
-pub const SYS_FUTEX: u64 = 20;
+pub const SYS_MMAP: u64 = SyscallNumber::Mmap as u64;
+pub const SYS_MUNMAP: u64 = SyscallNumber::Munmap as u64;
+pub const SYS_CLONE: u64 = SyscallNumber::Clone as u64;
+pub const SYS_FUTEX: u64 = SyscallNumber::Futex as u64;
 
 #[repr(i64)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -121,10 +121,10 @@ impl SyscallNumber {
             30 => Some(Self::DoorbellRegister),
             31 => Some(Self::DoorbellRing),
             32 => Some(Self::PinDomainCore),
-            17 => Some(Self::Mmap),
-            18 => Some(Self::Munmap),
-            19 => Some(Self::Clone),
-            20 => Some(Self::Futex),
+            33 => Some(Self::Mmap),
+            34 => Some(Self::Munmap),
+            35 => Some(Self::Clone),
+            36 => Some(Self::Futex),
             60 => Some(Self::ExitDomain),
             _ => None,
         }
@@ -691,11 +691,6 @@ pub fn sys_exit(code: u64) -> ! {
         }
     }
 }
-
-pub const SYS_MMAP: u64 = 17;
-pub const SYS_MUNMAP: u64 = 18;
-pub const SYS_CLONE: u64 = 19;
-pub const SYS_FUTEX: u64 = 20;
 
 /// # Safety
 /// Caller must ensure pointer arguments point to valid user-space virtual memory.
