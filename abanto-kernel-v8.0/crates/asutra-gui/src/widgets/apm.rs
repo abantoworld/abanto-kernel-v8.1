@@ -191,18 +191,35 @@ pub fn handle_apm_click(
                 ensure_app_sandbox_dirs(stem, local_len, scratch, volume);
                 if should_desktop {
                     let mut ash_path = [0u8; 96];
-                    let mut pw = crate::core::ByteWriter::new(&mut ash_path);
-                    pw.push_str("abanto://desktop/");
-                    pw.push_bytes(stem);
-                    pw.push_str(".ash");
-                    let ap = pw.as_bytes();
+                    let pfx = b"abanto://desktop/";
+                    let sfx = b".ash";
+                    let mut pos = 0usize;
+                    let n1 = pfx.len().min(ash_path.len() - pos);
+                    ash_path[pos..pos+n1].copy_from_slice(&pfx[..n1]);
+                    pos += n1;
+                    let n2 = stem.len().min(ash_path.len() - pos);
+                    ash_path[pos..pos+n2].copy_from_slice(&stem[..n2]);
+                    pos += n2;
+                    let n3 = sfx.len().min(ash_path.len() - pos);
+                    ash_path[pos..pos+n3].copy_from_slice(&sfx[..n3]);
+                    pos += n3;
+                    let ap = &ash_path[..pos];
 
                     let mut app_uri = [0u8; 96];
-                    let mut aw = crate::core::ByteWriter::new(&mut app_uri);
-                    aw.push_str("abanto://apps/");
-                    aw.push_bytes(stem);
-                    aw.push_str(".aep");
-                    let _ = volume.write_file(ap, aw.as_bytes(), scratch);
+                    let apfx = b"abanto://apps/";
+                    let asfx = b".aep";
+                    let mut apos = 0usize;
+                    let an1 = apfx.len().min(app_uri.len() - apos);
+                    app_uri[apos..apos+an1].copy_from_slice(&apfx[..an1]);
+                    apos += an1;
+                    let an2 = stem.len().min(app_uri.len() - apos);
+                    app_uri[apos..apos+an2].copy_from_slice(&stem[..an2]);
+                    apos += an2;
+                    let an3 = asfx.len().min(app_uri.len() - apos);
+                    app_uri[apos..apos+an3].copy_from_slice(&asfx[..an3]);
+                    apos += an3;
+
+                    let _ = volume.write_file(ap, &app_uri[..apos], scratch);
                 }
             }
             refresh_adm_state(Some(mc));
