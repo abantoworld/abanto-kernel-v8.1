@@ -12,6 +12,9 @@
 
 mod browser;
 mod downloads;
+mod dom_layout;
+mod js_engine;
+mod mem_arena;
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
 use abanto_abi::module_lifecycle::{AepAppFn, AppContext};
@@ -23,6 +26,9 @@ use core::panic::PanicInfo;
 use crate::browser::{autocomplete_ctrl_enter, MadifyBrowser, MAX_URL_LEN};
 
 static mut BROWSER: MadifyBrowser = MadifyBrowser::new();
+static mut MEM_ARENA: mem_arena::UserPageAllocator = mem_arena::UserPageAllocator::new();
+static mut JS_RUNTIME: js_engine::JsRuntime = js_engine::JsRuntime::new();
+static mut DOM_LAYOUT: dom_layout::DomLayoutEngine = dom_layout::DomLayoutEngine::new();
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -186,6 +192,70 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
     let notif_hook = DesktopNotificationHook::new();
     let _notif_ok = notif_hook.is_site_permitted(b"https://mail.google.com");
 
+    // 7. Dynamic user-space page allocator (sys_mmap / sys_munmap) for DOM, Image Decode & Cookies
+    let mem_arena = unsafe { &mut *core::ptr::addr_of_mut!(MEM_ARENA) };
+    if let Ok(dom_slot) = mem_arena.alloc_html_dom(4096) {
+        let _ = mem_arena.write_region(dom_slot, 0, b"<html><body>Abanto</body></html>");
+    }
+    let _img_slot = mem_arena.alloc_image_decode(4096);
+    if let Ok(cookie_slot) = mem_arena.alloc_cookie_store(4096) {
+        let _ = mem_arena.write_region(cookie_slot, 0, b"lang=ar;theme=dark;");
+    }
+
+    // 8. Private Window, Find in Page, Print, Bookmark Folders/Import, Folder Extension & Session Restore
+    let mut priv_win = PrivateWindowState::new();
+    priv_win.open();
+    let _priv_save_allowed = priv_win.should_persist_session();
+    priv_win.close_and_wipe();
+
+    let mut finder = FindInPageEngine::new();
+    let _found = finder.find_all(b"Abanto Browser on Abanto Kernel", b"abanto");
+    let _next_hit = finder.next_match();
+
+    let printer = PrintPageHook::new();
+    let _print_pages = printer.estimate_pages(3600, 1200);
+    if a.afs_file_cap.is_valid() {
+        let _ = printer.export_print_job(a.afs_file_cap.handle, b"<h1>Abanto Print</h1>");
+    }
+
+    let mut folders = BookmarkFolderTable::new();
+    let _work_folder = folders.create_folder(b"Work");
+    let _imported = import_html_bookmarks(&mut bkmk_mgr, &bkmk_html);
+
+    let _ = install_extension_folder(&mut ext_mgr, b"abanto://extensions/dark-reader/");
+    if a.afs_file_cap.is_valid() {
+        let mut sess_buf = [0u8; 256];
+        let _ = restore_session_abantofs(a.afs_file_cap.handle, sess_hook.session_uri, &mut sess_buf);
+    }
+
+    // 9. Embedded #![no_std] JS Runtime & HTML5/CSS DOM Layout Engine (backed by sys_mmap)
+    let js_rt = unsafe { &mut *core::ptr::addr_of_mut!(JS_RUNTIME) };
+    let _ = js_rt.init_arenas(mem_arena);
+    js_rt.set_window_location(b"https://portal.example.com/login");
+    let _ = js_rt.set_cookie(mem_arena, b"session=abanto");
+    let mut json_obj = js_engine::JsonObject::new();
+    let _ = json_obj.parse(b"{\"theme\":\"dark\",\"engine\":\"abanto\"}");
+    let mut json_out = [0u8; 96];
+    let _json_len = json_obj.stringify(&mut json_out);
+    if a.afs_file_cap.is_valid() {
+        let _ = js_rt.local_storage_set_item(a.afs_file_cap.handle, b"mode", b"dark");
+        let mut ls_buf = [0u8; 64];
+        let _ = js_rt.local_storage_get_item(a.afs_file_cap.handle, b"mode", &mut ls_buf);
+    }
+
+    let dom = unsafe { &mut *core::ptr::addr_of_mut!(DOM_LAYOUT) };
+    let sample_html = b"<style>div{display:flex;}</style><div style=\"display:flex\"><form method=\"POST\" action=\"https://portal.example.com/auth\"><input type=\"text\" name=\"user\" placeholder=\"user\"><input type=\"password\" name=\"pass\" placeholder=\"pass\"><button id=\"status\">Login</button></form><script>var mode=\"login\";document.getElementById(\"status\").textContent=\"Ready\";</script></div>";
+    let _parsed_nodes = dom.load_html(mem_arena, sample_html);
+    let _js_stmts = dom.execute_dom_scripts(js_rt, mem_arena);
+    let mut form_idx = 0usize;
+    while form_idx < dom.node_count {
+        if dom.nodes[form_idx].tag == dom_layout::HtmlTag::Form {
+            let _form_req = dom.build_form_submit_request(form_idx, js_rt, mem_arena);
+            break;
+        }
+        form_idx += 1;
+    }
+
     browser.init_home();
 
     a.status_flags = 0x1;
@@ -235,6 +305,25 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
                 a.window_w,
                 a.window_h,
             );
+            render_madify_ember_elements_rtl(
+                ring,
+                a.gpu_ring_cap.handle,
+                a.window_x,
+                a.window_y,
+                a.window_w,
+                a.window_h,
+                UiLanguage::English,
+            );
+            if dom.dirty {
+                dom.render_dom_to_ring(
+                    ring,
+                    a.gpu_ring_cap.handle,
+                    a.window_x,
+                    a.window_y.saturating_add(96),
+                    a.window_w,
+                    a.window_h.saturating_sub(96),
+                );
+            }
             a.status_flags |= 0x2;
         }
     }
@@ -263,6 +352,15 @@ pub extern "C" fn app_close(ctx: *mut AppContext) -> i64 {
     let a = unsafe { &mut *ctx };
     let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
     browser.wipe_all_ember_tabs();
+    let js_rt = unsafe { &mut *core::ptr::addr_of_mut!(JS_RUNTIME) };
+    js_rt.patch_count = 0;
+    js_rt.call_sp = 0;
+    let dom = unsafe { &mut *core::ptr::addr_of_mut!(DOM_LAYOUT) };
+    dom.dirty = false;
+    dom.node_count = 0;
+    dom.script_count = 0;
+    let mem_arena = unsafe { &mut *core::ptr::addr_of_mut!(MEM_ARENA) };
+    mem_arena.release_all();
     a.status_flags = 0;
     if a.user_heap_vaddr != 0 && a.user_heap_bytes >= 8 {
         unsafe { core::ptr::write_volatile(a.user_heap_vaddr as *mut u64, 0) };
@@ -1806,4 +1904,455 @@ pub fn render_madify_ember_elements(
 
     let _ = sys_gpu_submit(ring_cap_handle);
 }
+
+// ============================================================================
+// 4. RTL-Mirrored Layout Renderer (Tab Bar, Omnibox, Bookmark Bar & Alignment)
+// ============================================================================
+
+/// Renders tab bar, omnibox, bookmark bar and alignment with automatic RTL mirroring
+/// when `lang` is `UiLanguage::Arabic` (`is_rtl = true`).
+pub fn render_madify_ember_elements_rtl(
+    ring: &AsutraCommandRing,
+    ring_cap_handle: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    lang: UiLanguage,
+) {
+    if w < 180 || h < 140 {
+        return;
+    }
+    let mirror = RtlLayoutMirror::new(lang.is_rtl());
+
+    let tab_bar_h: u32 = 32;
+    let nav_y = y.saturating_add(tab_bar_h as i32);
+    let nav_h: u32 = 36;
+    let bm_y = nav_y.saturating_add(nav_h as i32);
+    let bm_h: u32 = 24;
+
+    // Tab bar container
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        x, y, w, tab_bar_h, 0xFF0B_0F19, 0xFF1E_293B, 0, 0, 250,
+    ));
+    let tab_w: u32 = 136u32.min(w.saturating_sub(80));
+    let tab_x = x.saturating_add(mirror.mirror_x(12, tab_w, w));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        tab_x,
+        y.saturating_add(4),
+        tab_w,
+        24,
+        0xFF16_2033,
+        0xFFFB_923C,
+        0,
+        6,
+        255,
+    ));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_text(
+        tab_x.saturating_add(8),
+        y.saturating_add(10),
+        0xFFFB_923C,
+        1,
+        lang.new_tab_label(),
+    ));
+
+    let plus_w: u32 = 24;
+    let plus_local_x = (12u32).saturating_add(tab_w).saturating_add(6);
+    let plus_x = x.saturating_add(mirror.mirror_x(plus_local_x as i32, plus_w, w));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        plus_x,
+        y.saturating_add(4),
+        plus_w,
+        24,
+        0xFF1E_293B,
+        0xFF64_748B,
+        0,
+        4,
+        220,
+    ));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_text(
+        plus_x.saturating_add(8),
+        y.saturating_add(10),
+        0xFFF1_F5F9,
+        1,
+        b"+",
+    ));
+
+    // Omnibox row (mirrored in RTL)
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        x, nav_y, w, nav_h, 0xFF0F_172A, 0xFF1E_293B, 0, 0, 245,
+    ));
+    let omni_w: u32 = w.saturating_sub(140).max(96);
+    let omni_x = x.saturating_add(mirror.mirror_x(24, omni_w, w));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        omni_x,
+        nav_y.saturating_add(5),
+        omni_w,
+        26,
+        0xFF0B_0F19,
+        0xFF33_4155,
+        0,
+        13,
+        240,
+    ));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_text(
+        omni_x.saturating_add(10),
+        nav_y.saturating_add(11),
+        0xFF94_A3B8,
+        1,
+        lang.omnibox_placeholder(),
+    ));
+
+    let badge_w: u32 = 80;
+    let badge_local_x = (24u32).saturating_add(omni_w).saturating_add(8);
+    let badge_x = x.saturating_add(mirror.mirror_x(badge_local_x as i32, badge_w, w));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        badge_x,
+        nav_y.saturating_add(5),
+        badge_w,
+        26,
+        0xFF08_2032,
+        0xFF38_BDF8,
+        0,
+        13,
+        245,
+    ));
+    let _ = ring.try_push(&AsutraGpuCommand::draw_text(
+        badge_x.saturating_add(8),
+        nav_y.saturating_add(11),
+        0xFF38_BDF8,
+        1,
+        mirror.text_alignment(),
+    ));
+
+    // Bookmark bar row (mirrored in RTL)
+    let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+        x, bm_y, w, bm_h, 0xFF0B_1220, 0xFF1E_293B, 0, 0, 240,
+    ));
+    let bm_item_w: u32 = 72;
+    let bm_items: [&[u8]; 3] = [b"Home", b"Docs", b"News"];
+    let mut idx = 0usize;
+    while idx < bm_items.len() {
+        let local_x = (12u32).saturating_add((idx as u32).saturating_mul(bm_item_w.saturating_add(8)));
+        let draw_x = x.saturating_add(mirror.mirror_x(local_x as i32, bm_item_w, w));
+        let _ = ring.try_push(&AsutraGpuCommand::draw_spatial_panel(
+            draw_x,
+            bm_y.saturating_add(3),
+            bm_item_w,
+            18,
+            0xFF16_2033,
+            0xFF33_4155,
+            0,
+            4,
+            235,
+        ));
+        let _ = ring.try_push(&AsutraGpuCommand::draw_text(
+            draw_x.saturating_add(8),
+            bm_y.saturating_add(7),
+            0xFFE2_E8F0,
+            1,
+            bm_items[idx],
+        ));
+        idx += 1;
+    }
+
+    let _ = sys_gpu_submit(ring_cap_handle);
+}
+
+// ============================================================================
+// 5. Private Window, Find in Page, Print, Bookmark Folders/Import,
+//    Unpacked Extension Folder Loader & Session Restore Reader
+// ============================================================================
+
+/// Zero-history, zero-cookie, zero-session-persistence Private Window controller.
+pub struct PrivateWindowState {
+    pub active: bool,
+    pub scratch_cookie_buf: [u8; 64],
+    pub scratch_history_count: u16,
+}
+
+impl PrivateWindowState {
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            scratch_cookie_buf: [0; 64],
+            scratch_history_count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn open(&mut self) {
+        self.active = true;
+        self.scratch_cookie_buf.fill(0);
+        self.scratch_history_count = 0;
+    }
+
+    #[inline]
+    pub fn should_persist_session(&self) -> bool {
+        !self.active
+    }
+
+    #[inline]
+    pub fn close_and_wipe(&mut self) {
+        self.scratch_cookie_buf.fill(0);
+        self.scratch_history_count = 0;
+        self.active = false;
+    }
+}
+
+pub const MAX_FIND_MATCHES: usize = 32;
+
+/// Zero-heap case-insensitive `Find in Page` engine.
+pub struct FindInPageEngine {
+    pub match_offsets: [usize; MAX_FIND_MATCHES],
+    pub match_count: usize,
+    pub active_idx: usize,
+}
+
+impl FindInPageEngine {
+    pub const fn new() -> Self {
+        Self {
+            match_offsets: [0; MAX_FIND_MATCHES],
+            match_count: 0,
+            active_idx: 0,
+        }
+    }
+
+    pub fn find_all(&mut self, haystack: &[u8], needle: &[u8]) -> usize {
+        self.match_count = 0;
+        self.active_idx = 0;
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return 0;
+        }
+        let limit = haystack.len().saturating_sub(needle.len());
+        let mut i = 0usize;
+        while i <= limit && self.match_count < MAX_FIND_MATCHES {
+            let mut matched = true;
+            let mut j = 0usize;
+            while j < needle.len() {
+                if haystack[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                self.match_offsets[self.match_count] = i;
+                self.match_count += 1;
+                i = i.saturating_add(needle.len());
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        self.match_count
+    }
+
+    pub fn next_match(&mut self) -> Option<usize> {
+        if self.match_count == 0 {
+            return None;
+        }
+        let off = self.match_offsets[self.active_idx];
+        self.active_idx = (self.active_idx + 1) % self.match_count;
+        Some(off)
+    }
+
+    pub fn prev_match(&mut self) -> Option<usize> {
+        if self.match_count == 0 {
+            return None;
+        }
+        if self.active_idx == 0 {
+            self.active_idx = self.match_count - 1;
+        } else {
+            self.active_idx -= 1;
+        }
+        Some(self.match_offsets[self.active_idx])
+    }
+}
+
+/// Zero-heap Print pagination and scoped `abantofs.adm` print job exporter.
+pub struct PrintPageHook {
+    pub output_uri: &'static [u8],
+}
+
+impl PrintPageHook {
+    pub const fn new() -> Self {
+        Self {
+            output_uri: b"abanto://users/appdata/firefox/print_job.html",
+        }
+    }
+
+    #[inline]
+    pub fn estimate_pages(&self, content_height_px: u32, page_height_px: u32) -> u32 {
+        if page_height_px == 0 {
+            return 1;
+        }
+        content_height_px.saturating_add(page_height_px.saturating_sub(1)) / page_height_px
+    }
+
+    pub fn export_print_job(
+        &self,
+        fs_cap_handle: u64,
+        html_snapshot: &[u8],
+    ) -> Result<u32, &'static [u8]> {
+        crate::downloads::write_download_chunk_abantofs(
+            fs_cap_handle,
+            self.output_uri,
+            html_snapshot,
+            0,
+        )
+    }
+}
+
+pub const MAX_BOOKMARK_FOLDERS: usize = 8;
+
+#[derive(Copy, Clone)]
+pub struct BookmarkFolder {
+    pub id: u8,
+    pub name: [u8; 24],
+    pub name_len: u8,
+    pub active: bool,
+}
+
+impl BookmarkFolder {
+    pub const EMPTY: Self = Self {
+        id: 0,
+        name: [0; 24],
+        name_len: 0,
+        active: false,
+    };
+}
+
+pub struct BookmarkFolderTable {
+    pub folders: [BookmarkFolder; MAX_BOOKMARK_FOLDERS],
+    pub count: usize,
+}
+
+impl BookmarkFolderTable {
+    pub const fn new() -> Self {
+        Self {
+            folders: [BookmarkFolder::EMPTY; MAX_BOOKMARK_FOLDERS],
+            count: 0,
+        }
+    }
+
+    pub fn create_folder(&mut self, name: &[u8]) -> Option<u8> {
+        if self.count >= MAX_BOOKMARK_FOLDERS {
+            return None;
+        }
+        let idx = self.count;
+        let mut folder = BookmarkFolder::EMPTY;
+        folder.id = idx as u8;
+        let n = name.len().min(24);
+        folder.name[..n].copy_from_slice(&name[..n]);
+        folder.name_len = n as u8;
+        folder.active = true;
+        self.folders[idx] = folder;
+        self.count += 1;
+        Some(folder.id)
+    }
+}
+
+/// Zero-heap HTML bookmark importer parsing `<A HREF="url">title</A>` entries.
+pub fn import_html_bookmarks(mgr: &mut BookmarkManager, html: &[u8]) -> usize {
+    let href_tag = b"HREF=\"";
+    let close_tag = b"</A>";
+    let mut cursor = 0usize;
+    let mut imported = 0usize;
+
+    while cursor < html.len() && mgr.count < MAX_BOOKMARKS {
+        let rem = &html[cursor..];
+        let Some(href_pos) = crate::browser::find_ascii_ci(rem, href_tag) else {
+            break;
+        };
+        let url_start = cursor.saturating_add(href_pos).saturating_add(href_tag.len());
+        if url_start >= html.len() {
+            break;
+        }
+        let after_url = &html[url_start..];
+        let Some(quote_rel) = after_url.iter().position(|&b| b == b'"') else {
+            break;
+        };
+        let url_slice = &after_url[..quote_rel];
+        let gt_search_start = url_start.saturating_add(quote_rel).saturating_add(1);
+        if gt_search_start >= html.len() {
+            break;
+        }
+        let after_quote = &html[gt_search_start..];
+        let Some(gt_rel) = after_quote.iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let title_start = gt_search_start.saturating_add(gt_rel).saturating_add(1);
+        if title_start >= html.len() {
+            break;
+        }
+        let after_gt = &html[title_start..];
+        let Some(end_rel) = crate::browser::find_ascii_ci(after_gt, close_tag) else {
+            break;
+        };
+        let title_slice = &after_gt[..end_rel];
+
+        let slot = mgr.count;
+        let mut item = BookmarkItem::EMPTY;
+        let ulen = url_slice.len().min(64);
+        let tlen = title_slice.len().min(32);
+        item.url[..ulen].copy_from_slice(&url_slice[..ulen]);
+        item.url_len = ulen as u8;
+        item.title[..tlen].copy_from_slice(&title_slice[..tlen]);
+        item.title_len = tlen as u8;
+        item.order_idx = slot as u8;
+        mgr.items[slot] = item;
+        mgr.count += 1;
+        imported += 1;
+
+        cursor = title_start.saturating_add(end_rel).saturating_add(close_tag.len());
+    }
+    imported
+}
+
+/// Loads an unpacked extension folder URI (`abanto://` or `usb0://`) into `ExtensionManager`.
+pub fn install_extension_folder(
+    mgr: &mut ExtensionManager,
+    folder_uri: &[u8],
+) -> Result<usize, &'static [u8]> {
+    if !folder_uri.starts_with(b"abanto://") && !folder_uri.starts_with(b"usb0://") {
+        return Err(b"Invalid extension folder URI scheme");
+    }
+    if mgr.count >= MAX_EXTENSIONS {
+        return Err(b"Extension slots full");
+    }
+    let slot = mgr.count;
+    let mut ext = BrowserExtension::EMPTY;
+    let n = folder_uri.len().min(32);
+    ext.name[..n].copy_from_slice(&folder_uri[..n]);
+    ext.name_len = n as u8;
+    ext.enabled = true;
+    ext.is_crx = false;
+    mgr.extensions[slot] = ext;
+    mgr.count += 1;
+    Ok(slot)
+}
+
+/// Restores saved session bytes from `abantofs.adm` via `VfsOpKind::Cat`.
+pub fn restore_session_abantofs(
+    fs_cap_handle: u64,
+    session_uri: &[u8],
+    out_buf: &mut [u8],
+) -> Result<usize, &'static [u8]> {
+    let mut req = match abanto_abi::module_lifecycle::VfsOpRequest::try_new(
+        abanto_abi::module_lifecycle::VfsOpKind::Cat,
+        session_uri,
+        b"",
+    ) {
+        Ok(r) => r,
+        Err(_) => return Err(b"Invalid session URI"),
+    };
+    req.data_ptr = out_buf.as_mut_ptr() as u64;
+    req.data_cap = out_buf.len().min(u32::MAX as usize) as u32;
+    let ret = abanto_abi::syscall::sys_vfs_dispatch(fs_cap_handle, &mut req);
+    if ret < 0 || req.status_code < 0 {
+        return Err(b"abantofs.adm session restore failed");
+    }
+    Ok((req.bytes_transferred as usize).min(out_buf.len()))
+}
+
 
