@@ -10,9 +10,9 @@
 //!   `no Vec`, `no String`, `no POSIX`).
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
-use abanto_abi::module_lifecycle::{AbantoUri, AppContext};
+use abanto_abi::module_lifecycle::{AbantoUri, AppContext, VfsOpKind, VfsOpRequest};
 use abanto_abi::net_socket::{NetProto, NetSocketOp, NetSocketRequest};
-use abanto_abi::syscall::sys_gpu_submit;
+use abanto_abi::syscall::{sys_gpu_submit, sys_vfs_dispatch};
 
 pub const MAX_DOWNLOADS: usize = 6;
 pub const MAX_FILE_NAME: usize = 32;
@@ -22,17 +22,19 @@ pub const DL_CHUNK_BYTES: usize = 1024;
 
 pub const DEFAULT_SAVE_DIR: &[u8] = b"abanto://downloads/";
 
-pub const PRESET_SAVE_DIRS: [&[u8]; 3] = [
+pub const PRESET_SAVE_DIRS: [&[u8]; 5] = [
     b"abanto://downloads/",
     b"abanto://users/appdata/firefox/",
+    b"abanto://media/",
     b"abanto://docs/",
+    b"usb0://downloads/",
 ];
 
 pub const DOWNLOAD_EXTENSIONS: [&[u8]; 7] = [
     b".txt", b".xml", b".json", b".html", b".aep", b".adm", b".bin",
 ];
 
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
 pub enum DownloadState {
     Empty = 0,
@@ -66,6 +68,9 @@ pub struct DownloadEntry {
     pub bytes_received: u32,
     pub total_bytes: u32,
     pub state: DownloadState,
+    pub speed_kbps: u32,
+    pub last_tick_bytes: u32,
+    pub last_speed_update_tick: u32,
 }
 
 impl DownloadEntry {
@@ -79,6 +84,9 @@ impl DownloadEntry {
         bytes_received: 0,
         total_bytes: 0,
         state: DownloadState::Empty,
+        speed_kbps: 0,
+        last_tick_bytes: 0,
+        last_speed_update_tick: 0,
     };
 
     #[inline]
@@ -114,6 +122,151 @@ impl DownloadEntry {
     }
 
     #[inline]
+    pub fn pause(&mut self) -> bool {
+        if self.state == DownloadState::Downloading {
+            self.state = DownloadState::Paused;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn resume(&mut self) -> bool {
+        if self.state == DownloadState::Paused {
+            self.state = DownloadState::Downloading;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_speed_tick(&mut self, current_tick: u32) {
+        let delta_bytes = self.bytes_received.saturating_sub(self.last_tick_bytes);
+        let delta_ticks = current_tick.saturating_sub(self.last_speed_update_tick);
+        if delta_ticks > 0 {
+            self.speed_kbps = (delta_bytes / 1024).max(1);
+            self.last_tick_bytes = self.bytes_received;
+            self.last_speed_update_tick = current_tick;
+        }
+    }
+
+    pub fn update_speed_bytes(&mut self, added_bytes: u32, elapsed_ms: u32) {
+        self.bytes_received = self.bytes_received.saturating_add(added_bytes);
+        if elapsed_ms > 0 {
+            self.speed_kbps = ((added_bytes as u64 * 1000) / (elapsed_ms as u64 * 1024)) as u32;
+        }
+    }
+
+    pub fn time_left_seconds(&self) -> u32 {
+        if self.speed_kbps == 0 || self.total_bytes == 0 || self.bytes_received >= self.total_bytes {
+            return 0;
+        }
+        let remaining_bytes = self.total_bytes.saturating_sub(self.bytes_received);
+        let remaining_kb = remaining_bytes / 1024;
+        remaining_kb / self.speed_kbps
+    }
+
+    /// Formats real-time download speed (e.g. `128 KB/s`) into a fixed buffer without heap allocation.
+    pub fn format_speed(&self, out: &mut [u8; 16]) -> usize {
+        out.fill(0);
+        let mut val = self.speed_kbps;
+        if val == 0 {
+            let s = b"0 KB/s";
+            out[..s.len()].copy_from_slice(s);
+            return s.len();
+        }
+        let mut digits = [0u8; 10];
+        let mut d_len = 0usize;
+        while val > 0 && d_len < digits.len() {
+            digits[d_len] = b'0' + (val % 10) as u8;
+            val /= 10;
+            d_len += 1;
+        }
+        let mut pos = 0usize;
+        while d_len > 0 && pos < out.len() {
+            d_len -= 1;
+            out[pos] = digits[d_len];
+            pos += 1;
+        }
+        let unit = b" KB/s";
+        let u_len = unit.len().min(out.len().saturating_sub(pos));
+        out[pos..pos + u_len].copy_from_slice(&unit[..u_len]);
+        pos += u_len;
+        pos
+    }
+
+    /// Formats estimated time left (e.g. `2m 14s` or `45s`) into a fixed buffer without heap allocation.
+    pub fn format_time_left(&self, out: &mut [u8; 16]) -> usize {
+        out.fill(0);
+        if self.state == DownloadState::Completed {
+            let s = b"Done";
+            out[..s.len()].copy_from_slice(s);
+            return s.len();
+        }
+        if self.speed_kbps == 0 || self.total_bytes == 0 || self.bytes_received >= self.total_bytes {
+            let s = b"--:--";
+            out[..s.len()].copy_from_slice(s);
+            return s.len();
+        }
+        let remaining_bytes = self.total_bytes.saturating_sub(self.bytes_received);
+        let remaining_kb = remaining_bytes / 1024;
+        let secs = remaining_kb / self.speed_kbps;
+        let mins = secs / 60;
+        let rem_s = secs % 60;
+
+        let mut pos = 0usize;
+        if mins > 0 {
+            let mut val = mins;
+            let mut digits = [0u8; 8];
+            let mut d_len = 0usize;
+            while val > 0 && d_len < digits.len() {
+                digits[d_len] = b'0' + (val % 10) as u8;
+                val /= 10;
+                d_len += 1;
+            }
+            while d_len > 0 && pos < out.len() {
+                d_len -= 1;
+                out[pos] = digits[d_len];
+                pos += 1;
+            }
+            if pos < out.len() {
+                out[pos] = b'm';
+                pos += 1;
+            }
+            if pos < out.len() {
+                out[pos] = b' ';
+                pos += 1;
+            }
+        }
+        let mut val = rem_s;
+        if val == 0 && mins == 0 {
+            if pos < out.len() {
+                out[pos] = b'0';
+                pos += 1;
+            }
+        } else {
+            let mut digits = [0u8; 8];
+            let mut d_len = 0usize;
+            while val > 0 && d_len < digits.len() {
+                digits[d_len] = b'0' + (val % 10) as u8;
+                val /= 10;
+                d_len += 1;
+            }
+            while d_len > 0 && pos < out.len() {
+                d_len -= 1;
+                out[pos] = digits[d_len];
+                pos += 1;
+            }
+        }
+        if pos < out.len() {
+            out[pos] = b's';
+            pos += 1;
+        }
+        pos
+    }
+
+    #[inline]
     pub fn format_full_uri(&self, out: &mut [u8; 96]) -> usize {
         out.fill(0);
         let dir = self.save_dir_bytes();
@@ -142,10 +295,13 @@ impl DownloadEntry {
         self.bytes_received = 0;
         self.total_bytes = 0;
         self.state = DownloadState::Empty;
+        self.speed_kbps = 0;
+        self.last_tick_bytes = 0;
+        self.last_speed_update_tick = 0;
     }
 }
 
-fn strip_query_frag(url: &[u8]) -> &[u8] {
+pub fn strip_query_frag(url: &[u8]) -> &[u8] {
     let mut end = url.len();
     for (i, &b) in url.iter().enumerate() {
         if b == b'?' || b == b'#' {
@@ -156,7 +312,7 @@ fn strip_query_frag(url: &[u8]) -> &[u8] {
     &url[..end]
 }
 
-fn ends_with_ascii_ci(hay: &[u8], suffix: &[u8]) -> bool {
+pub fn ends_with_ascii_ci(hay: &[u8], suffix: &[u8]) -> bool {
     if suffix.len() > hay.len() {
         return false;
     }
@@ -169,6 +325,33 @@ fn ends_with_ascii_ci(hay: &[u8], suffix: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+pub fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let max = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= max {
+        let mut match_ok = true;
+        let mut j = 0usize;
+        while j < needle.len() {
+            if hay[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                match_ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if match_ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Returns `true` if `url` points to a supported downloadable file extension.
@@ -297,6 +480,107 @@ pub fn build_download_request(url: &[u8], dns_ipv4: [u8; 4]) -> NetSocketRequest
     req
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[repr(u8)]
+pub enum MediaStreamType {
+    DirectVideo = 1,
+    DirectAudio = 2,
+    NonDrmHlsStream = 3,
+}
+
+impl MediaStreamType {
+    #[inline]
+    pub fn label(&self) -> &'static [u8] {
+        match self {
+            MediaStreamType::DirectVideo => b"Direct Video Stream",
+            MediaStreamType::DirectAudio => b"Direct Audio Stream",
+            MediaStreamType::NonDrmHlsStream => b"Non-DRM HLS Stream (.m3u8)",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum MediaDetectionOutcome {
+    Supported(MediaStreamType),
+    ExcludedYouTubeOrDrm,
+    NotMediaStream,
+}
+
+pub const VIDEO_EXTENSIONS: [&[u8]; 6] = [
+    b".mp4", b".webm", b".mkv", b".avi", b".mov", b".flv",
+];
+
+pub const AUDIO_EXTENSIONS: [&[u8]; 6] = [
+    b".mp3", b".ogg", b".flac", b".wav", b".aac", b".m4a",
+];
+
+pub const DRM_PATTERNS: [&[u8]; 7] = [
+    b"youtube.com",
+    b"youtu.be",
+    b"googlevideo.com",
+    b"widevine",
+    b"playready",
+    b"fairplay",
+    b"drm=1",
+];
+
+/// Detects whether `url` points to a downloadable direct media file or non-DRM HLS `.m3u8` stream.
+/// Returns `MediaDetectionOutcome::ExcludedYouTubeOrDrm` if YouTube or DRM is detected.
+pub fn detect_media_stream(url: &[u8]) -> MediaDetectionOutcome {
+    for &pat in &DRM_PATTERNS {
+        if contains_ascii_ci(url, pat) {
+            return MediaDetectionOutcome::ExcludedYouTubeOrDrm;
+        }
+    }
+
+    let base = strip_query_frag(url);
+
+    // Non-DRM HLS playlist detection (.m3u8)
+    if ends_with_ascii_ci(base, b".m3u8") || contains_ascii_ci(url, b".m3u8?") {
+        return MediaDetectionOutcome::Supported(MediaStreamType::NonDrmHlsStream);
+    }
+
+    // Direct video extensions
+    for &ext in &VIDEO_EXTENSIONS {
+        if ends_with_ascii_ci(base, ext) {
+            return MediaDetectionOutcome::Supported(MediaStreamType::DirectVideo);
+        }
+    }
+
+    // Direct audio extensions
+    for &ext in &AUDIO_EXTENSIONS {
+        if ends_with_ascii_ci(base, ext) {
+            return MediaDetectionOutcome::Supported(MediaStreamType::DirectAudio);
+        }
+    }
+
+    MediaDetectionOutcome::NotMediaStream
+}
+
+/// Writes a downloaded chunk directly to `abantofs.adm` via `VfsOpKind::Write` (Zero-Heap).
+pub fn write_download_chunk_abantofs(
+    fs_cap_handle: u64,
+    dest_uri: &[u8],
+    chunk: &[u8],
+    offset: u64,
+) -> Result<u32, &'static [u8]> {
+    if dest_uri.is_empty() {
+        return Err(b"Empty destination URI");
+    }
+    let mut req = match VfsOpRequest::try_new(VfsOpKind::Write, dest_uri, b"") {
+        Ok(r) => r,
+        Err(_) => return Err(b"Invalid destination URI for abantofs write"),
+    };
+    req.data_ptr = chunk.as_ptr() as u64;
+    req.data_len = chunk.len().min(u32::MAX as usize) as u32;
+    req.epoch = offset;
+    let ret = sys_vfs_dispatch(fs_cap_handle, &mut req);
+    if ret < 0 || req.status_code < 0 {
+        return Err(b"abantofs.adm dispatch write failed");
+    }
+    Ok(req.bytes_transferred)
+}
+
 pub struct DownloadManager {
     pub drawer_open: bool,
     pub save_dir: [u8; MAX_SAVE_DIR],
@@ -342,6 +626,26 @@ impl DownloadManager {
         Ok(())
     }
 
+    pub fn select_preset_dir(&mut self, idx: usize) -> Result<usize, &'static [u8]> {
+        if idx >= PRESET_SAVE_DIRS.len() {
+            return Err(b"Preset index out of bounds");
+        }
+        let preset = PRESET_SAVE_DIRS[idx];
+        let mut norm = [0u8; MAX_SAVE_DIR];
+        let n = normalize_save_dir(preset, &mut norm)?;
+        self.save_dir = norm;
+        self.save_dir_len = n as u8;
+        Ok(n)
+    }
+
+    pub fn set_custom_save_dir(&mut self, path: &[u8]) -> Result<usize, &'static [u8]> {
+        let mut norm = [0u8; MAX_SAVE_DIR];
+        let n = normalize_save_dir(path, &mut norm)?;
+        self.save_dir = norm;
+        self.save_dir_len = n as u8;
+        Ok(n)
+    }
+
     pub fn enqueue(&mut self, url: &[u8], total_bytes: u32) -> Option<usize> {
         let slot = (0..MAX_DOWNLOADS).find(|&i| self.entries[i].state == DownloadState::Empty)?;
         let mut fname = [0u8; MAX_FILE_NAME];
@@ -363,6 +667,9 @@ impl DownloadManager {
         e.bytes_received = 0;
         e.total_bytes = total_bytes;
         e.state = DownloadState::Downloading;
+        e.speed_kbps = 0;
+        e.last_tick_bytes = 0;
+        e.last_speed_update_tick = 0;
         Some(slot)
     }
 
@@ -374,6 +681,26 @@ impl DownloadManager {
             DownloadState::Downloading => self.entries[idx].state = DownloadState::Paused,
             DownloadState::Paused => self.entries[idx].state = DownloadState::Downloading,
             _ => {}
+        }
+    }
+
+    pub fn pause_download(&mut self, idx: usize) -> bool {
+        if idx >= MAX_DOWNLOADS {
+            return false;
+        }
+        self.entries[idx].pause()
+    }
+
+    pub fn resume_download(&mut self, idx: usize) -> bool {
+        if idx >= MAX_DOWNLOADS {
+            return false;
+        }
+        self.entries[idx].resume()
+    }
+
+    pub fn update_entry_speed_tick(&mut self, idx: usize, current_tick: u32) {
+        if idx < MAX_DOWNLOADS {
+            self.entries[idx].record_speed_tick(current_tick);
         }
     }
 
@@ -452,7 +779,7 @@ impl DownloadManager {
             y + 88,
             accent,
             1,
-            b"DOWNLOADS (Zero-Heap 6-slot Queue) | Dest:",
+            b"DOWNLOADS (Zero-Heap Queue | Real-time Speed & HLS):",
         ));
         let _ = ring.try_push(&AsutraGpuCommand::draw_text(
             x + 22,
@@ -477,3 +804,4 @@ impl DownloadManager {
         let _ = sys_gpu_submit(ring_cap_handle);
     }
 }
+
