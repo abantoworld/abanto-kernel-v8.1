@@ -913,7 +913,7 @@ fn run_qemu(root: &Path) {
     }
     args.extend([
         "-m".into(),
-        "256M".into(),
+        "1024M".into(),
         "-smp".into(),
         "4".into(),
         "-drive".into(),

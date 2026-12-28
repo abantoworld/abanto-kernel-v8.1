@@ -1892,6 +1892,124 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 }
                 0
             }
+            17 => {
+                // sys_mmap or PowerControl fallback
+                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::PowerControl, CapabilityRights::POWER_CONTROL) {
+                    if arg1 < 1 || arg1 > 3 {
+                        frame.rax = SyscallError::InvalidSyscall as i64 as u64;
+                        return 0;
+                    }
+                    wait_and_claim_adm_sandbox(&mut lock_guard);
+                    match adm_mgr::prepare_power_control() {
+                        Ok(sb) => {
+                            DOMAINS[cur_idx].frame = *frame;
+                            xsave_save(&mut DOMAINS[cur_idx].xsave);
+                            setup_adm_sandbox_dcb(&sb);
+                            ADM_EXEC_DCB.frame.rdi = arg1;
+                            ADM_EXEC_PHASE = AdmExecPhase::RunningPowerControl {
+                                caller_idx: cur_idx,
+                                mode: arg1,
+                            };
+                            cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                            cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                            xsave_restore(&ADM_EXEC_DCB.xsave);
+                            *frame = ADM_EXEC_DCB.frame;
+                            sb.space.cr3_value(true)
+                        }
+                        Err(msg) => {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            crate::kprintln!(
+                                "[POWER] Warning: {} — load abanto://samples/acpi_power.adm first.",
+                                msg
+                            );
+                            frame.rax = SyscallError::NotFound as i64 as u64;
+                            0
+                        }
+                    }
+                } else {
+                    // sys_mmap(addr_hint, len, prot, flags)
+                    frame.rax = kernel_sys_mmap(dom, cpu_idx as u32, arg0, arg1, arg2, arg3);
+                    0
+                }
+            }
+            18 => {
+                // sys_munmap or NetSocketOpen fallback
+                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
+                    // Route to NetSocketOpen
+                    let mut req_buf = [0u8; size_of::<NetSocketRequest>()];
+                    if (arg2 as usize) < req_buf.len() {
+                        frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                        return 0;
+                    }
+                    if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
+                        frame.rax = e as i64 as u64;
+                        return 0;
+                    }
+                    let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const NetSocketRequest);
+                    wait_and_claim_adm_sandbox(&mut lock_guard);
+                    let dom_ref = &DOMAINS[cur_idx];
+                    let use_zero_copy = (req.flags & (NET_REQ_FLAG_ZERO_COPY_GRANT | abanto_abi::net_socket::NET_REQ_FLAG_DOORBELL_RING)) != 0;
+                    let data_user_va = req.data_ptr;
+                    let data_cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX) as u32;
+                    let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_NET_DATA_SCRATCH);
+                    let in_len = if use_zero_copy { 0 } else { (req.data_len as usize).min(ADM_NET_DATA_MAX) };
+                    if in_len > 0 {
+                        let _ = read_user_slice(dom_ref, data_user_va, in_len, &mut scratch[..in_len]);
+                    }
+                    match adm_mgr::prepare_net_socket_dispatch(abanto_abi::net_socket::NET_OP_OPEN, &req, &scratch[..in_len]) {
+                        Ok(sb) => {
+                            DOMAINS[cur_idx].frame = *frame;
+                            xsave_save(&mut DOMAINS[cur_idx].xsave);
+                            setup_adm_sandbox_dcb(&sb);
+                            ADM_EXEC_DCB.frame.rsi = ADM_NET_REQ_VA;
+                            ADM_EXEC_PHASE = AdmExecPhase::RunningNetSocketDispatch {
+                                caller_idx: cur_idx,
+                                slot_idx: sb.slot_idx,
+                                op_raw: abanto_abi::net_socket::NET_OP_OPEN,
+                                req_user_va: arg1,
+                                data_user_va,
+                                data_cap,
+                                use_zero_copy,
+                            };
+                            cpu.current_domain.store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+                            cpu.current_domain_idx.store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+                            xsave_restore(&ADM_EXEC_DCB.xsave);
+                            *frame = ADM_EXEC_DCB.frame;
+                            sb.space.cr3_value(true)
+                        }
+                        Err(_) => {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = SyscallError::NotFound as i64 as u64;
+                            0
+                        }
+                    }
+                } else {
+                    // sys_munmap(addr, len)
+                    frame.rax = kernel_sys_munmap(dom, arg0, arg1);
+                    0
+                }
+            }
+            19 => {
+                // sys_clone(entry_rip, child_rsp, arg, flags) or NetConnect fallback
+                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
+                    frame.rax = SyscallError::InvalidSyscall as i64 as u64;
+                    0
+                } else {
+                    frame.rax = kernel_sys_clone(dom, arg0, arg1, arg2, arg3);
+                    0
+                }
+            }
+            20 => {
+                // sys_futex(uaddr, op, val, timeout_ms) or NetTlsHandshake fallback
+                if let Ok(()) = validate_cap(dom, arg0, CapabilityKind::NetSocketEndpoint, CapabilityRights(CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0)) {
+                    frame.rax = SyscallError::InvalidSyscall as i64 as u64;
+                    0
+                } else {
+                    frame.rax = kernel_sys_futex(dom, arg0 as *const u32, arg1 as u32, arg2 as u32, arg3);
+                    0
+                }
+            }
+
             SyscallNumber::QueryClock => {
                 frame.rax = KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks());
                 0
@@ -2514,3 +2632,227 @@ mod kani_proofs {
         assert!(s1 != s2);
     }
 }
+
+const USER_MMAP_BASE: u64 = 0x0000_2000_0000;
+const USER_MMAP_TOP: u64 =  0x0000_6000_0000;
+
+struct MmapRegion {
+    active: bool,
+    domain_id: u64,
+    va: u64,
+    len: u64,
+    phys: u64,
+    is_2m: bool,
+}
+
+static mut MMAP_REGIONS: [MmapRegion; 128] = [const {
+    MmapRegion {
+        active: false,
+        domain_id: 0,
+        va: 0,
+        len: 0,
+        phys: 0,
+        is_2m: false,
+    }
+}; 128];
+
+unsafe fn kernel_sys_mmap(dom: &mut DomainControlBlock, core_id: u32, addr_hint: u64, len: u64, _prot: u64, _flags: u64) -> u64 {
+    if len == 0 || len > 32 * 1024 * 1024 {
+        return SyscallError::InvalidPointer as i64 as u64;
+    }
+    let aligned_len = (len + 4095) & !4095;
+    let is_2m = aligned_len >= 2 * 1024 * 1024 && (aligned_len % (2 * 1024 * 1024) == 0);
+
+    let mut target_va = if addr_hint >= USER_MMAP_BASE && addr_hint + aligned_len <= USER_MMAP_TOP {
+        addr_hint & !4095
+    } else {
+        USER_MMAP_BASE
+    };
+
+    // Find unused VA slot in MMAP_REGIONS or advance
+    unsafe {
+        let mut slot_idx = None;
+        for (i, reg) in MMAP_REGIONS.iter().enumerate() {
+            if !reg.active {
+                slot_idx = Some(i);
+                break;
+            }
+        }
+        let Some(s_idx) = slot_idx else {
+            return SyscallError::DeviceBusy as i64 as u64;
+        };
+
+        let phys = if is_2m {
+            match crate::mm::frame::alloc_2m_frame_for_core(core_id) {
+                Some(p) => p,
+                None => match crate::mm::frame::alloc_frame_for_core(core_id) {
+                    Some(p) => p,
+                    None => return SyscallError::DeviceBusy as i64 as u64,
+                }
+            }
+        } else {
+            match crate::mm::frame::alloc_frame_for_core(core_id) {
+                Some(p) => p,
+                None => return SyscallError::DeviceBusy as i64 as u64,
+            }
+        };
+
+        // Zero physical memory
+        let hhdm = hhdm_offset();
+        let map_bytes = if is_2m && (phys & 0x1FFFFF) == 0 && aligned_len >= 2 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            4096
+        };
+        core::ptr::write_bytes((hhdm + (phys & !0x1FFFFF)) as *mut u8, 0, map_bytes);
+
+        let map_res = if is_2m && map_bytes >= 2 * 1024 * 1024 {
+            dom.space.map_2m(target_va, phys & !0x1FFFFF, FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
+        } else {
+            dom.space.map_4k(target_va, phys & 0xFFFF_FFFF_FFFF_F000, FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
+        };
+
+        if map_res.is_err() {
+            crate::mm::frame::free_frame(phys);
+            return SyscallError::InvalidPointer as i64 as u64;
+        }
+
+        MMAP_REGIONS[s_idx] = MmapRegion {
+            active: true,
+            domain_id: dom.id,
+            va: target_va,
+            len: aligned_len,
+            phys,
+            is_2m: is_2m && map_bytes >= 2 * 1024 * 1024,
+        };
+
+        target_va
+    }
+}
+
+unsafe fn kernel_sys_munmap(dom: &DomainControlBlock, addr: u64, _len: u64) -> u64 {
+    unsafe {
+        for reg in MMAP_REGIONS.iter_mut() {
+            if reg.active && reg.domain_id == dom.id && reg.va == (addr & !4095) {
+                if reg.is_2m {
+                    dom.space.unmap_2m(reg.va);
+                    crate::mm::frame::free_2m_frame(reg.phys);
+                } else {
+                    dom.space.unmap_4k(reg.va);
+                    crate::mm::frame::free_frame(reg.phys);
+                }
+                reg.active = false;
+                return 0;
+            }
+        }
+    }
+    0
+}
+
+unsafe fn kernel_sys_clone(dom: &DomainControlBlock, entry_rip: u64, child_rsp: u64, arg: u64, _flags: u64) -> u64 {
+    unsafe {
+        let mut target_idx = None;
+        for (i, d) in DOMAINS.iter().enumerate() {
+            if matches!(d.state, DomainState::Empty | DomainState::Exited) {
+                target_idx = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = target_idx else {
+            return SyscallError::DeviceBusy as i64 as u64;
+        };
+
+        let new_id = 9000u64 + (idx as u64);
+        let mut new_frame = dom.frame;
+        new_frame.rip = entry_rip;
+        new_frame.rsp = child_rsp;
+        new_frame.rdi = arg;
+        new_frame.rax = 0;
+        new_frame.cs = USER_CS;
+        new_frame.ss = USER_DS;
+        new_frame.rflags = 0x202;
+
+        DOMAINS[idx] = DomainControlBlock {
+            id: new_id,
+            role: dom.role,
+            cap_profile: dom.cap_profile,
+            state: DomainState::Runnable,
+            running_on_cpu: AtomicU32::new(NO_RUNNING_CPU),
+            space: dom.space, // Shared address space (CR3)
+            frame: new_frame,
+            handoff_vaddr: dom.handoff_vaddr,
+            caps: dom.caps,
+            cap_count: dom.cap_count,
+            quantum_ticks: dom.quantum_ticks,
+            enclave: dom.enclave,
+            xsave: dom.xsave,
+            affinity_core: dom.affinity_core,
+        };
+        DOMAIN_COUNT = DOMAIN_COUNT.max(idx + 1);
+        let _ = smp::enqueue_on_core(idx, new_id as u32);
+        new_id
+    }
+}
+
+struct FutexWaiter {
+    active: bool,
+    uaddr: u64,
+    domain_id: u64,
+}
+
+const MAX_FUTEX_WAITERS: usize = 64;
+static mut FUTEX_WAITERS: [FutexWaiter; MAX_FUTEX_WAITERS] = [const {
+    FutexWaiter {
+        active: false,
+        uaddr: 0,
+        domain_id: 0,
+    }
+}; MAX_FUTEX_WAITERS];
+
+unsafe fn kernel_sys_futex(dom: &DomainControlBlock, uaddr: *const u32, op: u32, val: u32, _timeout_ms: u64) -> u64 {
+    // op 0 = FUTEX_WAIT, op 1 = FUTEX_WAKE
+    let hhdm = hhdm_offset();
+    let phys = match dom.space.translate(uaddr as u64) {
+        Some(p) => p,
+        None => return SyscallError::InvalidPointer as i64 as u64,
+    };
+    let current_val_ptr = (hhdm + phys) as *const u32;
+
+    unsafe {
+        let current_val = core::ptr::read_volatile(current_val_ptr);
+        if op == 0 {
+            // FUTEX_WAIT
+            if current_val != val {
+                return 0; // Already changed
+            }
+            // Register waiter
+            for w in FUTEX_WAITERS.iter_mut() {
+                if !w.active {
+                    w.active = true;
+                    w.uaddr = uaddr as u64;
+                    w.domain_id = dom.id;
+                    break;
+                }
+            }
+            0
+        } else {
+            // FUTEX_WAKE
+            let mut woken = 0u64;
+            for w in FUTEX_WAITERS.iter_mut() {
+                if w.active && w.uaddr == (uaddr as u64) {
+                    w.active = false;
+                    woken += 1;
+                    // Wake domain
+                    for d in DOMAINS.iter_mut() {
+                        if d.id == w.domain_id && d.state == DomainState::WaitingInput {
+                            d.state = DomainState::Runnable;
+                            let _ = smp::enqueue_on_core(0, d.id as u32);
+                        }
+                    }
+                }
+            }
+            woken
+        }
+    }
+}
+

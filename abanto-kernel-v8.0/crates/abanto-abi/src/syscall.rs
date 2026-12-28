@@ -679,3 +679,83 @@ pub fn sys_exit(code: u64) -> ! {
         }
     }
 }
+
+pub const SYS_MMAP: u64 = 17;
+pub const SYS_MUNMAP: u64 = 18;
+pub const SYS_CLONE: u64 = 19;
+pub const SYS_FUTEX: u64 = 20;
+
+/// # Safety
+/// Caller must ensure pointer arguments point to valid user-space virtual memory.
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[inline(always)]
+pub unsafe fn syscall4_raw(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> isize {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") num => ret,
+            in("rdi") arg0,
+            in("rsi") arg1,
+            in("rdx") arg2,
+            in("r10") arg3,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret as isize
+}
+
+#[inline(always)]
+pub fn sys_mmap(addr_hint: u64, len: u64, prot: u64, flags: u64) -> isize {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall4_raw(SYS_MMAP, addr_hint, len, prot, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (addr_hint, len, prot, flags);
+        -1
+    }
+}
+
+#[inline(always)]
+pub fn sys_munmap(addr: u64, len: u64) -> isize {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall4_raw(SYS_MUNMAP, addr, len, 0, 0)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (addr, len);
+        -1
+    }
+}
+
+#[inline(always)]
+pub fn sys_clone(entry_rip: u64, child_rsp: u64, arg: u64, flags: u64) -> isize {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall4_raw(SYS_CLONE, entry_rip, child_rsp, arg, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (entry_rip, child_rsp, arg, flags);
+        -1
+    }
+}
+
+#[inline(always)]
+pub fn sys_futex(uaddr: *const u32, op: u32, val: u32, timeout_ms: u64) -> isize {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall4_raw(SYS_FUTEX, uaddr as u64, op as u64, val as u64, timeout_ms)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (uaddr, op, val, timeout_ms);
+        -1
+    }
+}
+
