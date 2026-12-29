@@ -789,6 +789,36 @@ fn run_build(root: &Path, opts: &BuildOptions) {
 
     let (mbr_code, stage2_bin) = extract_bios_segments(&bios_elf);
     let img_path = build_dir.join("abanto.img");
+    let catalog_path = build_dir.join("abanto-catalog.bin");
+    let external_assets = load_optional_external_assets(&build_dir);
+
+    let mut catalog_entries: Vec<(&str, u8, &[u8])> = vec![
+        ("abanto://samples/audio.adm", 1, &adm_v1_bytes),
+        ("abanto://samples/audio_v2.adm", 1, &adm_v2_bytes),
+        ("abanto://samples/videoplayer.aep", 2, &aep_video_bytes),
+        ("abanto://samples/firefox.aep", 2, &aep_firefox_bytes),
+        ("abanto://samples/abantofs.adm", 1, &adm_abantofs_bytes),
+        ("abanto://samples/ata_ahci.adm", 1, &adm_ata_ahci_bytes),
+        ("abanto://samples/acpi_power.adm", 1, &adm_acpi_power_bytes),
+        ("abanto://samples/netstack.adm", 1, &adm_netstack_bytes),
+        ("abanto://samples/ps2_mouse.adm", 1, &adm_ps2_mouse_bytes),
+        ("abanto://samples/usb_xhci_hid.adm", 1, &adm_usb_hid_bytes),
+        ("abanto://samples/hybrid_input.adm", 1, &adm_hybrid_input_bytes),
+        ("abanto://samples/asutra_gpu.adm", 1, &adm_asutra_gpu_bytes),
+        ("abanto://samples/disk_setup.adm", 1, &adm_disk_setup_bytes),
+        ("abanto://samples/chrome.aep", 2, &aep_chrome_bytes),
+        ("abanto://samples/keyboard.aep", 2, &aep_keyboard_bytes),
+        ("abanto://samples/setup.aep", 2, &aep_setup_bytes),
+        ("abanto://samples/ajs.aep", 2, &aep_ajs_bytes),
+        ("abanto://updates/abantofs_v25.adm", 1, &adm_abantofs_v25_bytes),
+    ];
+    for asset in &external_assets {
+        catalog_entries.push((asset.catalog_uri, asset.pkg_kind, asset.bytes.as_slice()));
+    }
+    write_catalog_bundle(&catalog_path, &catalog_entries);
+    let catalog_entry_count = catalog_entries.len();
+    drop(catalog_entries);
+    let catalog_bytes = fs::read(&catalog_path).expect("read abanto-catalog.bin");
 
     assemble_hybrid_disk_image(
         &img_path,
@@ -818,30 +848,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         &aep_keyboard_bytes,
         &aep_setup_bytes,
         &aep_ajs_bytes,
-    );
-
-    write_catalog_bundle(
-        &build_dir.join("abanto-catalog.bin"),
-        &[
-            ("abanto://samples/audio.adm", 1, &adm_v1_bytes),
-            ("abanto://samples/audio_v2.adm", 1, &adm_v2_bytes),
-            ("abanto://samples/videoplayer.aep", 2, &aep_video_bytes),
-            ("abanto://samples/firefox.aep", 2, &aep_firefox_bytes),
-            ("abanto://samples/abantofs.adm", 1, &adm_abantofs_bytes),
-            ("abanto://samples/ata_ahci.adm", 1, &adm_ata_ahci_bytes),
-            ("abanto://samples/acpi_power.adm", 1, &adm_acpi_power_bytes),
-            ("abanto://samples/netstack.adm", 1, &adm_netstack_bytes),
-            ("abanto://samples/ps2_mouse.adm", 1, &adm_ps2_mouse_bytes),
-            ("abanto://samples/usb_xhci_hid.adm", 1, &adm_usb_hid_bytes),
-            ("abanto://samples/hybrid_input.adm", 1, &adm_hybrid_input_bytes),
-            ("abanto://samples/asutra_gpu.adm", 1, &adm_asutra_gpu_bytes),
-            ("abanto://samples/disk_setup.adm", 1, &adm_disk_setup_bytes),
-            ("abanto://samples/chrome.aep", 2, &aep_chrome_bytes),
-            ("abanto://samples/keyboard.aep", 2, &aep_keyboard_bytes),
-            ("abanto://samples/setup.aep", 2, &aep_setup_bytes),
-            ("abanto://samples/ajs.aep", 2, &aep_ajs_bytes),
-            ("abanto://updates/abantofs_v25.adm", 1, &adm_abantofs_v25_bytes),
-        ],
+        &catalog_bytes,
+        &external_assets,
     );
 
     println!(
@@ -914,6 +922,21 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         uefi_bytes.len(),
         opts.disk_size_mb
     );
+    println!(
+        "  - build/abanto-catalog.bin ({} entries, {} bytes)\n  - external release assets packed into ACAT/abanto.img: {}",
+        catalog_entry_count,
+        catalog_bytes.len(),
+        external_assets.len()
+    );
+    for asset in &external_assets {
+        println!(
+            "      * {} -> {} ({} bytes, fnv64={:#018x})",
+            asset.filename,
+            asset.catalog_uri,
+            asset.bytes.len(),
+            read_u64_le(&asset.bytes, 24)
+        );
+    }
 }
 
 fn run_qemu(root: &Path) {
@@ -2004,6 +2027,76 @@ fn pack_aep_legacy_file(
     );
 }
 
+struct OptionalExternalAsset {
+    filename: &'static str,
+    catalog_uri: &'static str,
+    afs_path: &'static str,
+    esp_dir: &'static str,
+    pkg_kind: u8,
+    bytes: Vec<u8>,
+}
+
+/// Loads optional third-party release assets downloaded by CI (e.g. `awe.adm`,
+/// `abanto-browser.aep`, `abanto-youtube.aep`) from `build/external/` or `build/`.
+/// Gracefully skips absent, empty, or invalid-magic files so offline builds remain green.
+fn load_optional_external_assets(build_dir: &Path) -> Vec<OptionalExternalAsset> {
+    let specs: [(&str, &str, &str, &str, u8, &[u8; 4]); 3] = [
+        ("awe.adm", "abanto://samples/awe.adm", "/samples/awe.adm", "samples", 1, b"ADM8"),
+        ("abanto-browser.aep", "abanto://apps/abanto-browser.aep", "/apps/abanto-browser.aep", "apps", 2, b"AEP8"),
+        ("abanto-youtube.aep", "abanto://apps/abanto-youtube.aep", "/apps/abanto-youtube.aep", "apps", 2, b"AEP8"),
+    ];
+    let mut loaded = Vec::new();
+    for (filename, catalog_uri, afs_path, esp_dir, pkg_kind, expected_magic) in specs {
+        let candidates = [
+            build_dir.join("external").join(filename),
+            build_dir.join(filename),
+        ];
+        let mut found_path = None;
+        for cand in &candidates {
+            if cand.is_file() {
+                found_path = Some(cand);
+                break;
+            }
+        }
+        let Some(path) = found_path else {
+            println!("[xtask] Optional release asset {filename} not present (offline/skipped).");
+            continue;
+        };
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[xtask] WARN: Failed to read optional asset {}: {e}; skipping.", path.display());
+                continue;
+            }
+        };
+        if bytes.len() < 32 || &bytes[0..4] != expected_magic {
+            eprintln!(
+                "[xtask] WARN: Optional asset {} failed {} header check ({} bytes); skipping.",
+                path.display(),
+                String::from_utf8_lossy(expected_magic),
+                bytes.len()
+            );
+            continue;
+        }
+        println!(
+            "[xtask] Loaded optional release asset {} -> {} ({} bytes, magic={})",
+            path.display(),
+            catalog_uri,
+            bytes.len(),
+            String::from_utf8_lossy(expected_magic)
+        );
+        loaded.push(OptionalExternalAsset {
+            filename,
+            catalog_uri,
+            afs_path,
+            esp_dir,
+            pkg_kind,
+            bytes,
+        });
+    }
+    loaded
+}
+
 /// Emits a zero-copy offset-indexed `ACAT` v1 catalog bundle (`build/abanto-catalog.bin`)
 /// matching `crates/abanto-os/src/catalog.rs` bit-for-bit with no per-package size cap.
 fn write_catalog_bundle(out_path: &Path, entries: &[(&str, u8, &[u8])]) {
@@ -2902,6 +2995,8 @@ fn assemble_hybrid_disk_image(
     aep_keyboard_bytes: &[u8],
     aep_setup_bytes: &[u8],
     aep_ajs_bytes: &[u8],
+    catalog_bytes: &[u8],
+    external_assets: &[OptionalExternalAsset],
 ) {
     let total_sectors = (disk_size_mb as u64) * 1024 * 1024 / (SECTOR_SIZE as u64);
     let afs24_part_start_lba = AFS24_PART_START_LBA as u64;
@@ -3003,41 +3098,42 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "ABANTO.CFG".into(), sfn_idx: 2, is_dir: false, cluster: cfg_c, size: abanto_cfg_bytes.len() as u32 },
             ],
         );
-        fat.write_dir_entries(
-            boot_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: boot_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "abanto-kernel.akb".into(), sfn_idx: 1, is_dir: false, cluster: akb_c, size: kernel_bytes.len() as u32 },
-                FatDirItem { name: "abanto-os.aos".into(), sfn_idx: 2, is_dir: false, cluster: aos_c, size: os_bytes.len() as u32 },
-                FatDirItem { name: "asutra-gui.aui".into(), sfn_idx: 3, is_dir: false, cluster: aui_c, size: gui_bytes.len() as u32 },
-                FatDirItem { name: "limine.conf".into(), sfn_idx: 4, is_dir: false, cluster: lim_c, size: limine_conf.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            samples_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: samples_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "audio.adm".into(), sfn_idx: 1, is_dir: false, cluster: adm1_c, size: adm_v1_bytes.len() as u32 },
-                FatDirItem { name: "audio_v2.adm".into(), sfn_idx: 2, is_dir: false, cluster: adm2_c, size: adm_v2_bytes.len() as u32 },
-                FatDirItem { name: "videoplayer.aep".into(), sfn_idx: 3, is_dir: false, cluster: vid_c, size: aep_video_bytes.len() as u32 },
-                FatDirItem { name: "firefox.aep".into(), sfn_idx: 4, is_dir: false, cluster: ff_c, size: aep_firefox_bytes.len() as u32 },
-                FatDirItem { name: "abantofs.adm".into(), sfn_idx: 5, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
-                FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 6, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
-                FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 7, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
-                FatDirItem { name: "netstack.adm".into(), sfn_idx: 8, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
-                FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 9, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
-                FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 10, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
-                FatDirItem { name: "chrome.aep".into(), sfn_idx: 11, is_dir: false, cluster: chr_c, size: aep_chrome_bytes.len() as u32 },
-                FatDirItem { name: "keyboard.aep".into(), sfn_idx: 12, is_dir: false, cluster: kb_c, size: aep_keyboard_bytes.len() as u32 },
-                FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 13, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
-                FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 14, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
-                FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 15, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
-                FatDirItem { name: "setup.aep".into(), sfn_idx: 16, is_dir: false, cluster: stp_c, size: aep_setup_bytes.len() as u32 },
-                FatDirItem { name: "ajs.aep".into(), sfn_idx: 17, is_dir: false, cluster: ajs_c, size: aep_ajs_bytes.len() as u32 },
-            ],
-        );
+        let mut boot_items = vec![
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: boot_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "abanto-kernel.akb".into(), sfn_idx: 1, is_dir: false, cluster: akb_c, size: kernel_bytes.len() as u32 },
+            FatDirItem { name: "abanto-os.aos".into(), sfn_idx: 2, is_dir: false, cluster: aos_c, size: os_bytes.len() as u32 },
+            FatDirItem { name: "asutra-gui.aui".into(), sfn_idx: 3, is_dir: false, cluster: aui_c, size: gui_bytes.len() as u32 },
+            FatDirItem { name: "limine.conf".into(), sfn_idx: 4, is_dir: false, cluster: lim_c, size: limine_conf.len() as u32 },
+        ];
+        if !catalog_bytes.is_empty() {
+            let (cat_c, _) = fat.write_file(catalog_bytes);
+            let cat_sz = u32::try_from(catalog_bytes.len()).expect("abanto-catalog.bin exceeds u32");
+            boot_items.push(FatDirItem { name: "abanto-catalog.bin".into(), sfn_idx: 5, is_dir: false, cluster: cat_c, size: cat_sz });
+        }
+        fat.write_dir_entries(boot_c, &boot_items);
+
+        let mut samples_items = vec![
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: samples_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "audio.adm".into(), sfn_idx: 1, is_dir: false, cluster: adm1_c, size: adm_v1_bytes.len() as u32 },
+            FatDirItem { name: "audio_v2.adm".into(), sfn_idx: 2, is_dir: false, cluster: adm2_c, size: adm_v2_bytes.len() as u32 },
+            FatDirItem { name: "videoplayer.aep".into(), sfn_idx: 3, is_dir: false, cluster: vid_c, size: aep_video_bytes.len() as u32 },
+            FatDirItem { name: "firefox.aep".into(), sfn_idx: 4, is_dir: false, cluster: ff_c, size: aep_firefox_bytes.len() as u32 },
+            FatDirItem { name: "abantofs.adm".into(), sfn_idx: 5, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
+            FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 6, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
+            FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 7, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
+            FatDirItem { name: "netstack.adm".into(), sfn_idx: 8, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
+            FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 9, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
+            FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 10, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
+            FatDirItem { name: "chrome.aep".into(), sfn_idx: 11, is_dir: false, cluster: chr_c, size: aep_chrome_bytes.len() as u32 },
+            FatDirItem { name: "keyboard.aep".into(), sfn_idx: 12, is_dir: false, cluster: kb_c, size: aep_keyboard_bytes.len() as u32 },
+            FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 13, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
+            FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 14, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
+            FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 15, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
+            FatDirItem { name: "setup.aep".into(), sfn_idx: 16, is_dir: false, cluster: stp_c, size: aep_setup_bytes.len() as u32 },
+            FatDirItem { name: "ajs.aep".into(), sfn_idx: 17, is_dir: false, cluster: ajs_c, size: aep_ajs_bytes.len() as u32 },
+        ];
         fat.write_dir_entries(
             updates_c,
             &[
@@ -3054,29 +3150,63 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "drivers".into(), sfn_idx: 1, is_dir: true, cluster: drivers_c, size: 0 },
             ],
         );
-        fat.write_dir_entries(
-            drivers_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: drivers_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: system_c, size: 0 },
-                FatDirItem { name: "abantofs.adm".into(), sfn_idx: 1, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
-                FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 2, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
-                FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 3, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
-                FatDirItem { name: "netstack.adm".into(), sfn_idx: 4, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
-                FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 5, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
-                FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 6, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
-                FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 7, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
-                FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 8, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
-                FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 9, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            apps_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: apps_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-            ],
-        );
+        let mut drivers_items = vec![
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: drivers_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: system_c, size: 0 },
+            FatDirItem { name: "abantofs.adm".into(), sfn_idx: 1, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
+            FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 2, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
+            FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 3, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
+            FatDirItem { name: "netstack.adm".into(), sfn_idx: 4, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
+            FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 5, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
+            FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 6, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
+            FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 7, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
+            FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 8, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
+            FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 9, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
+        ];
+        let mut apps_items = vec![
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: apps_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+        ];
+
+        let mut next_samples_sfn: u8 = 18;
+        let mut next_drivers_sfn: u8 = 10;
+        let mut next_apps_sfn: u8 = 1;
+        for asset in external_assets {
+            let (ext_c, _) = fat.write_file(&asset.bytes);
+            let ext_sz = u32::try_from(asset.bytes.len()).expect("external asset exceeds u32");
+            if asset.esp_dir == "samples" {
+                samples_items.push(FatDirItem {
+                    name: asset.filename.into(),
+                    sfn_idx: next_samples_sfn,
+                    is_dir: false,
+                    cluster: ext_c,
+                    size: ext_sz,
+                });
+                next_samples_sfn = next_samples_sfn.saturating_add(1);
+                if asset.pkg_kind == 1 {
+                    drivers_items.push(FatDirItem {
+                        name: asset.filename.into(),
+                        sfn_idx: next_drivers_sfn,
+                        is_dir: false,
+                        cluster: ext_c,
+                        size: ext_sz,
+                    });
+                    next_drivers_sfn = next_drivers_sfn.saturating_add(1);
+                }
+            } else if asset.esp_dir == "apps" {
+                apps_items.push(FatDirItem {
+                    name: asset.filename.into(),
+                    sfn_idx: next_apps_sfn,
+                    is_dir: false,
+                    cluster: ext_c,
+                    size: ext_sz,
+                });
+                next_apps_sfn = next_apps_sfn.saturating_add(1);
+            }
+        }
+        fat.write_dir_entries(samples_c, &samples_items);
+        fat.write_dir_entries(drivers_c, &drivers_items);
+        fat.write_dir_entries(apps_c, &apps_items);
 
         let fsi_off = ((ESP_START_LBA + 1) as u64) * (SECTOR_SIZE as u64) + 492;
         let next_cl = fat.next_cluster;
@@ -3099,45 +3229,55 @@ fn assemble_hybrid_disk_image(
     };
 
     // 2. Format GPT Partition 2 (`ABANTO-AFS24`, AbantoFS v24, LBA 133120..=(total_sectors - 34))
+    let mut afs_files: Vec<(&str, &[u8])> = vec![
+        ("/boot/abanto-kernel.akb", kernel_bytes),
+        ("/boot/abanto-os.aos", os_bytes),
+        ("/boot/asutra-gui.aui", gui_bytes),
+        ("/boot/BOOTX64.EFI", uefi_bytes),
+        ("/samples/audio.adm", adm_v1_bytes),
+        ("/samples/audio_v2.adm", adm_v2_bytes),
+        ("/samples/videoplayer.aep", aep_video_bytes),
+        ("/samples/firefox.aep", aep_firefox_bytes),
+        ("/samples/abantofs.adm", adm_abantofs_bytes),
+        ("/samples/ata_ahci.adm", adm_ata_ahci_bytes),
+        ("/samples/acpi_power.adm", adm_acpi_power_bytes),
+        ("/samples/netstack.adm", adm_netstack_bytes),
+        ("/samples/ps2_mouse.adm", adm_ps2_mouse_bytes),
+        ("/samples/usb_xhci_hid.adm", adm_usb_hid_bytes),
+        ("/samples/hybrid_input.adm", adm_hybrid_input_bytes),
+        ("/samples/asutra_gpu.adm", adm_asutra_gpu_bytes),
+        ("/samples/disk_setup.adm", adm_disk_setup_bytes),
+        ("/samples/chrome.aep", aep_chrome_bytes),
+        ("/samples/keyboard.aep", aep_keyboard_bytes),
+        ("/samples/setup.aep", aep_setup_bytes),
+        ("/samples/ajs.aep", aep_ajs_bytes),
+        ("/system/drivers/abantofs.adm", adm_abantofs_bytes),
+        ("/system/drivers/ata_ahci.adm", adm_ata_ahci_bytes),
+        ("/system/drivers/acpi_power.adm", adm_acpi_power_bytes),
+        ("/system/drivers/netstack.adm", adm_netstack_bytes),
+        ("/system/drivers/ps2_mouse.adm", adm_ps2_mouse_bytes),
+        ("/system/drivers/usb_xhci_hid.adm", adm_usb_hid_bytes),
+        ("/system/drivers/hybrid_input.adm", adm_hybrid_input_bytes),
+        ("/system/drivers/asutra_gpu.adm", adm_asutra_gpu_bytes),
+        ("/system/drivers/disk_setup.adm", adm_disk_setup_bytes),
+        ("/apps/setup.aep", aep_setup_bytes),
+        ("/apps/ajs.aep", aep_ajs_bytes),
+        ("/updates/abantofs_v25.adm", adm_abantofs_v25_bytes),
+    ];
+    if !catalog_bytes.is_empty() {
+        afs_files.push(("/boot/abanto-catalog.bin", catalog_bytes));
+    }
+    for asset in external_assets {
+        afs_files.push((asset.afs_path, asset.bytes.as_slice()));
+        if asset.pkg_kind == 1 && asset.filename == "awe.adm" {
+            afs_files.push(("/system/drivers/awe.adm", asset.bytes.as_slice()));
+        }
+    }
     format_afs24_partition(
         &mut disk,
         afs24_part_start_lba,
         afs24_part_sectors,
-        &[
-            ("/boot/abanto-kernel.akb", kernel_bytes),
-            ("/boot/abanto-os.aos", os_bytes),
-            ("/boot/asutra-gui.aui", gui_bytes),
-            ("/boot/BOOTX64.EFI", uefi_bytes),
-            ("/samples/audio.adm", adm_v1_bytes),
-            ("/samples/audio_v2.adm", adm_v2_bytes),
-            ("/samples/videoplayer.aep", aep_video_bytes),
-            ("/samples/firefox.aep", aep_firefox_bytes),
-            ("/samples/abantofs.adm", adm_abantofs_bytes),
-            ("/samples/ata_ahci.adm", adm_ata_ahci_bytes),
-            ("/samples/acpi_power.adm", adm_acpi_power_bytes),
-            ("/samples/netstack.adm", adm_netstack_bytes),
-            ("/samples/ps2_mouse.adm", adm_ps2_mouse_bytes),
-            ("/samples/usb_xhci_hid.adm", adm_usb_hid_bytes),
-            ("/samples/hybrid_input.adm", adm_hybrid_input_bytes),
-            ("/samples/asutra_gpu.adm", adm_asutra_gpu_bytes),
-            ("/samples/disk_setup.adm", adm_disk_setup_bytes),
-            ("/samples/chrome.aep", aep_chrome_bytes),
-            ("/samples/keyboard.aep", aep_keyboard_bytes),
-            ("/samples/setup.aep", aep_setup_bytes),
-            ("/samples/ajs.aep", aep_ajs_bytes),
-            ("/system/drivers/abantofs.adm", adm_abantofs_bytes),
-            ("/system/drivers/ata_ahci.adm", adm_ata_ahci_bytes),
-            ("/system/drivers/acpi_power.adm", adm_acpi_power_bytes),
-            ("/system/drivers/netstack.adm", adm_netstack_bytes),
-            ("/system/drivers/ps2_mouse.adm", adm_ps2_mouse_bytes),
-            ("/system/drivers/usb_xhci_hid.adm", adm_usb_hid_bytes),
-            ("/system/drivers/hybrid_input.adm", adm_hybrid_input_bytes),
-            ("/system/drivers/asutra_gpu.adm", adm_asutra_gpu_bytes),
-            ("/system/drivers/disk_setup.adm", adm_disk_setup_bytes),
-            ("/apps/setup.aep", aep_setup_bytes),
-            ("/apps/ajs.aep", aep_ajs_bytes),
-            ("/updates/abantofs_v25.adm", adm_abantofs_v25_bytes),
-        ],
+        &afs_files,
     );
 
     // 3. Write Legacy BIOS Stage-1 MBR at LBA 0 + Protective GPT Entry + 0x55AA

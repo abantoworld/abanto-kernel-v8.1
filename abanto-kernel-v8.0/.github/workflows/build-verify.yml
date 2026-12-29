@@ -112,6 +112,36 @@ jobs:
           set -euo pipefail
           bash scripts/build_c_abi.sh
 
+      - name: Fetch optional latest AWE release assets (graceful offline fallback)
+        working-directory: abanto-kernel-v8.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set +e
+          mkdir -p build/external
+          REPO_BASE="https://github.com/abantoworld/awe-v1.0.0/releases/latest/download"
+          for ASSET in awe.adm abanto-browser.aep abanto-youtube.aep; do
+            OUT="build/external/${ASSET}"
+            echo "[FETCH] Attempting ${REPO_BASE}/${ASSET}..."
+            if command -v curl >/dev/null 2>&1 && curl -fSL --retry 2 --connect-timeout 10 --max-time 60 -o "${OUT}.tmp" "${REPO_BASE}/${ASSET}"; then
+              if [ -s "${OUT}.tmp" ]; then
+                mv "${OUT}.tmp" "${OUT}"
+                echo "[FETCH] OK: ${ASSET} ($(wc -c < "${OUT}") bytes)"
+              else
+                rm -f "${OUT}.tmp"
+                echo "[FETCH] WARN: ${ASSET} was empty; skipping gracefully."
+              fi
+            elif command -v gh >/dev/null 2>&1 && gh release download --repo abantoworld/awe-v1.0.0 --pattern "${ASSET}" --dir build/external --clobber; then
+              echo "[FETCH] OK via gh: ${ASSET}"
+            else
+              rm -f "${OUT}.tmp"
+              echo "[FETCH] WARN: Could not download ${ASSET} (offline or missing release asset); continuing without it."
+            fi
+          done
+          set -e
+          ls -lh build/external || true
+
       - name: Build release disk image
         working-directory: abanto-kernel-v8.0
         shell: bash
