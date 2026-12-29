@@ -5,9 +5,9 @@
 //! `.aep` (`AEP8` v2) apps and `.adm` (`ADM8` v2) drivers without the kernel tree.
 //!
 //! Commands:
-//!   abanto-forge new <name> --lang <rust|c|zig> --kind <gui|cli|drv>
+//!   abanto-forge new <name> --lang <rust|c|zig> --kind <os|gui|cli|app|drv>
 //!   abanto-forge build <project_dir> [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]
-//!   abanto-forge verify <artifact.aep|artifact.adm>
+//!   abanto-forge verify <artifact.aep|artifact.adm|artifact.aos|artifact.aui>
 
 use std::env;
 use std::fs;
@@ -17,8 +17,212 @@ use std::process::{exit, Command};
 const ABANTO_BIN_VERSION: u16 = 0x0800;
 const MAGIC_ADM8: [u8; 4] = *b"ADM8";
 const MAGIC_AEP8: [u8; 4] = *b"AEP8";
+const MAGIC_AOS8: [u8; 4] = *b"AOS8";
+const MAGIC_AUI8: [u8; 4] = *b"AUI8";
+const MODULE_TYPE_OS: u16 = 2;
+const MODULE_TYPE_GUI: u16 = 3;
+const ABANTO_OS_BASE_VA: u64 = 0x0000_0000_0040_0000;
+const ASUTRA_GUI_BASE_VA: u64 = 0x0000_0000_0080_0000;
 const ADM_MODULE_BASE_VA: u64 = 0x0000_0000_0200_0000;
 const AEP_APP_BASE_VA: u64 = 0x0000_0000_0300_0000;
+const ABANTO_WX_TRAILER_MAGIC: [u8; 4] = *b"ABWX";
+const ABANTO_WX_TRAILER_VERSION: u16 = 1;
+const ABANTO_ABI_TAG_V83: u32 = 0x0008_0003;
+const PAGE_SIZE_4K: u64 = 0x1000;
+const AUDIO_RING_VA: u64 = 0x0000_0038_0000_0000;
+const AUDIO_RING_MAX_BYTES: usize = 65_536;
+
+const DEFAULT_APP_AEP_LD: &str = r#"OUTPUT_FORMAT(elf64-x86-64)
+OUTPUT_ARCH(i386:x86-64)
+ENTRY(app_main)
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    rodata PT_LOAD FLAGS(4); /* PF_R */
+    data   PT_LOAD FLAGS(6); /* PF_R | PF_W */
+}
+
+SECTIONS
+{
+    . = 0x0000000003000000;
+
+    .text ALIGN(0x1000) : {
+        *(.text.app_main)
+        *(.text.app_close)
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(0x1000);
+
+    .rodata ALIGN(0x1000) : {
+        KEEP(*(.aep_exports))
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(0x1000);
+
+    .data ALIGN(0x1000) : {
+        *(.data .data.*)
+    } :data
+
+    .bss ALIGN(0x1000) : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    . = ALIGN(0x1000);
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+"#;
+
+const DEFAULT_DRIVER_ADM_LD: &str = r#"OUTPUT_FORMAT(elf64-x86-64)
+OUTPUT_ARCH(i386:x86-64)
+ENTRY(module_init)
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    rodata PT_LOAD FLAGS(4); /* PF_R */
+    data   PT_LOAD FLAGS(6); /* PF_R | PF_W */
+}
+
+SECTIONS
+{
+    . = 0x0000000002000000;
+
+    .text ALIGN(0x1000) : {
+        *(.text.module_init)
+        *(.text.module_unload)
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(0x1000);
+
+    .rodata ALIGN(0x1000) : {
+        KEEP(*(.adm_exports))
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(0x1000);
+
+    .data ALIGN(0x1000) : {
+        *(.data .data.*)
+    } :data
+
+    .bss ALIGN(0x1000) : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    . = ALIGN(0x1000);
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+"#;
+
+const DEFAULT_OS_AOS_LD: &str = r#"OUTPUT_FORMAT(elf64-x86-64)
+OUTPUT_ARCH(i386:x86-64)
+ENTRY(_start)
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    rodata PT_LOAD FLAGS(4); /* PF_R */
+    data   PT_LOAD FLAGS(6); /* PF_R | PF_W */
+}
+
+SECTIONS
+{
+    . = 0x0000000000400000;
+
+    .text ALIGN(0x1000) : {
+        *(.text._start)
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(0x1000);
+
+    .rodata ALIGN(0x1000) : {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(0x1000);
+
+    .data ALIGN(0x1000) : {
+        *(.data .data.*)
+    } :data
+
+    .bss ALIGN(0x1000) : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    . = ALIGN(0x1000);
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+"#;
+
+const DEFAULT_GUI_AUI_LD: &str = r#"OUTPUT_FORMAT(elf64-x86-64)
+OUTPUT_ARCH(i386:x86-64)
+ENTRY(_start)
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    rodata PT_LOAD FLAGS(4); /* PF_R */
+    data   PT_LOAD FLAGS(6); /* PF_R | PF_W */
+}
+
+SECTIONS
+{
+    . = 0x0000000000800000;
+
+    .text ALIGN(0x1000) : {
+        *(.text._start)
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(0x1000);
+
+    .rodata ALIGN(0x1000) : {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(0x1000);
+
+    .data ALIGN(0x1000) : {
+        *(.data .data.*)
+    } :data
+
+    .bss ALIGN(0x1000) : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    . = ALIGN(0x1000);
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+"#;
 
 const AEP8_FLAG_PQC_ENCRYPTED: u16 = 0x0100;
 const AEP_PQC_MAGIC: [u8; 4] = *b"PQC8";
@@ -117,7 +321,9 @@ impl Lang {
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum PkgKind {
+    Os,
     Gui,
+    AppGui,
     Cli,
     Drv,
 }
@@ -125,7 +331,9 @@ enum PkgKind {
 impl PkgKind {
     fn from_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "gui" => Some(Self::Gui),
+            "os" | "aos" => Some(Self::Os),
+            "gui" | "aui" | "compositor" => Some(Self::Gui),
+            "app" | "aep-gui" | "app-gui" => Some(Self::AppGui),
             "cli" => Some(Self::Cli),
             "drv" | "driver" | "adm" => Some(Self::Drv),
             _ => None,
@@ -134,7 +342,9 @@ impl PkgKind {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Os => "os",
             Self::Gui => "gui",
+            Self::AppGui => "aep-gui",
             Self::Cli => "cli",
             Self::Drv => "drv",
         }
@@ -144,15 +354,43 @@ impl PkgKind {
         self == Self::Drv
     }
 
+    fn is_system_module(self) -> bool {
+        matches!(self, Self::Os | Self::Gui)
+    }
+
     fn ext(self) -> &'static str {
-        if self.is_driver() { "adm" } else { "aep" }
+        match self {
+            Self::Os => "aos",
+            Self::Gui => "aui",
+            Self::Drv => "adm",
+            Self::AppGui | Self::Cli => "aep",
+        }
     }
 
     fn linker_script(self) -> &'static str {
-        if self.is_driver() {
-            "driver-adm.ld"
-        } else {
-            "app-aep.ld"
+        match self {
+            Self::Os => "os-aos.ld",
+            Self::Gui => "gui-aui.ld",
+            Self::Drv => "driver-adm.ld",
+            Self::AppGui | Self::Cli => "app-aep.ld",
+        }
+    }
+
+    fn repo_linker_fallback(self) -> &'static str {
+        match self {
+            Self::Os => "crates/abanto-os/user-os.ld",
+            Self::Gui => "crates/asutra-gui/user-gui.ld",
+            Self::Drv => "crates/sample-audio-driver/driver-adm.ld",
+            Self::AppGui | Self::Cli => "crates/sample-videoplayer-app/app-aep.ld",
+        }
+    }
+
+    fn role_label(self) -> &'static str {
+        match self {
+            Self::Os => ".aos OS shell",
+            Self::Gui => ".aui desktop compositor",
+            Self::Drv => ".adm driver",
+            Self::AppGui | Self::Cli => ".aep app",
         }
     }
 }
@@ -194,9 +432,9 @@ fn print_usage() {
         "abanto-forge 8.0 - ABANTO Standalone Developer SDK CLI\n\
          \n\
          Usage:\n\
-           abanto-forge new <name> --lang <rust|c|zig> --kind <gui|cli|drv>\n\
+           abanto-forge new <name> --lang <rust|c|zig> --kind <os|gui|cli|app|drv>\n\
            abanto-forge build <project_dir> [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]\n\
-           abanto-forge verify <artifact.aep|artifact.adm>\n\
+           abanto-forge verify <artifact.aep|artifact.adm|artifact.aos|artifact.aui>\n\
          \n\
          Environment:\n\
            ABANTO_SDK_HOME  Optional path to unpacked abanto-sdk-kit directory"
@@ -294,20 +532,46 @@ fn copy_sdk_files_into_project(proj: &Path, sdk_root: &Path) {
             sdk_root.join("crates/abanto-sdk/include/abanto_drv.h"),
         ],
     );
-    let ok_app_ld = copy_sdk_asset(
+    let mut ok_app_ld = copy_sdk_asset(
         &lnk.join("app-aep.ld"),
         &[
             sdk_root.join("linker/app-aep.ld"),
             sdk_root.join("crates/sample-videoplayer-app/app-aep.ld"),
         ],
     );
-    let ok_drv_ld = copy_sdk_asset(
+    if !ok_app_ld {
+        ok_app_ld = fs::write(lnk.join("app-aep.ld"), DEFAULT_APP_AEP_LD).is_ok();
+    }
+    let mut ok_drv_ld = copy_sdk_asset(
         &lnk.join("driver-adm.ld"),
         &[
             sdk_root.join("linker/driver-adm.ld"),
             sdk_root.join("crates/sample-audio-driver/driver-adm.ld"),
         ],
     );
+    if !ok_drv_ld {
+        ok_drv_ld = fs::write(lnk.join("driver-adm.ld"), DEFAULT_DRIVER_ADM_LD).is_ok();
+    }
+    let mut ok_os_ld = copy_sdk_asset(
+        &lnk.join("os-aos.ld"),
+        &[
+            sdk_root.join("linker/os-aos.ld"),
+            sdk_root.join("crates/abanto-os/user-os.ld"),
+        ],
+    );
+    if !ok_os_ld {
+        ok_os_ld = fs::write(lnk.join("os-aos.ld"), DEFAULT_OS_AOS_LD).is_ok();
+    }
+    let mut ok_gui_ld = copy_sdk_asset(
+        &lnk.join("gui-aui.ld"),
+        &[
+            sdk_root.join("linker/gui-aui.ld"),
+            sdk_root.join("crates/asutra-gui/user-gui.ld"),
+        ],
+    );
+    if !ok_gui_ld {
+        ok_gui_ld = fs::write(lnk.join("gui-aui.ld"), DEFAULT_GUI_AUI_LD).is_ok();
+    }
     let ok_lib = copy_sdk_asset(
         &lib.join("libabanto_sdk.a"),
         &[
@@ -316,11 +580,11 @@ fn copy_sdk_files_into_project(proj: &Path, sdk_root: &Path) {
         ],
     );
 
-    if ok_sdk_h && ok_drv_h && ok_app_ld && ok_drv_ld {
+    if ok_sdk_h && ok_drv_h && ok_app_ld && ok_drv_ld && ok_os_ld && ok_gui_ld {
         println!("[abanto-forge] Copied headers and linker scripts from {}", sdk_root.display());
     } else {
         eprintln!(
-            "[abanto-forge] WARN: Some SDK files were not found under {} (sdk.h={ok_sdk_h}, drv.h={ok_drv_h}, app.ld={ok_app_ld}, drv.ld={ok_drv_ld})",
+            "[abanto-forge] WARN: Some SDK files were not found under {} (sdk.h={ok_sdk_h}, drv.h={ok_drv_h}, app.ld={ok_app_ld}, drv.ld={ok_drv_ld}, os.ld={ok_os_ld}, gui.ld={ok_gui_ld})",
             sdk_root.display()
         );
     }
@@ -348,9 +612,9 @@ fn cmd_new(args: &[String]) {
         } else if a == "--kind" {
             i += 1;
             let v = args.get(i).unwrap_or_else(|| die("Missing value for --kind"));
-            kind = Some(PkgKind::from_str(v).unwrap_or_else(|| die(&format!("Unsupported --kind '{v}' (expected gui|cli|drv)"))));
+            kind = Some(PkgKind::from_str(v).unwrap_or_else(|| die(&format!("Unsupported --kind '{v}' (expected os|gui|cli|app|drv)"))));
         } else if let Some(v) = a.strip_prefix("--kind=") {
-            kind = Some(PkgKind::from_str(v).unwrap_or_else(|| die(&format!("Unsupported --kind '{v}' (expected gui|cli|drv)"))));
+            kind = Some(PkgKind::from_str(v).unwrap_or_else(|| die(&format!("Unsupported --kind '{v}' (expected os|gui|cli|app|drv)"))));
         } else if a.starts_with('-') {
             die(&format!("Unknown flag for 'new': {a}"));
         } else if name.is_none() {
@@ -361,7 +625,7 @@ fn cmd_new(args: &[String]) {
         i += 1;
     }
 
-    let proj_name = name.unwrap_or_else(|| die("Usage: abanto-forge new <name> --lang <rust|c|zig> --kind <gui|cli|drv>"));
+    let proj_name = name.unwrap_or_else(|| die("Usage: abanto-forge new <name> --lang <rust|c|zig> --kind <os|gui|cli|app|drv>"));
     if let Err(e) = validate_project_name(&proj_name) {
         die(&e);
     }
@@ -426,8 +690,18 @@ x86_64-unknown-none-elf\n\
         copy_sdk_files_into_project(&proj_dir, &sdk_root);
     } else {
         eprintln!(
-            "[abanto-forge] WARN: ABANTO_SDK_HOME not set; skipping copy of headers/linker/libabanto_sdk.a."
+            "[abanto-forge] WARN: ABANTO_SDK_HOME not set; writing embedded strict W^X ALIGN(0x1000) linker scripts."
         );
+        let lnk = proj_dir.join("linker");
+        let _ = fs::create_dir_all(&lnk);
+        fs::write(lnk.join("app-aep.ld"), DEFAULT_APP_AEP_LD)
+            .unwrap_or_else(|e| die(&format!("Failed to write linker/app-aep.ld: {e}")));
+        fs::write(lnk.join("driver-adm.ld"), DEFAULT_DRIVER_ADM_LD)
+            .unwrap_or_else(|e| die(&format!("Failed to write linker/driver-adm.ld: {e}")));
+        fs::write(lnk.join("os-aos.ld"), DEFAULT_OS_AOS_LD)
+            .unwrap_or_else(|e| die(&format!("Failed to write linker/os-aos.ld: {e}")));
+        fs::write(lnk.join("gui-aui.ld"), DEFAULT_GUI_AUI_LD)
+            .unwrap_or_else(|e| die(&format!("Failed to write linker/gui-aui.ld: {e}")));
     }
 
     // 4. Write starter source templates (100% #![no_std] / freestanding, strictly zero-heap)
@@ -469,8 +743,8 @@ x86_64-unknown-none-elf\n\
     }
 
     println!(
-        "[abanto-forge] Created {} project '{}' (lang={}, kind={}, zero-heap)",
-        if kind.is_driver() { ".adm driver" } else { ".aep app" },
+        "[abanto-forge] Created {} project '{}' (lang={}, kind={}, zero-heap, ABI=v8.3)",
+        kind.role_label(),
         proj_name,
         lang.as_str(),
         kind.as_str()
@@ -481,6 +755,272 @@ x86_64-unknown-none-elf\n\
 fn generate_rust_template(name: &str, kind: PkgKind) -> String {
     let svc_name = name.replace('-', "_");
     match kind {
+        PkgKind::Os | PkgKind::Gui => {
+            let (kind_banner, role_const, base_hex) = if kind == PkgKind::Os {
+                ("Custom OS Shell (.aos / AOS8)", "1u32", "0x0040_0000")
+            } else {
+                ("Custom Desktop Compositor (.aui / AUI8)", "2u32", "0x0080_0000")
+            };
+            format!(
+                "//! {name} - ABANTO Zero-Heap #![no_std] {kind_banner}\n\
+                 //! Base VA: {base_hex} | Kernel ABI v8.3 (Syscall 33/34/37/38)\n\
+                 \n\
+                 #![no_std]\n\
+                 #![no_main]\n\
+                 \n\
+                 use core::arch::asm;\n\
+                 use core::panic::PanicInfo;\n\
+                 use core::sync::atomic::{{AtomicU32, AtomicU64, Ordering}};\n\
+                 \n\
+                 const ABANTO_ABI_MAGIC: u64 = 0x0000_3038_544E_4241;\n\
+                 const EXPECTED_ROLE: u32 = {role_const};\n\
+                 const SYS_MMAP: u64 = 33;\n\
+                 const SYS_MUNMAP: u64 = 34;\n\
+                 const SYS_AUDIO_SUBMIT: u64 = 37;\n\
+                 const SYS_LOOKUP_SERVICE: u64 = 38;\n\
+                 const SYS_EXIT_DOMAIN: u64 = 60;\n\
+                 const PROT_READ: u64 = 0x1;\n\
+                 const PROT_WRITE: u64 = 0x2;\n\
+                 const MAP_PRIVATE: u64 = 0x02;\n\
+                 const MAP_ANONYMOUS: u64 = 0x20;\n\
+                 const CAP_KIND_GPU_RING: u32 = 3;\n\
+                 const CAP_KIND_AUDIO_PCM_RING: u32 = 19;\n\
+                 const AUDIO_RING_VA: u64 = 0x0000_0038_0000_0000;\n\
+                 const AUDIO_RING_MAGIC: u32 = 0x4455_4141;\n\
+                 const ASUTRA_RING_MAGIC: u64 = 0x474E_5241_5453_5541;\n\
+                 const ASUTRA_RING_CAPACITY: usize = 256;\n\
+                 const ASUTRA_OP_CLEAR_SCANOUT: u32 = 1;\n\
+                 const ASUTRA_OP_PRESENT_FLIP: u32 = 6;\n\
+                 \n\
+                 #[repr(C)]\n\
+                 #[derive(Copy, Clone)]\n\
+                 pub struct CapabilityToken {{\n\
+                     pub handle: u64,\n\
+                     pub kind: u32,\n\
+                     pub _pad: u32,\n\
+                     pub rights: u64,\n\
+                     pub base_vaddr: u64,\n\
+                     pub byte_len: u64,\n\
+                     pub kernel_seal: u64,\n\
+                 }}\n\
+                 \n\
+                 #[repr(C)]\n\
+                 #[derive(Copy, Clone)]\n\
+                 pub struct HardwareInventoryHeader {{\n\
+                     pub total_usable_ram_bytes: u64,\n\
+                     pub acpi_rsdp_phys: u64,\n\
+                     pub pci_device_count: u32,\n\
+                     pub nvme_controller_count: u32,\n\
+                     pub gpu_controller_count: u32,\n\
+                     pub xhci_controller_count: u32,\n\
+                     pub nic_controller_count: u32,\n\
+                     pub online_cpu_count: u32,\n\
+                     pub gop_width: u32,\n\
+                     pub gop_height: u32,\n\
+                     pub gop_pitch: u32,\n\
+                     pub gop_bpp: u32,\n\
+                 }}\n\
+                 \n\
+                 #[repr(C, align(4096))]\n\
+                 pub struct BootHandoffBlock {{\n\
+                     pub abi_magic: u64,\n\
+                     pub abi_major: u16,\n\
+                     pub abi_minor: u16,\n\
+                     pub role: u32,\n\
+                     pub domain_id: u64,\n\
+                     pub capability_count: u32,\n\
+                     pub _pad: u32,\n\
+                     pub hardware: HardwareInventoryHeader,\n\
+                     pub capabilities: [CapabilityToken; 16],\n\
+                 }}\n\
+                 \n\
+                 #[repr(C, align(64))]\n\
+                 #[derive(Copy, Clone)]\n\
+                 pub struct AsutraGpuCommand {{\n\
+                     pub opcode: u32,\n\
+                     pub flags: u32,\n\
+                     pub x: i32,\n\
+                     pub y: i32,\n\
+                     pub width: u32,\n\
+                     pub height: u32,\n\
+                     pub primary_color: u32,\n\
+                     pub secondary_color: u32,\n\
+                     pub shader_slot: u32,\n\
+                     pub payload_len: u32,\n\
+                     pub corner_radius: u16,\n\
+                     pub alpha: u8,\n\
+                     pub glow_intensity: u8,\n\
+                     pub fence_value: u64,\n\
+                     pub payload: [u8; 92],\n\
+                 }}\n\
+                 \n\
+                 #[repr(C, align(64))]\n\
+                 pub struct RingCursor {{\n\
+                     pub value: AtomicU32,\n\
+                     pub _pad: [u8; 60],\n\
+                 }}\n\
+                 \n\
+                 #[repr(C, align(4096))]\n\
+                 pub struct AsutraCommandRing {{\n\
+                     pub magic: u64,\n\
+                     pub version: u32,\n\
+                     pub capacity: u32,\n\
+                     pub scanout_width: u32,\n\
+                     pub scanout_height: u32,\n\
+                     pub scanout_pitch: u32,\n\
+                     pub scanout_bpp: u32,\n\
+                     pub completed_fence: AtomicU64,\n\
+                     pub dropped_packets: AtomicU64,\n\
+                     pub _hdr_pad: [u8; 16],\n\
+                     pub tail: RingCursor,\n\
+                     pub head: RingCursor,\n\
+                     pub slots: [AsutraGpuCommand; ASUTRA_RING_CAPACITY],\n\
+                 }}\n\
+                 \n\
+                 #[repr(C, align(4096))]\n\
+                 pub struct AsutraAudioRing {{\n\
+                     pub magic: u32,\n\
+                     pub version: u16,\n\
+                     pub channels: u16,\n\
+                     pub sample_rate: u32,\n\
+                     pub format: u16,\n\
+                     pub flags: u16,\n\
+                     pub data_bytes: u32,\n\
+                     pub _pad0: u32,\n\
+                     pub write_pos: u32,\n\
+                     pub read_pos: u32,\n\
+                     pub submitted_frames: u64,\n\
+                     pub consumed_frames: u64,\n\
+                     pub _hdr_pad: [u8; 16],\n\
+                     pub samples: [u8; 65472],\n\
+                 }}\n\
+                 \n\
+                 #[repr(C)]\n\
+                 #[derive(Copy, Clone)]\n\
+                 pub struct ServiceLookupResult {{\n\
+                     pub service_id: u16,\n\
+                     pub reserved: u16,\n\
+                     pub flags: u32,\n\
+                     pub ipc_cap_handle: u64,\n\
+                     pub ipc_cap_tag: u64,\n\
+                 }}\n\
+                 \n\
+                 #[inline(always)]\n\
+                 unsafe fn syscall4(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {{\n\
+                     let ret: i64;\n\
+                     asm!(\n\
+                         \"syscall\",\n\
+                         inlateout(\"rax\") num as i64 => ret,\n\
+                         in(\"rdi\") a0,\n\
+                         in(\"rsi\") a1,\n\
+                         in(\"rdx\") a2,\n\
+                         in(\"r10\") a3,\n\
+                         lateout(\"rcx\") _,\n\
+                         lateout(\"r11\") _,\n\
+                         options(nostack)\n\
+                     );\n\
+                     ret\n\
+                 }}\n\
+                 \n\
+                 #[inline]\n\
+                 unsafe fn sys_mmap_v83(addr_hint: u64, len: u64, prot: u64, flags: u64) -> i64 {{\n\
+                     syscall4(SYS_MMAP, addr_hint, len, prot, flags)\n\
+                 }}\n\
+                 \n\
+                 #[inline]\n\
+                 unsafe fn sys_munmap_v83(addr: u64, len: u64) -> i64 {{\n\
+                     syscall4(SYS_MUNMAP, addr, len, 0, 0)\n\
+                 }}\n\
+                 \n\
+                 #[inline]\n\
+                 unsafe fn sys_audio_submit(audio_cap: u64, frames: u64, flags: u64) -> i64 {{\n\
+                     syscall4(SYS_AUDIO_SUBMIT, audio_cap, frames, flags, 0)\n\
+                 }}\n\
+                 \n\
+                 #[inline]\n\
+                 unsafe fn sys_lookup_service(name: &[u8], out: &mut ServiceLookupResult) -> i64 {{\n\
+                     syscall4(SYS_LOOKUP_SERVICE, name.as_ptr() as u64, name.len() as u64, out as *mut _ as u64, 0)\n\
+                 }}\n\
+                 \n\
+                 #[panic_handler]\n\
+                 fn panic(_info: &PanicInfo) -> ! {{\n\
+                     loop {{\n\
+                         core::hint::spin_loop();\n\
+                     }}\n\
+                 }}\n\
+                 \n\
+                 static WEB_ENGINE_SVC: &[u8] = b\"abanto.web_engine\";\n\
+                 \n\
+                 #[no_mangle]\n\
+                 #[link_section = \".text._start\"]\n\
+                 pub extern \"C\" fn _start(handoff: *const BootHandoffBlock) -> ! {{\n\
+                     if !handoff.is_null() {{\n\
+                         unsafe {{\n\
+                             let bh = &*handoff;\n\
+                             if bh.abi_magic == ABANTO_ABI_MAGIC && bh.role != 0 {{\n\
+                                 let _is_expected = bh.role == EXPECTED_ROLE;\n\
+                                 let mut gpu_ring_va: u64 = 0;\n\
+                                 let mut audio_cap: u64 = 0;\n\
+                                 let count = (bh.capability_count as usize).min(16);\n\
+                                 let mut idx = 0usize;\n\
+                                 while idx < count {{\n\
+                                     let cap = bh.capabilities[idx];\n\
+                                     if cap.kind == CAP_KIND_GPU_RING && cap.base_vaddr != 0 {{\n\
+                                         gpu_ring_va = cap.base_vaddr;\n\
+                                     }} else if cap.kind == CAP_KIND_AUDIO_PCM_RING && cap.handle != 0 {{\n\
+                                         audio_cap = cap.handle;\n\
+                                     }}\n\
+                                     idx += 1;\n\
+                                 }}\n\
+                                 // Present initial clear frame on AsutraCommandRing if granted.\n\
+                                 if gpu_ring_va != 0 {{\n\
+                                     let ring = &*(gpu_ring_va as *const AsutraCommandRing);\n\
+                                     if ring.magic == ASUTRA_RING_MAGIC {{\n\
+                                         let tail = ring.tail.value.load(Ordering::Relaxed);\n\
+                                         let mut clear_cmd = core::mem::zeroed::<AsutraGpuCommand>();\n\
+                                         clear_cmd.opcode = ASUTRA_OP_CLEAR_SCANOUT;\n\
+                                         clear_cmd.primary_color = 0xFF0A_1628;\n\
+                                         let slot0 = ring.slots.as_ptr().add((tail as usize) & 255) as *mut AsutraGpuCommand;\n\
+                                         core::ptr::write_volatile(slot0, clear_cmd);\n\
+                                         let mut flip_cmd = core::mem::zeroed::<AsutraGpuCommand>();\n\
+                                         flip_cmd.opcode = ASUTRA_OP_PRESENT_FLIP;\n\
+                                         flip_cmd.fence_value = 1;\n\
+                                         let slot1 = ring.slots.as_ptr().add((tail.wrapping_add(1) as usize) & 255) as *mut AsutraGpuCommand;\n\
+                                         core::ptr::write_volatile(slot1, flip_cmd);\n\
+                                         ring.tail.value.store(tail.wrapping_add(2), Ordering::Release);\n\
+                                     }}\n\
+                                 }}\n\
+                                 // Touch ABI v8.3 mmap/munmap arena for compositor/shell scratch state.\n\
+                                 let arena = sys_mmap_v83(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);\n\
+                                 if arena > 0 {{\n\
+                                     let _ = sys_munmap_v83(arena as u64, 4096);\n\
+                                 }}\n\
+                                 // Probe optional AsutraAudioRing via Syscall 37.\n\
+                                 if audio_cap != 0 {{\n\
+                                     let aring = &*(AUDIO_RING_VA as *const AsutraAudioRing);\n\
+                                     if aring.magic == AUDIO_RING_MAGIC {{\n\
+                                         let _ = sys_audio_submit(audio_cap, 0, 0);\n\
+                                     }}\n\
+                                 }}\n\
+                                 // Dynamically discover third-party .adm drivers via Syscall 38 (no hardcoded IDs).\n\
+                                 let mut web_svc = ServiceLookupResult {{\n\
+                                     service_id: 0,\n\
+                                     reserved: 0,\n\
+                                     flags: 0,\n\
+                                     ipc_cap_handle: 0,\n\
+                                     ipc_cap_tag: 0,\n\
+                                 }};\n\
+                                 let _web_rc = sys_lookup_service(WEB_ENGINE_SVC, &mut web_svc);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     unsafe {{ let _ = syscall4(SYS_EXIT_DOMAIN, 0, 0, 0, 0); }}\n\
+                     loop {{\n\
+                         core::hint::spin_loop();\n\
+                     }}\n\
+                 }}\n"
+            )
+        }
         PkgKind::Cli => format!(
             "//! {name} - ABANTO Zero-Heap #![no_std] CLI Application (.aep / AEP8 v2)\n\
              \n\
@@ -545,7 +1085,7 @@ fn generate_rust_template(name: &str, kind: PkgKind) -> String {
                  0\n\
              }}\n"
         ),
-        PkgKind::Gui => format!(
+        PkgKind::AppGui => format!(
             "//! {name} - ABANTO Zero-Heap #![no_std] ASUTRA-GUI Application (.aep / AEP8 v2)\n\
              \n\
              #![no_std]\n\
@@ -727,6 +1267,81 @@ fn generate_rust_template(name: &str, kind: PkgKind) -> String {
 fn generate_c_template(name: &str, kind: PkgKind) -> String {
     let svc_name = name.replace('-', "_");
     match kind {
+        PkgKind::Os | PkgKind::Gui => {
+            let (kind_banner, role_const, base_hex) = if kind == PkgKind::Os {
+                ("Custom OS Shell (.aos / AOS8)", "ABANTO_ROLE_ABANTO_OS", "0x00400000")
+            } else {
+                ("Custom Desktop Compositor (.aui / AUI8)", "ABANTO_ROLE_ASUTRA_GUI", "0x00800000")
+            };
+            format!(
+                "/* {name} - ABANTO Freestanding Zero-Heap {kind_banner}\n\
+                  * Base VA: {base_hex} | Kernel ABI v8.3 (Syscall 33/34/37/38)\n\
+                  */\n\
+                 #define ABANTO_NO_LIBC_MALLOC_SHIM\n\
+                 #include \"abanto_sdk.h\"\n\
+                 \n\
+                 static const uint8_t SVC_WEB_ENGINE[] = \"abanto.web_engine\";\n\
+                 \n\
+                 __attribute__((section(\".text._start\"), noreturn))\n\
+                 void _start(const BootHandoffBlock *handoff) {{\n\
+                     if (handoff != NULL && handoff->abi_magic == ABANTO_ABI_MAGIC) {{\n\
+                         (void)(handoff->role == {role_const});\n\
+                         uint64_t gpu_ring_va = 0;\n\
+                         uint64_t audio_cap = 0;\n\
+                         uint32_t count = handoff->capability_count;\n\
+                         if (count > ABANTO_MAX_HANDOFF_CAPS) {{\n\
+                             count = (uint32_t)ABANTO_MAX_HANDOFF_CAPS;\n\
+                         }}\n\
+                         for (uint32_t i = 0; i < count; ++i) {{\n\
+                             AbantoCapabilityToken cap = handoff->capabilities[i];\n\
+                             if (cap.kind == ABANTO_CAP_KIND_GPU_RING && cap.base_vaddr != 0) {{\n\
+                                 gpu_ring_va = cap.base_vaddr;\n\
+                             }} else if (cap.kind == ABANTO_CAP_KIND_AUDIO_PCM_RING && cap.handle != 0) {{\n\
+                                 audio_cap = cap.handle;\n\
+                             }}\n\
+                         }}\n\
+                         /* Present initial frame on AsutraCommandRing if granted. */\n\
+                         if (gpu_ring_va != 0) {{\n\
+                             AsutraCommandRing *ring = (AsutraCommandRing *)(uintptr_t)gpu_ring_va;\n\
+                             if (ring->magic == ASUTRA_RING_MAGIC) {{\n\
+                                 uint32_t tail = ring->tail.value;\n\
+                                 volatile AsutraGpuCommand *s0 = &ring->slots[tail & 255u];\n\
+                                 s0->opcode = ASUTRA_OP_CLEAR_SCANOUT;\n\
+                                 s0->primary_color = 0xFF0A1628u;\n\
+                                 volatile AsutraGpuCommand *s1 = &ring->slots[(tail + 1u) & 255u];\n\
+                                 s1->opcode = ASUTRA_OP_PRESENT_FLIP;\n\
+                                 s1->fence_value = 1u;\n\
+                                 __atomic_store_n(&ring->tail.value, tail + 2u, __ATOMIC_RELEASE);\n\
+                             }}\n\
+                         }}\n\
+                         /* Verify ABI v8.3 virtual memory syscall pair (Syscall 33/34). */\n\
+                         void *scratch = abanto_sys_mmap_v83(\n\
+                             NULL,\n\
+                             ABANTO_PAGE_SIZE,\n\
+                             ABANTO_PROT_READ | ABANTO_PROT_WRITE,\n\
+                             ABANTO_MAP_PRIVATE | ABANTO_MAP_ANONYMOUS\n\
+                         );\n\
+                         if (scratch != NULL) {{\n\
+                             (void)abanto_sys_munmap_v83(scratch, ABANTO_PAGE_SIZE);\n\
+                         }}\n\
+                         /* Probe optional AsutraAudioRing via Syscall 37. */\n\
+                         if (audio_cap != 0) {{\n\
+                             const AsutraAudioRing *aring = (const AsutraAudioRing *)(uintptr_t)ABANTO_AUDIO_RING_VA;\n\
+                             if (aring->magic == ABANTO_AUDIO_RING_MAGIC) {{\n\
+                                 (void)abanto_audio_submit(audio_cap, 0, 0);\n\
+                             }}\n\
+                         }}\n\
+                         /* Dynamically discover third-party .adm drivers via Syscall 38 (no hardcoded IDs). */\n\
+                         AbantoServiceLookupResult web_svc = {{0, 0, 0, 0, 0}};\n\
+                         (void)abanto_lookup_service(SVC_WEB_ENGINE, sizeof(SVC_WEB_ENGINE) - 1, &web_svc);\n\
+                     }}\n\
+                     (void)abanto_syscall4_raw(ABANTO_SYS_EXIT_DOMAIN, 0, 0, 0, 0);\n\
+                     for (;;) {{\n\
+                         __asm__ __volatile__(\"pause\");\n\
+                     }}\n\
+                 }}\n"
+            )
+        }
         PkgKind::Cli => format!(
             "/* {name} - ABANTO Freestanding Zero-Heap CLI Application (.aep / AEP8 v2) */\n\
              #include \"abanto_sdk.h\"\n\
@@ -765,7 +1380,7 @@ fn generate_c_template(name: &str, kind: PkgKind) -> String {
                  return ABANTO_SDK_OK;\n\
              }}\n"
         ),
-        PkgKind::Gui => format!(
+        PkgKind::AppGui => format!(
             "/* {name} - ABANTO Freestanding Zero-Heap ASUTRA-GUI App (.aep / AEP8 v2) */\n\
              #include \"abanto_sdk.h\"\n\
              \n\
@@ -872,6 +1487,76 @@ fn generate_c_template(name: &str, kind: PkgKind) -> String {
 fn generate_zig_template(name: &str, kind: PkgKind) -> String {
     let svc_name = name.replace('-', "_");
     match kind {
+        PkgKind::Os | PkgKind::Gui => {
+            let (kind_banner, role_val, base_hex) = if kind == PkgKind::Os {
+                ("Custom OS Shell (.aos / AOS8)", "1", "0x0040_0000")
+            } else {
+                ("Custom Desktop Compositor (.aui / AUI8)", "2", "0x0080_0000")
+            };
+            format!(
+                "// {name} - ABANTO Freestanding Zero-Heap Zig {kind_banner}\n\
+                 // Base VA: {base_hex} | Kernel ABI v8.3 (Syscall 33/34/37/38)\n\
+                 const ABANTO_ABI_MAGIC: u64 = 0x0000_3038_544E_4241;\n\
+                 const EXPECTED_ROLE: u32 = {role_val};\n\
+                 const SYS_MMAP: u64 = 33;\n\
+                 const SYS_MUNMAP: u64 = 34;\n\
+                 const SYS_AUDIO_SUBMIT: u64 = 37;\n\
+                 const SYS_LOOKUP_SERVICE: u64 = 38;\n\
+                 const AUDIO_RING_VA: u64 = 0x0000_0038_0000_0000;\n\
+                 const AUDIO_RING_MAGIC: u32 = 0x4455_4141;\n\
+                 const SVC_WEB_ENGINE = \"abanto.web_engine\";\n\
+                 \n\
+                 const ServiceLookupResult = extern struct {{\n\
+                     service_id: u16,\n\
+                     reserved: u16,\n\
+                     flags: u32,\n\
+                     ipc_cap_handle: u64,\n\
+                     ipc_cap_tag: u64,\n\
+                 }};\n\
+                 \n\
+                 inline fn syscall4(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) i64 {{\n\
+                     return asm volatile (\"syscall\"\n\
+                         : [ret] \"={{rax}}\" (-> i64),\n\
+                         : [num] \"{{rax}}\" (num),\n\
+                           [a0] \"{{rdi}}\" (a0),\n\
+                           [a1] \"{{rsi}}\" (a1),\n\
+                           [a2] \"{{rdx}}\" (a2),\n\
+                           [a3] \"{{r10}}\" (a3),\n\
+                         : \"rcx\", \"r11\", \"memory\"\n\
+                     );\n\
+                 }}\n\
+                 \n\
+                 export fn _start() linksection(\".text._start\") callconv(.Naked) noreturn {{\n\
+                     asm volatile (\n\
+                         \"test %rdi, %rdi\\n\"\n\
+                         \"jz 1f\\n\"\n\
+                         \"call abanto_entry_v83\\n\"\n\
+                         \"1: mov $60, %rax\\n\"\n\
+                         \"xor %rdi, %rdi\\n\"\n\
+                         \"syscall\\n\"\n\
+                         \"2: pause\\n\"\n\
+                         \"jmp 2b\\n\"\n\
+                     );\n\
+                 }}\n\
+                 \n\
+                 export fn abanto_entry_v83(handoff_ptr: ?*const anyopaque) callconv(.C) void {{\n\
+                     _ = EXPECTED_ROLE;\n\
+                     const ptr = handoff_ptr orelse return;\n\
+                     const magic: *const u64 = @ptrCast(@alignCast(ptr));\n\
+                     if (magic.* != ABANTO_ABI_MAGIC) return;\n\
+                     const arena = syscall4(SYS_MMAP, 0, 4096, 0x3, 0x22);\n\
+                     if (arena > 0) {{\n\
+                         _ = syscall4(SYS_MUNMAP, @intCast(arena), 4096, 0, 0);\n\
+                     }}\n\
+                     const aring_magic: *const u32 = @ptrFromInt(AUDIO_RING_VA);\n\
+                     if (aring_magic.* == AUDIO_RING_MAGIC) {{\n\
+                         _ = syscall4(SYS_AUDIO_SUBMIT, 0, 0, 0, 0);\n\
+                     }}\n\
+                     var web_svc = ServiceLookupResult{{ .service_id = 0, .reserved = 0, .flags = 0, .ipc_cap_handle = 0, .ipc_cap_tag = 0 }};\n\
+                     _ = syscall4(SYS_LOOKUP_SERVICE, @intFromPtr(SVC_WEB_ENGINE.ptr), SVC_WEB_ENGINE.len, @intFromPtr(&web_svc), 0);\n\
+                 }}\n"
+            )
+        }
         PkgKind::Cli => format!(
             "// {name} - ABANTO Freestanding Zero-Heap Zig CLI App (.aep / AEP8 v2)\n\
              const ABANTO_ABI_MAGIC: u64 = 0x0000_3038_544E_4241;\n\
@@ -908,7 +1593,7 @@ fn generate_zig_template(name: &str, kind: PkgKind) -> String {
                  return 0;\n\
              }}\n"
         ),
-        PkgKind::Gui => format!(
+        PkgKind::AppGui => format!(
             "// {name} - ABANTO Freestanding Zero-Heap Zig GUI App (.aep / AEP8 v2)\n\
              const ABANTO_ABI_MAGIC: u64 = 0x0000_3038_544E_4241;\n\
              \n\
@@ -1064,14 +1749,28 @@ fn load_project_meta(proj_dir: &Path) -> ProjectMeta {
     }
 
     if !kind_set {
-        let src_cand = proj_dir.join("src/main.rs");
-        let c_cand = proj_dir.join("src/main.c");
-        let z_cand = proj_dir.join("src/main.zig");
-        for cand in [src_cand, c_cand, z_cand] {
-            if let Ok(src) = fs::read_to_string(&cand) {
-                if src.contains("module_init") && src.contains("module_unload") {
-                    meta.kind = PkgKind::Drv;
-                    break;
+        if proj_dir.join("linker/os-aos.ld").is_file() && !proj_dir.join("linker/gui-aui.ld").is_file() {
+            meta.kind = PkgKind::Os;
+        } else if proj_dir.join("linker/gui-aui.ld").is_file() && !proj_dir.join("linker/os-aos.ld").is_file() {
+            meta.kind = PkgKind::Gui;
+        } else {
+            let src_cand = proj_dir.join("src/main.rs");
+            let c_cand = proj_dir.join("src/main.c");
+            let z_cand = proj_dir.join("src/main.zig");
+            for cand in [src_cand, c_cand, z_cand] {
+                if let Ok(src) = fs::read_to_string(&cand) {
+                    if src.contains("module_init") && src.contains("module_unload") {
+                        meta.kind = PkgKind::Drv;
+                        break;
+                    }
+                    if src.contains("ABANTO_ROLE_ASUTRA_GUI") {
+                        meta.kind = PkgKind::Gui;
+                        break;
+                    }
+                    if src.contains("ABANTO_ROLE_ABANTO_OS") {
+                        meta.kind = PkgKind::Os;
+                        break;
+                    }
                 }
             }
         }
@@ -1172,15 +1871,12 @@ fn cmd_build(args: &[String]) {
         &proj,
         &format!("linker/{}", meta.kind.linker_script()),
         &format!("linker/{}", meta.kind.linker_script()),
-        if meta.kind.is_driver() {
-            "crates/sample-audio-driver/driver-adm.ld"
-        } else {
-            "crates/sample-videoplayer-app/app-aep.ld"
-        },
+        meta.kind.repo_linker_fallback(),
     );
     if !linker_script.is_file() {
         die(&format!("Linker script '{}' not found. Set ABANTO_SDK_HOME.", linker_script.display()));
     }
+    validate_linker_script_wx(&linker_script);
 
     let sdk_lib = find_asset(
         &proj,
@@ -1199,12 +1895,13 @@ fn cmd_build(args: &[String]) {
     } else {
         proj.join("include")
     };
+    validate_abi_v83_compat(&proj, &include_dir);
 
     let elf_path = build_dir.join(format!("{}.elf", meta.name));
     let out_path = out_override.unwrap_or_else(|| build_dir.join(format!("{}.{}", meta.name, meta.kind.ext())));
 
     println!(
-        "[abanto-forge] Building '{}' (lang={}, kind={}, zero-heap, linker={})",
+        "[abanto-forge] Building '{}' (lang={}, kind={}, zero-heap, ABI=v8.3, linker={})",
         meta.name,
         meta.lang.as_str(),
         meta.kind.as_str(),
@@ -1343,7 +2040,13 @@ fn cmd_build(args: &[String]) {
         }
     }
 
-    if meta.kind.is_driver() {
+    if meta.kind.is_system_module() {
+        let (magic, module_type, base_va) = match meta.kind {
+            PkgKind::Os => (MAGIC_AOS8, MODULE_TYPE_OS, ABANTO_OS_BASE_VA),
+            _ => (MAGIC_AUI8, MODULE_TYPE_GUI, ASUTRA_GUI_BASE_VA),
+        };
+        pack_system_module_v8(&elf_path, &out_path, magic, module_type, base_va);
+    } else if meta.kind.is_driver() {
         pack_adm_v2(
             &elf_path,
             &out_path,
@@ -1358,13 +2061,19 @@ fn cmd_build(args: &[String]) {
 
     if let Some(img_path) = install_img {
         let pkg_bytes = fs::read(&out_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", out_path.display())));
-        let vfs_path = if meta.kind.is_driver() {
+        let vfs_path = if meta.kind == PkgKind::Os {
+            format!("/system/{}.aos", meta.name)
+        } else if meta.kind == PkgKind::Gui {
+            format!("/system/{}.aui", meta.name)
+        } else if meta.kind.is_driver() {
             format!("/system/drivers/{}.adm", meta.name)
         } else {
             format!("/apps/{}.aep", meta.name)
         };
         inject_into_afs24_image(&img_path, &vfs_path, &pkg_bytes);
-        if meta.kind.is_driver() {
+        if meta.kind.is_system_module() {
+            println!("[abanto-forge] Installed into {} as abanto:/{vfs_path}", img_path.display());
+        } else if meta.kind.is_driver() {
             println!("[abanto-forge] Installed into {} as abanto://{}.adm", img_path.display(), vfs_path.trim_start_matches('/').trim_end_matches(".adm"));
             println!("[abanto-forge] In ABANTO-OS: amk driver verify abanto:/{vfs_path} && amk driver load abanto:/{vfs_path}");
         } else {
@@ -1380,6 +2089,83 @@ fn run_checked(cmd: &mut Command, tool_name: &str) {
         .unwrap_or_else(|e| die(&format!("Failed to spawn '{tool_name}': {e}")));
     if !status.success() {
         die(&format!("'{tool_name}' failed with status {status}"));
+    }
+}
+
+fn validate_linker_script_wx(linker_script: &Path) {
+    let text = fs::read_to_string(linker_script).unwrap_or_else(|e| {
+        die(&format!("Failed to read linker script '{}': {e}", linker_script.display()))
+    });
+    if !text.contains("PHDRS") {
+        die(&format!(
+            "Linker script '{}' is missing PHDRS strict W^X segments (text/rodata/data)",
+            linker_script.display()
+        ));
+    }
+    if text.contains("FLAGS(7)") || text.contains("FLAGS(0x7)") {
+        die(&format!(
+            "Linker script '{}' requests RWX (FLAGS(7)) segment; strict W^X forbids W+X",
+            linker_script.display()
+        ));
+    }
+    let align_count = text.matches("ALIGN(0x1000)").count();
+    if align_count < 2
+        || !text.contains(".text")
+        || !text.contains(".rodata")
+        || !text.contains(".data")
+        || !text.contains(".bss")
+    {
+        die(&format!(
+            "Linker script '{}' must enforce ALIGN(0x1000) page boundaries between .text (R+X), .rodata (R+NX), and .data/.bss (RW+NX)",
+            linker_script.display()
+        ));
+    }
+}
+
+fn validate_abi_v83_compat(proj_dir: &Path, include_dir: &Path) {
+    let sdk_h = include_dir.join("abanto_sdk.h");
+    if sdk_h.is_file() {
+        if let Ok(hdr) = fs::read_to_string(&sdk_h) {
+            for (sym, desc) in [
+                ("ABANTO_SYS_MMAP", "Syscall 33 (Mmap)"),
+                ("ABANTO_SYS_MUNMAP", "Syscall 34 (Munmap)"),
+                ("ABANTO_SYS_AUDIO_SUBMIT", "Syscall 37 (AudioSubmit)"),
+                ("ABANTO_SYS_LOOKUP_SERVICE", "Syscall 38 (LookupService)"),
+                ("AsutraAudioRing", "AsutraAudioRing (64 KiB page-aligned SPSC ring)"),
+                ("0x0000003800000000", "AUDIO_RING_VA (0x0000_0038_0000_0000)"),
+            ] {
+                if !hdr.contains(sym) {
+                    eprintln!(
+                        "[abanto-forge] WARN: '{}' is missing ABI v8.3 symbol {desc} ({sym}); update abanto-sdk-kit headers",
+                        sdk_h.display()
+                    );
+                }
+            }
+        }
+    }
+    let drv_h = include_dir.join("abanto_drv.h");
+    if drv_h.is_file() {
+        if let Ok(hdr) = fs::read_to_string(&drv_h) {
+            if !hdr.contains("ABANTO_DRV_SYS_AUDIO_SUBMIT")
+                || !hdr.contains("ABANTO_DRV_SYS_LOOKUP_SERVICE")
+            {
+                eprintln!(
+                    "[abanto-forge] WARN: '{}' is missing ABI v8.3 Syscall 37/38 constants; update abanto-sdk-kit headers",
+                    drv_h.display()
+                );
+            }
+        }
+    }
+    for rel in ["src/main.rs", "src/main.c", "src/main.cpp", "src/main.zig"] {
+        let p = proj_dir.join(rel);
+        if let Ok(src) = fs::read_to_string(&p) {
+            if src.contains("ADM_ID_AWE") {
+                die(&format!(
+                    "ABI v8.3 violation in '{}': hardcoded ADM_ID_AWE is forbidden; use Syscall 38 (LookupService) dynamically",
+                    p.display()
+                ));
+            }
+        }
     }
 }
 
@@ -1885,7 +2671,7 @@ fn strip_and_extract_flat(
     base_va: u64,
     entry_sym: &str,
     exit_sym: &str,
-) -> (Vec<u8>, u32, u32, u32) {
+) -> (Vec<u8>, u32, u32, u32, u32, u32) {
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" {
         die(&format!("{} is not a valid ELF64 binary", elf_path.display()));
     }
@@ -1926,6 +2712,8 @@ fn strip_and_extract_flat(
 
     let mut init_end = base_va;
     let mut mem_end = base_va;
+    let mut text_end = base_va;
+    let mut rodata_end = base_va;
     let mut segments: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
@@ -1935,6 +2723,7 @@ fn strip_and_extract_flat(
         if read_u32_le(&working_elf, off) != 1 {
             continue;
         }
+        let p_flags = read_u32_le(&working_elf, off + 4);
         let p_offset = read_u64_le(&working_elf, off + 8) as usize;
         let p_vaddr = read_u64_le(&working_elf, off + 16);
         let p_filesz = read_u64_le(&working_elf, off + 32) as usize;
@@ -1942,8 +2731,25 @@ fn strip_and_extract_flat(
         if p_memsz == 0 {
             continue;
         }
+        if (p_flags & 3) == 3 {
+            die(&format!(
+                "Strict W^X violation in {}: PT_LOAD segment at {p_vaddr:#x} is both PF_W and PF_X (RWX)",
+                elf_path.display()
+            ));
+        }
         if p_vaddr < base_va {
             die(&format!("Segment VA {p_vaddr:#x} below base VA {base_va:#x}"));
+        }
+        if (p_vaddr % PAGE_SIZE_4K) != 0 {
+            die(&format!(
+                "W^X alignment violation in {}: PT_LOAD segment VA {p_vaddr:#x} is not 4 KiB page-aligned (ALIGN(0x1000))",
+                elf_path.display()
+            ));
+        }
+        if (p_flags & 1) != 0 {
+            text_end = text_end.max(p_vaddr + p_memsz as u64);
+        } else if (p_flags & 2) == 0 {
+            rodata_end = rodata_end.max(p_vaddr + p_memsz as u64);
         }
         if p_filesz > 0 {
             if p_offset.checked_add(p_filesz).map_or(true, |end| end > working_elf.len()) {
@@ -1969,12 +2775,29 @@ fn strip_and_extract_flat(
         }
     }
 
-    (payload, bss_len, (entry_va - base_va) as u32, (exit_va - base_va) as u32)
+    let text_pages = ((text_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let rodata_end_pages = ((rodata_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let rodata_pages = rodata_end_pages.saturating_sub(text_pages);
+    if text_pages == 0 {
+        die(&format!(
+            "Strict W^X violation in {}: no executable R+X .text segment found",
+            elf_path.display()
+        ));
+    }
+
+    (
+        payload,
+        bss_len,
+        (entry_va - base_va) as u32,
+        (exit_va - base_va) as u32,
+        text_pages,
+        rodata_pages,
+    )
 }
 
 fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, window_flags: u16) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
-    let (payload, bss_len, entry_offset, exit_offset) =
+    let (payload, bss_len, entry_offset, exit_offset, text_pages, rodata_pages) =
         strip_and_extract_flat(&elf, elf_path, AEP_APP_BASE_VA, "app_main", "app_close");
     let body_len = AEP_PQC_ENVELOPE_SIZE + payload.len();
     let flagged = window_flags | AEP8_FLAG_PQC_ENCRYPTED;
@@ -2024,7 +2847,11 @@ fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, wind
     env[4..6].copy_from_slice(&AEP_PQC_VERSION.to_le_bytes());
     env[6..8].copy_from_slice(&AEP_PQC_CIPHER_MLKEM512_CHACHA_SLHDSA.to_le_bytes());
     env[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    env[12..16].copy_from_slice(&(AEP_ENV_FLAG_STRIPPED | AEP_ENV_FLAG_NO_ARCHIVE).to_le_bytes());
+    let aep_env_flags = AEP_ENV_FLAG_STRIPPED
+        | AEP_ENV_FLAG_NO_ARCHIVE
+        | ((text_pages & 0xFFF) << 8)
+        | ((rodata_pages & 0xFFF) << 20);
+    env[12..16].copy_from_slice(&aep_env_flags.to_le_bytes());
     env[16..16 + MLKEM_CT_BYTES].copy_from_slice(&kem_ct);
     env[784..796].copy_from_slice(&nonce);
 
@@ -2063,7 +2890,7 @@ fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, wind
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Sealed AEP8 v2 (PQC8 ML-KEM-512+SHAKE-256+ChaCha20-Poly1305+SLH-DSA): {} (id={}, rev={}, main=+{entry_offset:#x}, close=+{exit_offset:#x}, pt={}B, bss={}B, total={}B)",
+        "[abanto-forge] Sealed AEP8 v2 (PQC8 ML-KEM-512+SHAKE-256+ChaCha20-Poly1305+SLH-DSA): {} (id={}, rev={}, main=+{entry_offset:#x}, close=+{exit_offset:#x}, pt={}B, bss={}B, total={}B, W^X=text:{text_pages}p/rodata:{rodata_pages}p, ABI=v8.3)",
         out_path.display(),
         app_id,
         app_rev,
@@ -2082,7 +2909,7 @@ fn pack_adm_v2(
     seal_payload: bool,
 ) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
-    let (payload, bss_len, entry_offset, unload_offset) =
+    let (payload, bss_len, entry_offset, unload_offset, text_pages, rodata_pages) =
         strip_and_extract_flat(&elf, elf_path, ADM_MODULE_BASE_VA, "module_init", "module_unload");
     let body_len = ADM_PQC_ENVELOPE_SIZE + payload.len();
 
@@ -2135,14 +2962,14 @@ fn pack_adm_v2(
     env[4..6].copy_from_slice(&ADM_PQC_VERSION.to_le_bytes());
     env[6..8].copy_from_slice(&sec_flags.to_le_bytes());
     env[8..10].copy_from_slice(&ADM_PQC_CIPHER_MLKEM512_CHACHA_SLHDSA.to_le_bytes());
-    env[10..12].copy_from_slice(&0u16.to_le_bytes());
+    env[10..12].copy_from_slice(&(text_pages.min(u16::MAX as u32) as u16).to_le_bytes());
     env[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     env[16..20].copy_from_slice(&entry_offset.to_le_bytes());
     env[20..24].copy_from_slice(&unload_offset.to_le_bytes());
     env[24..26].copy_from_slice(&pci_vendor_id.to_le_bytes());
     env[26..28].copy_from_slice(&pci_device_id.to_le_bytes());
     env[28..30].copy_from_slice(&module_id.to_le_bytes());
-    env[30..32].copy_from_slice(&0u16.to_le_bytes());
+    env[30..32].copy_from_slice(&(rodata_pages.min(u16::MAX as u32) as u16).to_le_bytes());
     env[32..32 + MLKEM_CT_BYTES].copy_from_slice(&kem_ct);
     env[800..812].copy_from_slice(&nonce);
 
@@ -2181,7 +3008,7 @@ fn pack_adm_v2(
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Sealed ADM8 v2 ({}): {} (id={}, vid:did={pci_vendor_id:04x}:{pci_device_id:04x}, init=+{entry_offset:#x}, unload=+{unload_offset:#x}, drv={}B, bss={}B, total={}B)",
+        "[abanto-forge] Sealed ADM8 v2 ({}): {} (id={}, vid:did={pci_vendor_id:04x}:{pci_device_id:04x}, init=+{entry_offset:#x}, unload=+{unload_offset:#x}, drv={}B, bss={}B, total={}B, W^X=text:{text_pages}p/rodata:{rodata_pages}p, ABI=v8.3)",
         if seal_payload { "ADMS signed+sealed" } else { "ADMS signed" },
         out_path.display(),
         module_id,
@@ -2191,13 +3018,175 @@ fn pack_adm_v2(
     );
 }
 
+fn pack_system_module_v8(
+    elf_path: &Path,
+    out_path: &Path,
+    magic: [u8; 4],
+    module_type: u16,
+    base_va: u64,
+) {
+    let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
+    if elf.len() < 64 || &elf[0..4] != b"\x7FELF" {
+        die(&format!("{} is not a valid ELF64 binary", elf_path.display()));
+    }
+    let e_entry = read_u64_le(&elf, 24);
+    let entry_va = find_elf64_symbol_vaddr(&elf, "_start").unwrap_or(e_entry);
+    if entry_va < base_va {
+        die(&format!("_start VA {entry_va:#x} below canonical base VA {base_va:#x}"));
+    }
+
+    let tmp_stripped = env::temp_dir().join(format!("abanto_forge_sys_strip_{}.elf", std::process::id()));
+    let mut working_elf = elf.clone();
+    if fs::write(&tmp_stripped, &elf).is_ok() {
+        let stripped_ok = ["llvm-strip", "strip"].iter().any(|tool| {
+            Command::new(tool)
+                .arg("--strip-all")
+                .arg(&tmp_stripped)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        if stripped_ok {
+            if let Ok(cleaned) = fs::read(&tmp_stripped) {
+                if cleaned.len() >= 64 && &cleaned[0..4] == b"\x7FELF" {
+                    working_elf = cleaned;
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_stripped);
+    }
+
+    let e_phoff = read_u64_le(&working_elf, 32) as usize;
+    let e_phentsize = read_u16_le(&working_elf, 54) as usize;
+    let e_phnum = read_u16_le(&working_elf, 56) as usize;
+
+    let mut init_end = base_va;
+    let mut mem_end = base_va;
+    let mut text_end = base_va;
+    let mut rodata_end = base_va;
+    let mut segments: Vec<(usize, u64, usize)> = Vec::new();
+    for i in 0..e_phnum {
+        let off = e_phoff + i * e_phentsize;
+        if off + 48 > working_elf.len() {
+            break;
+        }
+        if read_u32_le(&working_elf, off) != 1 {
+            continue;
+        }
+        let p_flags = read_u32_le(&working_elf, off + 4);
+        let p_offset = read_u64_le(&working_elf, off + 8) as usize;
+        let p_vaddr = read_u64_le(&working_elf, off + 16);
+        let p_filesz = read_u64_le(&working_elf, off + 32) as usize;
+        let p_memsz = read_u64_le(&working_elf, off + 40) as usize;
+        if p_memsz == 0 {
+            continue;
+        }
+        if (p_flags & 3) == 3 {
+            die(&format!(
+                "Strict W^X violation in {}: PT_LOAD segment at {p_vaddr:#x} is both PF_W and PF_X (RWX)",
+                elf_path.display()
+            ));
+        }
+        if p_vaddr < base_va {
+            die(&format!("Segment VA {p_vaddr:#x} below canonical base VA {base_va:#x}"));
+        }
+        if (p_vaddr % PAGE_SIZE_4K) != 0 {
+            die(&format!(
+                "W^X alignment violation in {}: PT_LOAD segment VA {p_vaddr:#x} is not 4 KiB page-aligned (ALIGN(0x1000))",
+                elf_path.display()
+            ));
+        }
+        if (p_flags & 1) != 0 {
+            text_end = text_end.max(p_vaddr + p_memsz as u64);
+        } else if (p_flags & 2) == 0 {
+            rodata_end = rodata_end.max(p_vaddr + p_memsz as u64);
+        }
+        if p_filesz > 0 {
+            if p_offset.checked_add(p_filesz).map_or(true, |end| end > working_elf.len()) {
+                die(&format!("Segment offset/filesz out of bounds in {}", elf_path.display()));
+            }
+            init_end = init_end.max(p_vaddr + p_filesz as u64);
+        }
+        mem_end = mem_end.max(p_vaddr + p_memsz as u64);
+        segments.push((p_offset, p_vaddr, p_filesz));
+    }
+
+    if segments.is_empty() || mem_end <= base_va {
+        die(&format!("No usable PT_LOAD segments in {}", elf_path.display()));
+    }
+    if entry_va >= mem_end {
+        die(&format!("_start VA {entry_va:#x} outside [{base_va:#x}..{mem_end:#x})"));
+    }
+
+    let payload_size = (mem_end - base_va) as usize;
+    let mut payload = vec![0u8; payload_size];
+    for (p_offset, p_vaddr, p_filesz) in segments {
+        if p_filesz > 0 {
+            let rel = (p_vaddr - base_va) as usize;
+            payload[rel..rel + p_filesz].copy_from_slice(&working_elf[p_offset..p_offset + p_filesz]);
+        }
+    }
+
+    let text_pages = ((text_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let rodata_end_pages = ((rodata_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let rodata_pages = rodata_end_pages.saturating_sub(text_pages);
+    let init_pages = ((init_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let total_pages = ((mem_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let data_pages = init_pages.saturating_sub(text_pages.saturating_add(rodata_pages));
+    let bss_pages = total_pages.saturating_sub(init_pages);
+    if text_pages == 0 {
+        die(&format!(
+            "Strict W^X violation in {}: no executable R+X .text segment found",
+            elf_path.display()
+        ));
+    }
+
+    let entry_offset = entry_va - base_va;
+    let checksum = fnv1a_64(&payload);
+
+    // Optional 32-byte ABWX trailer appended right after FNV-verified payload for strict W^X metadata.
+    let mut trailer = [0u8; 32];
+    trailer[0..4].copy_from_slice(&ABANTO_WX_TRAILER_MAGIC);
+    trailer[4..6].copy_from_slice(&ABANTO_WX_TRAILER_VERSION.to_le_bytes());
+    trailer[6..8].copy_from_slice(&0u16.to_le_bytes());
+    trailer[8..12].copy_from_slice(&text_pages.to_le_bytes());
+    trailer[12..16].copy_from_slice(&rodata_pages.to_le_bytes());
+    trailer[16..20].copy_from_slice(&data_pages.to_le_bytes());
+    trailer[20..24].copy_from_slice(&bss_pages.to_le_bytes());
+    trailer[24..28].copy_from_slice(&ABANTO_ABI_TAG_V83.to_le_bytes());
+    trailer[28..32].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut out = Vec::with_capacity(32 + payload.len() + 32);
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
+    out.extend_from_slice(&module_type.to_le_bytes());
+    out.extend_from_slice(&entry_offset.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&trailer);
+
+    if out.windows(4).any(|w| w == b"\x7FELF" || w == b"PK\x03\x04") {
+        die("Refusing to emit unstripped container signature inside AOS8/AUI8 binary");
+    }
+
+    fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
+    println!(
+        "[abanto-forge] Packed {} v8 ({}): base={base_va:#010x} type={module_type} _start=+{entry_offset:#x} payload={}B total={}B fnv64={checksum:#018x} | W^X=OK(text:{text_pages}p/rodata:{rodata_pages}p/data:{data_pages}p/bss:{bss_pages}p) ABI=v8.3",
+        core::str::from_utf8(&magic).unwrap_or("????"),
+        out_path.display(),
+        payload.len(),
+        out.len()
+    );
+}
+
 // ============================================================================
-// Artifact Verification (`abanto-forge verify <file.aep|file.adm>`)
+// Artifact Verification (`abanto-forge verify <file.aep|file.adm|file.aos|file.aui>`)
 // ============================================================================
 
 fn cmd_verify(args: &[String]) {
     if args.len() != 1 {
-        die("Usage: abanto-forge verify <artifact.aep|artifact.adm>");
+        die("Usage: abanto-forge verify <artifact.aep|artifact.adm|artifact.aos|artifact.aui>");
     }
     let path = Path::new(&args[0]);
     let data = fs::read(path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", path.display())));
@@ -2209,6 +3198,87 @@ fn cmd_verify(args: &[String]) {
     let version = read_u16_le(&data, 4);
     if version != ABANTO_BIN_VERSION {
         die(&format!("Unsupported binary version {version:#06x} (expected {ABANTO_BIN_VERSION:#06x})"));
+    }
+
+    if magic == MAGIC_AOS8 || magic == MAGIC_AUI8 {
+        let (expected_type, base_va, label) = if magic == MAGIC_AOS8 {
+            (MODULE_TYPE_OS, ABANTO_OS_BASE_VA, "AOS8")
+        } else {
+            (MODULE_TYPE_GUI, ASUTRA_GUI_BASE_VA, "AUI8")
+        };
+        let mod_type = read_u16_le(&data, 6);
+        if mod_type != expected_type {
+            die(&format!("{label} module_type mismatch (header={mod_type}, expected={expected_type})"));
+        }
+        let entry_off = read_u64_le(&data, 8);
+        let payload_len_u64 = read_u64_le(&data, 16);
+        let stored_fnv = read_u64_le(&data, 24);
+        if payload_len_u64 == 0 {
+            die(&format!("Empty {label} payload"));
+        }
+        let payload_len = usize::try_from(payload_len_u64)
+            .unwrap_or_else(|_| die(&format!("{label} payload_size exceeds host usize")));
+        let payload_end = 32usize
+            .checked_add(payload_len)
+            .unwrap_or_else(|| die(&format!("{label} payload_size overflow")));
+        if data.len() < payload_end {
+            die(&format!("{label} truncated payload (needed={payload_end}, actual={})", data.len()));
+        }
+        if entry_off >= payload_len_u64 {
+            die(&format!("{label} entry_offset {entry_off:#x} out of payload bounds ({payload_len_u64:#x})"));
+        }
+        let payload = &data[32..payload_end];
+        let actual_fnv = fnv1a_64(payload);
+        if actual_fnv != stored_fnv {
+            die(&format!("{label} FNV-1a 64 checksum mismatch (header={stored_fnv:#018x}, actual={actual_fnv:#018x})"));
+        }
+        if data.windows(4).any(|w| w == b"\x7FELF" || w == b"PK\x03\x04") {
+            die(&format!("Container signature leak detected in {label} binary"));
+        }
+        let total_pages = ((payload_len.saturating_add(4095)) / 4096) as u32;
+        let (wx_status, abi_status) = if data.len() >= payload_end + 32
+            && &data[payload_end..payload_end + 4] == &ABANTO_WX_TRAILER_MAGIC
+        {
+            let tail = &data[payload_end..payload_end + 32];
+            let tr_ver = read_u16_le(tail, 4);
+            if tr_ver != ABANTO_WX_TRAILER_VERSION {
+                die(&format!("{label} ABWX trailer version mismatch (got {tr_ver}, expected {ABANTO_WX_TRAILER_VERSION})"));
+            }
+            let text_pages = read_u32_le(tail, 8);
+            let rodata_pages = read_u32_le(tail, 12);
+            let data_pages = read_u32_le(tail, 16);
+            let bss_pages = read_u32_le(tail, 20);
+            let abi_tag = read_u32_le(tail, 24);
+            let sum_pages = text_pages
+                .saturating_add(rodata_pages)
+                .saturating_add(data_pages)
+                .saturating_add(bss_pages);
+            if text_pages == 0 {
+                die(&format!("Strict W^X violation in {label} ABWX trailer: text_pages == 0"));
+            }
+            if sum_pages > total_pages {
+                die(&format!(
+                    "W^X segment metadata overflow in {label} ABWX trailer (sum={sum_pages}p > total={total_pages}p)"
+                ));
+            }
+            let abi_str = if abi_tag == ABANTO_ABI_TAG_V83 {
+                format!("v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B)")
+            } else {
+                format!("tag={abi_tag:#010x}")
+            };
+            (
+                format!("OK(text={text_pages}p,rodata={rodata_pages}p,data={data_pages}p,bss={bss_pages}p)"),
+                abi_str,
+            )
+        } else {
+            ("WARN(no-abwx-trailer)".to_string(), "v8.0-compat".to_string())
+        };
+        println!(
+            "[abanto-forge] OK {label}: {} | base={base_va:#010x} type={mod_type} _start=+{entry_off:#x} payload={payload_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}",
+            path.display(),
+            data.len()
+        );
+        return;
     }
 
     let entry_off = read_u32_le(&data, 12);
@@ -2298,8 +3368,21 @@ fn cmd_verify(args: &[String]) {
             if pt_len.checked_add(bss_len as usize).is_none() {
                 die("PQC8 pt_len + bss_len overflows usize");
             }
+            let text_pages = (env_flags >> 8) & 0xFFF;
+            let rodata_pages = (env_flags >> 20) & 0xFFF;
+            let total_pages = ((pt_len.saturating_add(4095)) / 4096) as u32;
+            let wx_status = if text_pages > 0 {
+                if text_pages.saturating_add(rodata_pages) > total_pages {
+                    die(&format!(
+                        "W^X segment metadata overflow in PQC8 (text={text_pages}p + rodata={rodata_pages}p > total={total_pages}p)"
+                    ));
+                }
+                format!("OK(text={text_pages}p,rodata={rodata_pages}p,data={}p)", total_pages.saturating_sub(text_pages + rodata_pages))
+            } else {
+                "WARN(unsplit)".to_string()
+            };
             println!(
-                "[abanto-forge] OK AEP8 v2 (PQC8 sealed): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} flags={env_flags:#x} main=+{entry_off:#x} close=+{exit_off:#x} pt={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
+                "[abanto-forge] OK AEP8 v2 (PQC8 sealed): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} flags={env_flags:#x} main=+{entry_off:#x} close=+{exit_off:#x} pt={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI=v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B) ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
                 path.display(),
                 data.len()
             );
@@ -2380,9 +3463,22 @@ fn cmd_verify(args: &[String]) {
             if pt_len.checked_add(bss_len as usize).is_none() {
                 die("ADMS pt_len + bss_len overflows usize");
             }
+            let text_pages = read_u16_le(env, 10) as u32;
+            let rodata_pages = read_u16_le(env, 30) as u32;
+            let total_pages = ((pt_len.saturating_add(4095)) / 4096) as u32;
+            let wx_status = if text_pages > 0 {
+                if text_pages.saturating_add(rodata_pages) > total_pages {
+                    die(&format!(
+                        "W^X segment metadata overflow in ADMS (text={text_pages}p + rodata={rodata_pages}p > total={total_pages}p)"
+                    ));
+                }
+                format!("OK(text={text_pages}p,rodata={rodata_pages}p,data={}p)", total_pages.saturating_sub(text_pages + rodata_pages))
+            } else {
+                "WARN(unsplit)".to_string()
+            };
             let sealed = (sec_flags & ADM_SEC_FLAG_SEALED) != 0;
             println!(
-                "[abanto-forge] OK ADM8 v2 (ADMS {}): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} drv={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
+                "[abanto-forge] OK ADM8 v2 (ADMS {}): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} drv={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI=v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B) ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
                 if sealed { "signed+sealed" } else { "signed" },
                 path.display(),
                 data.len()
@@ -2399,7 +3495,7 @@ fn cmd_verify(args: &[String]) {
         }
     } else {
         die(&format!(
-            "Unrecognized magic {:02x}{:02x}{:02x}{:02x} (expected AEP8 or ADM8)",
+            "Unrecognized magic {:02x}{:02x}{:02x}{:02x} (expected AEP8, ADM8, AOS8, or AUI8)",
             magic[0], magic[1], magic[2], magic[3]
         ));
     }

@@ -342,10 +342,15 @@ ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
  *   (Slots 17..=20 are already occupied by PowerControl=17 and NetSocket*=18..=20.)
  * ========================================================================= */
 
+#define ABANTO_ABI_VERSION_MAJOR    8u
+#define ABANTO_ABI_VERSION_MINOR    3u
+
 #define ABANTO_SYS_MMAP             UINT64_C(33)
 #define ABANTO_SYS_MUNMAP           UINT64_C(34)
 #define ABANTO_SYS_CLONE            UINT64_C(35)
 #define ABANTO_SYS_FUTEX            UINT64_C(36)
+#define ABANTO_SYS_AUDIO_SUBMIT     UINT64_C(37)
+#define ABANTO_SYS_LOOKUP_SERVICE   UINT64_C(38)
 #define ABANTO_SYS_EXIT_DOMAIN      UINT64_C(60)
 
 #ifndef SYS_MMAP
@@ -360,6 +365,141 @@ ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
 #ifndef SYS_FUTEX
 #define SYS_FUTEX                   ABANTO_SYS_FUTEX
 #endif
+#ifndef SYS_AUDIO_SUBMIT
+#define SYS_AUDIO_SUBMIT            ABANTO_SYS_AUDIO_SUBMIT
+#endif
+#ifndef SYS_LOOKUP_SERVICE
+#define SYS_LOOKUP_SERVICE          ABANTO_SYS_LOOKUP_SERVICE
+#endif
+
+/* Kernel ABI v8.3 Lock-Free SPSC Shared PCM Audio Ring (`AsutraAudioRing`) */
+#define ABANTO_AUDIO_RING_VA           UINT64_C(0x0000003800000000)
+#define ABANTO_AUDIO_RING_MAGIC        ((uint32_t)0x44554141u) /* "AAUD" */
+#define ABANTO_AUDIO_RING_VERSION      ((uint16_t)1u)
+#define ABANTO_AUDIO_RING_MAX_BYTES    ((size_t)65536u)
+#define ABANTO_AUDIO_RING_HEADER_BYTES ((size_t)64u)
+#define ABANTO_AUDIO_RING_DATA_BYTES   (ABANTO_AUDIO_RING_MAX_BYTES - ABANTO_AUDIO_RING_HEADER_BYTES)
+#define ABANTO_AUDIO_SAMPLE_RATE_HZ    ((uint32_t)48000u)
+#define ABANTO_AUDIO_CHANNELS_STEREO   ((uint16_t)2u)
+#define ABANTO_AUDIO_FORMAT_PCM_S16LE  ((uint16_t)1u)
+
+typedef struct __attribute__((aligned(4096))) AsutraAudioRing {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t channels;
+    uint32_t sample_rate;
+    uint16_t format;
+    uint16_t flags;
+    uint32_t data_bytes;
+    uint32_t _pad0;
+    uint32_t write_pos;
+    uint32_t read_pos;
+    uint64_t submitted_frames;
+    uint64_t consumed_frames;
+    uint8_t  _hdr_pad[16];
+    uint8_t  samples[ABANTO_AUDIO_RING_DATA_BYTES];
+} AsutraAudioRing;
+
+typedef struct AbantoServiceLookupResult {
+    uint16_t service_id;
+    uint16_t reserved;
+    uint32_t flags;
+    uint64_t ipc_cap_handle;
+    uint64_t ipc_cap_tag;
+} AbantoServiceLookupResult;
+
+/* Custom OS Shell (.aos / AOS8) & Desktop Compositor (.aui / AUI8) ABI v8.3 */
+#define ABANTO_OS_BASE_VA              UINT64_C(0x0000000000400000)
+#define ASUTRA_GUI_BASE_VA             UINT64_C(0x0000000000800000)
+#define ABANTO_MAX_HANDOFF_CAPS        ((size_t)16u)
+#define ABANTO_ROLE_UNKNOWN            ((uint32_t)0u)
+#define ABANTO_ROLE_ABANTO_OS          ((uint32_t)1u)
+#define ABANTO_ROLE_ASUTRA_GUI         ((uint32_t)2u)
+#define ABANTO_ROLE_USER_SERVICE       ((uint32_t)3u)
+
+typedef struct AbantoHardwareInventoryHeader {
+    uint64_t total_usable_ram_bytes;
+    uint64_t acpi_rsdp_phys;
+    uint32_t pci_device_count;
+    uint32_t nvme_controller_count;
+    uint32_t gpu_controller_count;
+    uint32_t xhci_controller_count;
+    uint32_t nic_controller_count;
+    uint32_t online_cpu_count;
+    uint32_t gop_width;
+    uint32_t gop_height;
+    uint32_t gop_pitch;
+    uint32_t gop_bpp;
+} AbantoHardwareInventoryHeader;
+
+typedef struct __attribute__((aligned(4096))) BootHandoffBlock {
+    uint64_t                      abi_magic;
+    uint16_t                      abi_major;
+    uint16_t                      abi_minor;
+    uint32_t                      role;
+    uint64_t                      domain_id;
+    uint32_t                      capability_count;
+    uint32_t                      _pad;
+    AbantoHardwareInventoryHeader hardware;
+    AbantoCapabilityToken         capabilities[ABANTO_MAX_HANDOFF_CAPS];
+} BootHandoffBlock;
+
+#define ASUTRA_RING_CAPACITY           ((size_t)256u)
+#define ASUTRA_RING_MAGIC              UINT64_C(0x474E524154535541)
+#define ASUTRA_SHADER_INLINE_BYTES     ((size_t)92u)
+
+#define ASUTRA_OP_NOP                  ((uint32_t)0u)
+#define ASUTRA_OP_CLEAR_SCANOUT        ((uint32_t)1u)
+#define ASUTRA_OP_DRAW_SPATIAL_PANEL   ((uint32_t)2u)
+#define ASUTRA_OP_DRAW_COMPUTE_QUAD    ((uint32_t)3u)
+#define ASUTRA_OP_UPLOAD_SHADER        ((uint32_t)4u)
+#define ASUTRA_OP_DRAW_CURSOR          ((uint32_t)5u)
+#define ASUTRA_OP_PRESENT_FLIP         ((uint32_t)6u)
+#define ASUTRA_OP_FENCE_SIGNAL         ((uint32_t)7u)
+#define ASUTRA_OP_DRAW_TEXT            ((uint32_t)8u)
+
+#define ABANTO_CAP_KIND_GPU_RING       ((uint32_t)3u)
+#define ABANTO_CAP_KIND_AUDIO_PCM_RING ((uint32_t)19u)
+#define ABANTO_CAP_RIGHT_AUDIO_PCM_IO  (UINT64_C(1) << 20)
+
+typedef struct __attribute__((aligned(64))) AsutraGpuCommand {
+    uint32_t opcode;
+    uint32_t flags;
+    int32_t  x;
+    int32_t  y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t primary_color;
+    uint32_t secondary_color;
+    uint32_t shader_slot;
+    uint32_t payload_len;
+    uint16_t corner_radius;
+    uint8_t  alpha;
+    uint8_t  glow_intensity;
+    uint64_t fence_value;
+    uint8_t  payload[ASUTRA_SHADER_INLINE_BYTES];
+} AsutraGpuCommand;
+
+typedef struct __attribute__((aligned(64))) AsutraRingCursor {
+    uint32_t value;
+    uint8_t  _pad[60];
+} AsutraRingCursor;
+
+typedef struct __attribute__((aligned(4096))) AsutraCommandRing {
+    uint64_t         magic;
+    uint32_t         version;
+    uint32_t         capacity;
+    uint32_t         scanout_width;
+    uint32_t         scanout_height;
+    uint32_t         scanout_pitch;
+    uint32_t         scanout_bpp;
+    uint64_t         completed_fence;
+    uint64_t         dropped_packets;
+    uint8_t          _hdr_pad[16];
+    AsutraRingCursor tail;
+    AsutraRingCursor head;
+    AsutraGpuCommand slots[ASUTRA_RING_CAPACITY];
+} AsutraCommandRing;
 
 #define ABANTO_PROT_NONE            UINT64_C(0x0)
 #define ABANTO_PROT_READ            UINT64_C(0x1)
@@ -513,6 +653,64 @@ static inline intptr_t abanto_futex_wake(
         (uint64_t)(uintptr_t)uaddr,
         (uint64_t)ABANTO_FUTEX_WAKE,
         (uint64_t)wake_count,
+        0
+    );
+}
+
+/**
+ * @brief ABI v8.3 explicit virtual memory mapping helper (`SYS_MMAP` = 33).
+ */
+static inline void *abanto_sys_mmap_v83(
+    void *addr_hint,
+    size_t len,
+    uint64_t prot,
+    uint64_t flags
+) {
+    return abanto_mmap(addr_hint, len, prot, flags);
+}
+
+/**
+ * @brief ABI v8.3 explicit virtual memory unmap helper (`SYS_MUNMAP` = 34).
+ */
+static inline int abanto_sys_munmap_v83(void *addr, size_t len) {
+    return abanto_munmap(addr, len);
+}
+
+/**
+ * @brief Submits/drains verified PCM frames on the shared 64 KiB `AsutraAudioRing` (`SYS_AUDIO_SUBMIT` = 37).
+ * @return Total ring frames validated/submitted (>= 0), or negative error code.
+ */
+static inline intptr_t abanto_audio_submit(
+    uint64_t audio_cap,
+    uint64_t submitted_frames,
+    uint64_t flags
+) {
+    return abanto_syscall4_raw(
+        ABANTO_SYS_AUDIO_SUBMIT,
+        audio_cap,
+        submitted_frames,
+        flags,
+        0
+    );
+}
+
+/**
+ * @brief Dynamically resolves a kernel-registered `.adm` service by ASCII name (`SYS_LOOKUP_SERVICE` = 38).
+ * @return Dynamic service_id (>= 1) on success, or negative error code if not found.
+ */
+static inline intptr_t abanto_lookup_service(
+    const uint8_t *name_ptr,
+    size_t name_len,
+    AbantoServiceLookupResult *out_res
+) {
+    if (name_ptr == NULL || name_len == 0 || name_len > ABANTO_SERVICE_NAME_MAX || out_res == NULL) {
+        return ABANTO_ERR_INVALID_NAME;
+    }
+    return abanto_syscall4_raw(
+        ABANTO_SYS_LOOKUP_SERVICE,
+        (uint64_t)(uintptr_t)name_ptr,
+        (uint64_t)name_len,
+        (uint64_t)(uintptr_t)out_res,
         0
     );
 }

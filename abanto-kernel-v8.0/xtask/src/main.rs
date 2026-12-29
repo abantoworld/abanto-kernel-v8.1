@@ -3526,6 +3526,8 @@ fn export_sdk_kit(root: &Path) {
         ("crates/abanto-sdk/include/abanto_drv.h", inc_dir.join("abanto_drv.h")),
         ("crates/sample-videoplayer-app/app-aep.ld", lnk_dir.join("app-aep.ld")),
         ("crates/sample-audio-driver/driver-adm.ld", lnk_dir.join("driver-adm.ld")),
+        ("crates/abanto-os/user-os.ld", lnk_dir.join("os-aos.ld")),
+        ("crates/asutra-gui/user-gui.ld", lnk_dir.join("gui-aui.ld")),
         ("crates/abanto-sdk/examples/hello_c_app.c", ex_dir.join("hello_c_app.c")),
         ("crates/abanto-sdk/examples/hello_c_drv.c", ex_dir.join("hello_c_drv.c")),
         ("crates/abanto-sdk/examples/hello_thread_mmap.c", ex_dir.join("hello_thread_mmap.c")),
@@ -3542,6 +3544,7 @@ fn export_sdk_kit(root: &Path) {
     // 4. Generate starter templates directly via the newly built `abanto-forge`
     for (tpl_name, lang, kind) in [
         ("hello_c_cli", "c", "cli"),
+        ("hello_c_os", "c", "os"),
         ("hello_rust_gui", "rust", "gui"),
         ("hello_zig_drv", "zig", "drv"),
     ] {
@@ -3557,17 +3560,26 @@ fn export_sdk_kit(root: &Path) {
     // 5. Write developer guide
     let guide = r#"# ABANTO-OS Standalone Developer SDK (`abanto-sdk-kit`)
 
-Build native, 100% `#![no_std]` / freestanding, strictly **Zero-Heap** `.aep` (`AEP8` v2 PQC-sealed) user applications and `.adm` (`ADM8` v2 PQC-signed/sealed) Ring-3 hardware drivers in **Rust, C/C++, or Zig** without needing the ABANTO kernel source tree.
+Build native, 100% `#![no_std]` / freestanding, strictly **Zero-Heap** `.aep` (`AEP8` v2 PQC-sealed) user applications, `.adm` (`ADM8` v2 PQC-signed/sealed) Ring-3 hardware drivers, custom OS shells (`.aos` / `AOS8`), and custom desktop compositors (`.aui` / `AUI8`) in **Rust, C/C++, or Zig** without needing the ABANTO kernel source tree.
 
 ## Directory Layout
 
 - `bin/abanto-forge` — Standalone host CLI (`new`, `build`, `verify`)
 - `lib/libabanto_sdk.a` — Freestanding zero-heap C ABI runtime (`x86_64-unknown-none`)
-- `include/abanto_sdk.h` — User application ABI (`.aep` / `AEP8` v2)
+- `include/abanto_sdk.h` — User app / OS / GUI compositor ABI (`.aep`, `.aos`, `.aui`)
 - `include/abanto_drv.h` — Ring-3 driver ABI (`.adm` / `ADM8` v2)
-- `linker/app-aep.ld` — App linker script (canonical VA `0x0300_0000`)
-- `linker/driver-adm.ld` — Driver linker script (canonical VA `0x0200_0000`)
-- `templates/` — Ready-to-build starter projects (`hello_c_cli`, `hello_rust_gui`, `hello_zig_drv`)
+- `linker/os-aos.ld` — Strict W^X `ALIGN(0x1000)` OS shell linker script (canonical VA `0x0040_0000`: `.text` R+X, `.rodata` R+NX, `.data`/`.bss` RW+NX)
+- `linker/gui-aui.ld` — Strict W^X `ALIGN(0x1000)` GUI compositor linker script (canonical VA `0x0080_0000`: `.text` R+X, `.rodata` R+NX, `.data`/`.bss` RW+NX)
+- `linker/driver-adm.ld` — Strict W^X `ALIGN(0x1000)` driver linker script (canonical VA `0x0200_0000`: `.text` R+X, `.rodata` R+NX, `.data`/`.bss` RW+NX)
+- `linker/app-aep.ld` — Strict W^X `ALIGN(0x1000)` app linker script (canonical VA `0x0300_0000`: `.text` R+X, `.rodata` R+NX, `.data`/`.bss` RW+NX)
+- `templates/` — Ready-to-build starter projects (`hello_c_cli`, `hello_c_os`, `hello_rust_gui`, `hello_zig_drv`)
+
+## Kernel ABI v8.3 Compatibility
+
+- **Syscall 33/34**: `SYS_MMAP` / `SYS_MUNMAP` (`abanto_sys_mmap_v83` / `sys_mmap_v83`)
+- **Syscall 37**: `SYS_AUDIO_SUBMIT` (`AsutraAudioRing` at `0x0000_0038_0000_0000`, 64 KiB, 4 KiB-aligned)
+- **Syscall 38**: `SYS_LOOKUP_SERVICE` (dynamic `.adm` service discovery; no hardcoded third-party IDs)
+- **Boot & Compositor Contracts**: `BootHandoffBlock` (passed in `rdi` to `_start`) and `AsutraCommandRing`
 
 ## Prerequisites
 
@@ -3581,20 +3593,26 @@ Build native, 100% `#![no_std]` / freestanding, strictly **Zero-Heap** `.aep` (`
 export ABANTO_SDK_HOME="$(pwd)"
 export PATH="$ABANTO_SDK_HOME/bin:$PATH"
 
-# 1. Scaffold a new project (--lang rust|c|zig, --kind gui|cli|drv)
+# 1. Scaffold a new project (--lang rust|c|zig, --kind os|gui|cli|app|drv)
 abanto-forge new my_app --lang c --kind cli
 # or:
+abanto-forge new my_aep_app --lang rust --kind aep-gui
+abanto-forge new my_os --lang c --kind os
 abanto-forge new my_gui --lang rust --kind gui
 abanto-forge new my_drv --lang zig --kind drv
 
-# 2. Compile, strip symbols, and PQC-seal (ML-KEM-512 + SHAKE-256 + ChaCha20-Poly1305 + SLH-DSA)
+# 2. Compile, strip symbols, enforce strict W^X, and pack (.aep/.adm PQC-sealed; .aos/.aui with ABWX trailer)
 abanto-forge build my_app
+abanto-forge build my_os
+abanto-forge build my_gui
 
 # Optional: inject directly into GPT Partition 2 (`ABANTO-AFS24`) of abanto.img
 abanto-forge build my_app --install-img /path/to/abanto.img
 
-# 3. Verify cryptographic header, FNV-1a checksum, ML-KEM-512 decapsulation, Poly1305 & SLH-DSA tags
+# 3. Verify header, FNV-1a checksum, W^X segment bounds, ABI v8.3 compatibility, and PQC tags
 abanto-forge verify my_app/build/my_app.aep
+abanto-forge verify my_os/build/my_os.aos
+abanto-forge verify my_gui/build/my_gui.aui
 ```
 
 ## IDE IntelliSense Setup

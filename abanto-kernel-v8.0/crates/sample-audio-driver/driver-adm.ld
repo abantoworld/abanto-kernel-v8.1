@@ -13,7 +13,7 @@ SECTIONS
 {
     . = 0x0000000002000000;
 
-    .text : {
+    .text ALIGN(0x1000) : {
         *(.text.module_init)
         *(.text.module_unload)
         *(.text .text.*)
@@ -21,21 +21,23 @@ SECTIONS
 
     . = ALIGN(0x1000);
 
-    .rodata : {
+    .rodata ALIGN(0x1000) : {
         KEEP(*(.adm_exports))
         *(.rodata .rodata.*)
     } :rodata
 
     . = ALIGN(0x1000);
 
-    .data : {
+    .data ALIGN(0x1000) : {
         *(.data .data.*)
     } :data
 
-    .bss : {
+    .bss ALIGN(0x1000) : {
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    . = ALIGN(0x1000);
 
     /DISCARD/ : {
         *(.eh_frame*)

@@ -376,6 +376,18 @@ ptrdiff_t abanto_doorbell_ring(uint64_t doorbell_id, uint64_t batch_count);
 int32_t abanto_doorbell_push_fastpath(const AbantoDoorbellRingHeader *ring_ptr, const AbantoDoorbellDesc *desc);
 ptrdiff_t abanto_domain_pin_core(uint64_t core_id);
 
+/* =========================================================================
+ * Kernel ABI v8.3 Dynamic Service Discovery & Shared PCM Audio Ring
+ * ========================================================================= */
+#define ABANTO_DRV_ABI_VERSION_MAJOR    8u
+#define ABANTO_DRV_ABI_VERSION_MINOR    3u
+#define ABANTO_DRV_SYS_MMAP             UINT64_C(33)
+#define ABANTO_DRV_SYS_MUNMAP           UINT64_C(34)
+#define ABANTO_DRV_SYS_AUDIO_SUBMIT     UINT64_C(37)
+#define ABANTO_DRV_SYS_LOOKUP_SERVICE   UINT64_C(38)
+#define ABANTO_DRV_AUDIO_RING_VA        UINT64_C(0x0000003800000000)
+#define ABANTO_DRV_AUDIO_RING_MAGIC     ((uint32_t)0x44554141u) /* "AAUD" */
+#define ABANTO_DRV_AUDIO_RING_MAX_BYTES ((size_t)65536u)
 
 #ifdef __cplusplus
 } /* extern "C" */

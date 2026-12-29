@@ -304,7 +304,7 @@ extern "x86-interrupt" fn pf_handler(frame: InterruptFrame, err: u64) {
     }
     let dom_id = crate::proc::domain::active_domain_id();
     let active_cr3 = crate::mm::paging::read_cr3();
-    if crate::proc::adm_mgr::try_handle_domain_page_fault(dom_id, active_cr3, cr2, err) {
+    if crate::proc::adm_mgr::try_handle_domain_page_fault(dom_id, active_cr3, cr2, err, frame.rip) {
         unsafe { restore_gs_for_fault_return(frame.cs) };
         return;
     }

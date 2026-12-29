@@ -784,6 +784,7 @@ const MAX_KERNEL_VMAS: usize = 128;
 #[derive(Copy, Clone)]
 struct KernelVma {
     valid: bool,
+    untrailered_flat: bool,
     backing_kind: u8,
     pcid: u16,
     domain_id: u64,
@@ -792,6 +793,7 @@ struct KernelVma {
     va_end: u64,
     text_end_va: u64,
     rodata_end_va: u64,
+    min_data_va: u64,
     file_offset: u64,
     file_len: u64,
     backing_phys: u64,
@@ -802,6 +804,7 @@ struct KernelVma {
 impl KernelVma {
     const EMPTY: Self = Self {
         valid: false,
+        untrailered_flat: false,
         backing_kind: VmaBackingKind::ZeroDemand as u8,
         pcid: 0,
         domain_id: 0,
@@ -810,6 +813,7 @@ impl KernelVma {
         va_end: 0,
         text_end_va: 0,
         rodata_end_va: 0,
+        min_data_va: u64::MAX,
         file_offset: 0,
         file_len: 0,
         backing_phys: 0,
@@ -865,6 +869,7 @@ pub fn register_lazy_vma_for_domain(
     let rodata_end_va = text_end_va.saturating_add(rodata_bytes).min(va_end);
     register_domain_vma(KernelVma {
         valid: true,
+        untrailered_flat: false,
         backing_kind: backing_kind as u8,
         pcid: space.pcid,
         domain_id,
@@ -873,6 +878,7 @@ pub fn register_lazy_vma_for_domain(
         va_end,
         text_end_va,
         rodata_end_va,
+        min_data_va: u64::MAX,
         file_offset,
         file_len,
         backing_phys,
@@ -1002,12 +1008,21 @@ fn fill_demand_page(vma: &KernelVma, page_off: u64, dst_virt: *mut u8, page_byte
 }
 
 /// Attempts to resolve a Ring-3 `#PF` fault for a registered domain VMA without halting:
-/// 1. `err & 0x15 == 0x15` (Present + User + Instruction Fetch NX fault inside verified payload):
+/// 1. `err & 0x17 == 0x15` (Present + User + Instruction Fetch NX fault inside verified payload):
 ///    promotes the faulting 4 KiB page strictly to `R+X` (`FLAG_PRESENT | FLAG_USER`, no W!).
-/// 2. `err & 1 == 0` (Not-Present demand fault inside VMA):
+/// 2. `err & 0x17 == 0x07` (Present + User + Write fault inside untrailered flat payload):
+///    transitions a non-executing `.data`/`.bss` 4 KiB page strictly to `RW+NX`
+///    (`FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE`, no X!).
+/// 3. `err & 1 == 0` (Not-Present demand fault inside VMA):
 ///    allocates a 2 MiB huge page (when aligned & uniform flags) or 4 KiB frame, fills from
 ///    `StagedPhys` / `NvmeVfsExtent` / zero-demand BSS, and maps it into the faulting CR3.
-pub fn try_handle_domain_page_fault(domain_id: u64, active_cr3: u64, cr2: u64, err: u64) -> bool {
+pub fn try_handle_domain_page_fault(
+    domain_id: u64,
+    active_cr3: u64,
+    cr2: u64,
+    err: u64,
+    rip: u64,
+) -> bool {
     let mut matched_idx: Option<usize> = None;
     let mut vma = KernelVma::EMPTY;
     unsafe {
@@ -1034,21 +1049,65 @@ pub fn try_handle_domain_page_fault(domain_id: u64, active_cr3: u64, cr2: u64, e
         pcid: vma.pcid,
     };
     let page_va = cr2 & !((PAGE_SIZE_4K as u64) - 1);
+    let rip_page_va = rip & !((PAGE_SIZE_4K as u64) - 1);
     let page_off = page_va.saturating_sub(vma.va_start);
 
     // Case 1: Present + User + Instruction Fetch (NX fault) inside verified executable payload.
-    if (err & 0x15) == 0x15 {
-        if (vma.flags & ADM_VMA_FLAG_EXEC) == 0 || page_off >= vma.file_len {
+    if (err & 0x17) == 0x15 {
+        if (vma.flags & ADM_VMA_FLAG_EXEC) == 0
+            || page_off >= vma.file_len
+            || page_va >= vma.min_data_va
+        {
             return false;
         }
         if space.protect_4k(page_va, FLAG_PRESENT | FLAG_USER).is_some() {
-            let next_end = page_va.saturating_add(PAGE_SIZE_4K as u64);
-            unsafe {
-                if VMA_TABLE[vma_idx].valid && next_end > VMA_TABLE[vma_idx].text_end_va {
-                    VMA_TABLE[vma_idx].text_end_va = next_end;
+            if !vma.untrailered_flat {
+                let next_end = page_va
+                    .saturating_add(PAGE_SIZE_4K as u64)
+                    .min(vma.min_data_va);
+                unsafe {
+                    if VMA_TABLE[vma_idx].valid && next_end > VMA_TABLE[vma_idx].text_end_va {
+                        VMA_TABLE[vma_idx].text_end_va = next_end;
+                    }
                 }
             }
             crate::kprintln!("[VMA-WX] Promoted verified payload page cr2={:#x} -> R+X", cr2);
+            return true;
+        }
+        return false;
+    }
+
+    // Case 1b: Present + User + Write fault inside an untrailered flat payload's `.data`/`.bss`.
+    // Preserves strict W^X by transitioning the page to RW+NX (never RWX) and rejecting writes
+    // targeting the currently executing instruction page.
+    if (err & 0x17) == 0x07 {
+        if !vma.untrailered_flat
+            || (vma.flags & ADM_VMA_FLAG_WRITE) == 0
+            || page_va == rip_page_va
+        {
+            return false;
+        }
+        if space
+            .protect_4k(
+                page_va,
+                FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE,
+            )
+            .is_some()
+        {
+            unsafe {
+                if VMA_TABLE[vma_idx].valid {
+                    if page_va < VMA_TABLE[vma_idx].min_data_va {
+                        VMA_TABLE[vma_idx].min_data_va = page_va;
+                    }
+                    if page_va < VMA_TABLE[vma_idx].text_end_va {
+                        VMA_TABLE[vma_idx].text_end_va = page_va;
+                    }
+                    if page_va < VMA_TABLE[vma_idx].rodata_end_va {
+                        VMA_TABLE[vma_idx].rodata_end_va = page_va;
+                    }
+                }
+            }
+            crate::kprintln!("[VMA-WX] Transitioned payload data page cr2={:#x} -> RW+NX", cr2);
             return true;
         }
         return false;
@@ -1107,8 +1166,10 @@ pub fn try_handle_domain_page_fault(domain_id: u64, active_cr3: u64, cr2: u64, e
 /// - `.data` + `.bss`: `FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE` (RW+NX)
 /// Never maps any page with both `FLAG_WRITABLE` and execute rights.
 ///
-/// When no `AB64`/`ABWX` trailer is present (e.g. external `awe.adm`), every payload page is
-/// mapped `R+X` so execution never traps with an NX page fault (`#PF err=0x15`).
+/// When no `AB64`/`ABWX` trailer is present (e.g. external `awe.adm`), entry/exit code pages
+/// are mapped `R+X` and remaining `.data`/`.bss` pages are mapped `RW+NX` upfront so global
+/// writes succeed without `#PF err=0x7`, while any later `.text` page promotes lazily to `R+X`
+/// on `#PF err=0x15` (preserving strict W^X).
 fn map_wx_payload_pages(
     space: &AddressSpace,
     base_va: u64,
@@ -1131,6 +1192,7 @@ fn map_wx_payload_pages(
 
     let ab64 = AbantoLargeImageDescriptor::parse_after_payload(raw_slice, hdr_size + payload_len);
     let wx = AbantoWxTrailer::parse_after_payload(raw_slice, hdr_size + payload_len);
+    let untrailered_flat = ab64.is_none() && wx.is_none();
 
     let (text_pages, rodata_pages, bss_bytes_u64) = if let Some(d) = ab64 {
         let tp_u64 = d.text_bytes.saturating_add(4095) / 4096;
@@ -1150,9 +1212,10 @@ fn map_wx_payload_pages(
         let bss = (t.bss_pages as u64).saturating_mul(PAGE_SIZE_4K as u64);
         (tp, rp, bss)
     } else {
-        // External / untrailered binaries (e.g. `awe.adm`): map every payload page R+X
-        // so code pages past page 0 never trigger NX fault `#PF err=0x15`.
-        (payload_pages, 0usize, 0u64)
+        // Untrailered flat binaries (e.g. external `awe.adm`): map entry/exit pages R+X
+        // and remaining pages RW+NX upfront so `.data`/`.bss` global writes do not fault
+        // with `#PF err=0x7`, while later `.text` pages promote strictly to R+X on `#PF err=0x15`.
+        (min_entry_tp, 0usize, 0u64)
     };
     let ro_end = text_pages.saturating_add(rodata_pages).min(payload_pages);
 
@@ -1171,20 +1234,30 @@ fn map_wx_payload_pages(
         (VmaBackingKind::ZeroDemand, 0)
     };
     let vma_flags = ADM_VMA_FLAG_READ | ADM_VMA_FLAG_WRITE | ADM_VMA_FLAG_EXEC | ADM_VMA_FLAG_HUGE_2M;
-    let _ = register_lazy_vma_for_domain(
-        0,
-        space,
-        base_va,
-        total_va_len,
-        text_bytes_u64,
-        rodata_bytes_u64,
-        0,
-        file_len_u64,
-        backing_kind,
-        backing_phys,
-        0,
-        vma_flags,
-    );
+    if let Some(va_end) = base_va.checked_add(total_va_len) {
+        if total_va_len > 0 && va_end <= 0x0000_8000_0000_0000 {
+            let text_end_va = base_va.saturating_add(text_bytes_u64).min(va_end);
+            let rodata_end_va = text_end_va.saturating_add(rodata_bytes_u64).min(va_end);
+            register_domain_vma(KernelVma {
+                valid: true,
+                untrailered_flat,
+                backing_kind: backing_kind as u8,
+                pcid: space.pcid,
+                domain_id: 0,
+                pml4_phys: space.pml4_phys,
+                va_start: base_va,
+                va_end,
+                text_end_va,
+                rodata_end_va,
+                min_data_va: u64::MAX,
+                file_offset: 0,
+                file_len: file_len_u64,
+                backing_phys,
+                backing_lba: 0,
+                flags: vma_flags,
+            });
+        }
+    }
 
     let eager_pages = if use_lazy_demand {
         min_entry_tp
