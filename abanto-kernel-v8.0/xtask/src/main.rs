@@ -3030,6 +3030,12 @@ fn assemble_hybrid_disk_image(
         adm_ata_ahci_lba,
         adm_netstack_lba,
         adm_asutra_gpu_lba,
+        ext_awe_lba,
+        ext_awe_bytes,
+        ext_browser_lba,
+        ext_browser_bytes,
+        ext_youtube_lba,
+        ext_youtube_bytes,
     ) = {
         let mut fat = Fat32Builder::new(&mut disk);
         fat.format_headers();
@@ -3171,9 +3177,30 @@ fn assemble_hybrid_disk_image(
         let mut next_samples_sfn: u8 = 18;
         let mut next_drivers_sfn: u8 = 10;
         let mut next_apps_sfn: u8 = 1;
+        let mut ext_awe_lba = 0u64;
+        let mut ext_awe_bytes = 0u64;
+        let mut ext_browser_lba = 0u64;
+        let mut ext_browser_bytes = 0u64;
+        let mut ext_youtube_lba = 0u64;
+        let mut ext_youtube_bytes = 0u64;
         for asset in external_assets {
-            let (ext_c, _) = fat.write_file(&asset.bytes);
+            let (ext_c, ext_lba) = fat.write_file(&asset.bytes);
             let ext_sz = u32::try_from(asset.bytes.len()).expect("external asset exceeds u32");
+            match asset.filename {
+                "awe.adm" => {
+                    ext_awe_lba = ext_lba;
+                    ext_awe_bytes = asset.bytes.len() as u64;
+                }
+                "abanto-browser.aep" => {
+                    ext_browser_lba = ext_lba;
+                    ext_browser_bytes = asset.bytes.len() as u64;
+                }
+                "abanto-youtube.aep" => {
+                    ext_youtube_lba = ext_lba;
+                    ext_youtube_bytes = asset.bytes.len() as u64;
+                }
+                _ => {}
+            }
             if asset.esp_dir == "samples" {
                 samples_items.push(FatDirItem {
                     name: asset.filename.into(),
@@ -3225,6 +3252,12 @@ fn assemble_hybrid_disk_image(
             ata_lba,
             net_lba,
             gpu_lba,
+            ext_awe_lba,
+            ext_awe_bytes,
+            ext_browser_lba,
+            ext_browser_bytes,
+            ext_youtube_lba,
+            ext_youtube_bytes,
         )
     };
 
@@ -3325,6 +3358,12 @@ fn assemble_hybrid_disk_image(
     mft[184..192].copy_from_slice(&(adm_netstack_bytes.len() as u64).to_le_bytes());
     mft[192..200].copy_from_slice(&adm_asutra_gpu_lba.to_le_bytes());
     mft[200..208].copy_from_slice(&(adm_asutra_gpu_bytes.len() as u64).to_le_bytes());
+    mft[208..216].copy_from_slice(&ext_awe_lba.to_le_bytes());
+    mft[216..224].copy_from_slice(&ext_awe_bytes.to_le_bytes());
+    mft[224..232].copy_from_slice(&ext_browser_lba.to_le_bytes());
+    mft[232..240].copy_from_slice(&ext_browser_bytes.to_le_bytes());
+    mft[240..248].copy_from_slice(&ext_youtube_lba.to_le_bytes());
+    mft[248..256].copy_from_slice(&ext_youtube_bytes.to_le_bytes());
     disk.write_sector(MANIFEST_LBA as u64, &mft);
 
     disk.write_at((STAGE2_LBA as u64) * (SECTOR_SIZE as u64), stage2_bin);

@@ -26,8 +26,8 @@ const E820_ENTRIES_ADDR: usize = 0x5000;
 const VBE_INFO_ADDR: usize = 0x4FC0;
 const MANIFEST_ADDR: usize = 0x7E00;
 
-const BLOB_PHYS_ADDRS_ADDR: usize = 0x7F00; // 12 x u32 dynamic loaded physical bases
-const DYNAMIC_BUMP_ADDR: usize = 0x7F30;    // u32 64 KiB-aligned bump allocator start after blobs
+const BLOB_PHYS_ADDRS_ADDR: usize = 0x7F00; // 15 x u32 dynamic loaded physical bases (0x7F00..0x7F3C)
+const DYNAMIC_BUMP_ADDR: usize = 0x7F40;    // u32 64 KiB-aligned bump allocator start after blobs
 
 #[inline]
 fn loaded_blob_phys(idx: usize) -> u64 {
@@ -282,12 +282,12 @@ _stage2_start:
     mov ah, 0x42
     int 0x13
 
-    # 4. Dynamically pack all 12 manifest blobs back-to-back from 0x0020_0000 (4 KiB aligned),
-    #    recording each u32 physical base in [0x7F00..0x7F2C] and post-blob bump_start in [0x7F30].
+    # 4. Dynamically pack all 15 manifest blobs back-to-back from 0x0020_0000 (4 KiB aligned),
+    #    recording each u32 physical base in [0x7F00..0x7F38] and post-blob bump_start in [0x7F40].
     mov edi, 0x00200000
     mov word ptr [0x0524], 0x7E10
     mov word ptr [0x0526], 0x7F00
-    mov word ptr [0x0528], 12
+    mov word ptr [0x0528], 15
 .Lload_manifest_loop:
     add edi, 4095
     and edi, 0xFFFFF000
@@ -305,7 +305,7 @@ _stage2_start:
     jnz .Lload_manifest_loop
     add edi, 65535
     and edi, 0xFFFF0000
-    mov dword ptr [0x7F30], edi
+    mov dword ptr [0x7F40], edi
 
     # 5. Transition permanently to 32-bit PM -> build 4-level HHDM page tables -> 64-bit LM
     cli
@@ -648,6 +648,12 @@ struct AbantoBootManifest {
     adm_netstack_bytes: u64,
     adm_asutra_gpu_lba: u64,
     adm_asutra_gpu_bytes: u64,
+    ext_awe_lba: u64,
+    ext_awe_bytes: u64,
+    ext_browser_lba: u64,
+    ext_browser_bytes: u64,
+    ext_youtube_lba: u64,
+    ext_youtube_bytes: u64,
 }
 
 #[repr(C, packed)]
@@ -1603,6 +1609,75 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
             revision: 0,
             address: (HHDM_BASE + loaded_blob_phys(11)) as *const u8,
             size: manifest.adm_asutra_gpu_bytes,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+
+    if manifest.ext_awe_bytes > 0 {
+        let p = alloc.alloc_str(b"abanto://samples/awe.adm");
+        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
+        let f = alloc.alloc_bytes(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + loaded_blob_phys(12)) as *const u8,
+            size: manifest.ext_awe_bytes,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+
+    if manifest.ext_browser_bytes > 0 {
+        let p = alloc.alloc_str(b"abanto://apps/abanto-browser.aep");
+        let c = alloc.alloc_str(b"role=aep-catalog ext=aep");
+        let f = alloc.alloc_bytes(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + loaded_blob_phys(13)) as *const u8,
+            size: manifest.ext_browser_bytes,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+
+    if manifest.ext_youtube_bytes > 0 {
+        let p = alloc.alloc_str(b"abanto://apps/abanto-youtube.aep");
+        let c = alloc.alloc_str(b"role=aep-catalog ext=aep");
+        let f = alloc.alloc_bytes(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + loaded_blob_phys(14)) as *const u8,
+            size: manifest.ext_youtube_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
             media_type: 0,

@@ -1066,6 +1066,48 @@ pub fn boot_autoload_disk_setup_driver(console_cap: u64, mod_cap: u64, volume: &
     }
 }
 
+/// Optional boot autoloader for `abanto://samples/awe.adm` (dynamic ID >= 256, svc=`abanto.web_engine`).
+/// Silently skips when `awe.adm` is absent from both VFS and the staged kernel catalog.
+pub fn boot_autoload_awe_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/awe.adm";
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        return;
+    }
+    let raw_hdr_id = local_len
+        .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
+        .map(|(_, id)| id)
+        .unwrap_or(abanto_sdk::AUTO_ID);
+    let rc_awe = {
+        let local_bytes = local_len.map(|n| &scratch[..n]);
+        let req = AdmLifecycleRequest::from_path(b"awe", path, local_bytes);
+        sys_module_install(mod_cap, &req)
+    };
+    if rc_awe >= 0 {
+        let assigned_id = crate::services::register_module_service(
+            b"awe",
+            raw_hdr_id,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+        );
+        write_str(
+            console_cap,
+            "[APM-BOOT] Hot-loaded abanto://samples/awe.adm into slot #",
+        );
+        write_u64_dec(console_cap, rc_awe as u64);
+        write_str(console_cap, " (svc=abanto.web_engine, id=");
+        write_u64_dec(console_cap, assigned_id as u64);
+        write_str(console_cap, ")\n");
+    } else {
+        write_str(
+            console_cap,
+            "[APM-BOOT] awe.adm not auto-loaded (install via `apm install abanto://samples/awe.adm`)\n",
+        );
+    }
+}
+
 /// Generic lazy autoloader for optional third-party `.adm` drivers staged in VFS/catalog
 /// (`module_id == 0` or `module_id >= ADM_DYNAMIC_ID_BASE = 256`).
 /// Silently skips with zero errors when no optional third-party `.adm` drivers exist.

@@ -491,6 +491,9 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     let adm_disk_setup_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\disk_setup.adm", &mut pbuf));
     let adm_netstack_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\netstack.adm", &mut pbuf));
     let adm_asutra_gpu_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\asutra_gpu.adm", &mut pbuf));
+    let adm_awe_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\awe.adm", &mut pbuf));
+    let aep_browser_mod = read_esp_file(bs, root, utf16_lit(b"\\apps\\abanto-browser.aep", &mut pbuf));
+    let aep_youtube_mod = read_esp_file(bs, root, utf16_lit(b"\\apps\\abanto-youtube.aep", &mut pbuf));
 
     if let Some((cfg_p, cfg_sz)) = read_esp_file(bs, root, utf16_lit(b"\\EFI\\BOOT\\ABANTO.CFG", &mut pbuf)) {
         let cfg_bytes = unsafe { core::slice::from_raw_parts(cfg_p as *const u8, (cfg_sz as usize).min(512)) };
@@ -952,6 +955,72 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
             revision: 0,
             address: (HHDM_BASE + ds_p) as *const u8,
             size: ds_sz,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+    if let Some((awe_p, awe_sz)) = adm_awe_mod {
+        let p = pool.alloc_cstr(b"abanto://samples/awe.adm");
+        let c = pool.alloc_cstr(b"role=adm-catalog ext=adm");
+        let f = pool.alloc_val(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + awe_p) as *const u8,
+            size: awe_sz,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+    if let Some((br_p, br_sz)) = aep_browser_mod {
+        let p = pool.alloc_cstr(b"abanto://apps/abanto-browser.aep");
+        let c = pool.alloc_cstr(b"role=aep-catalog ext=aep");
+        let f = pool.alloc_val(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + br_p) as *const u8,
+            size: br_sz,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+    if let Some((yt_p, yt_sz)) = aep_youtube_mod {
+        let p = pool.alloc_cstr(b"abanto://apps/abanto-youtube.aep");
+        let c = pool.alloc_cstr(b"role=aep-catalog ext=aep");
+        let f = pool.alloc_val(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + yt_p) as *const u8,
+            size: yt_sz,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
             media_type: 0,
