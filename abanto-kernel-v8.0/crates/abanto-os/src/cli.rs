@@ -1543,7 +1543,7 @@ fn handle_apm_command(
             );
             if final_kind == PKG_KIND_AEP {
                 let mut app_uri_buf = [0u8; 96];
-                if let Some(raw_bytes) = raw_pkg {
+                if let Some(raw_bytes) = streamed_aep {
                     let _ = volume.mkdir(b"abanto://apps");
                     if let Some(app_bin_uri) = format_app_binary_uri(stem, &mut app_uri_buf) {
                         if raw_bytes.len() <= MAX_VFS_IO_BYTES {
@@ -1551,6 +1551,11 @@ fn handle_apm_command(
                         } else {
                             let _ = write_pkg_to_vfs_chunked(volume, app_bin_uri, raw_bytes);
                         }
+                    }
+                } else if let Some(n) = local_len {
+                    let _ = volume.mkdir(b"abanto://apps");
+                    if let Some(app_bin_uri) = format_app_binary_uri(stem, &mut app_uri_buf) {
+                        let _ = volume.write_file_from_scratch(app_bin_uri, n, scratch);
                     }
                 }
                 if streamed_len > 0 {
@@ -1683,7 +1688,7 @@ fn handle_apm_command(
         }
         if res >= 0 {
             if is_aep {
-                if let Some(raw_bytes) = raw_pkg {
+                if let Some(raw_bytes) = streamed_aep {
                     let _ = volume.mkdir(b"abanto://apps");
                     let mut app_uri_buf = [0u8; 96];
                     if let Some(app_bin_uri) = format_app_binary_uri(name, &mut app_uri_buf) {
@@ -1692,6 +1697,12 @@ fn handle_apm_command(
                         } else {
                             let _ = write_pkg_to_vfs_chunked(volume, app_bin_uri, raw_bytes);
                         }
+                    }
+                } else if let Some(n) = local_len {
+                    let _ = volume.mkdir(b"abanto://apps");
+                    let mut app_uri_buf = [0u8; 96];
+                    if let Some(app_bin_uri) = format_app_binary_uri(name, &mut app_uri_buf) {
+                        let _ = volume.write_file_from_scratch(app_bin_uri, n, scratch);
                     }
                 }
             }

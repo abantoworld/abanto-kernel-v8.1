@@ -116,12 +116,14 @@ pub fn stream_aep_from_vfs(
     loop {
         let Ok((read, total_size)) = volume.read_file_chunked(uri, offset as u64, chunk) else {
             zeroize_bytes(chunk);
-            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            let zero_len = offset.min(stage.len());
+            zeroize_bytes(&mut stage[..zero_len]);
             return Err(AepLoadError::InvalidHeader);
         };
         if total_size == 0 || (total_size as usize) > stage.len() {
             zeroize_bytes(chunk);
-            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            let zero_len = offset.min(stage.len());
+            zeroize_bytes(&mut stage[..zero_len]);
             return Err(if total_size == 0 {
                 AepLoadError::InvalidHeader
             } else {
@@ -134,12 +136,14 @@ pub fn stream_aep_from_vfs(
         }
         let Some(next_off) = offset.checked_add(read) else {
             zeroize_bytes(chunk);
-            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            let zero_len = offset.min(stage.len());
+            zeroize_bytes(&mut stage[..zero_len]);
             return Err(AepLoadError::DomainBufferTooSmall);
         };
         if next_off > stage.len() {
             zeroize_bytes(chunk);
-            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            let zero_len = offset.min(stage.len());
+            zeroize_bytes(&mut stage[..zero_len]);
             return Err(AepLoadError::DomainBufferTooSmall);
         }
         stage[offset..next_off].copy_from_slice(&chunk[..read]);
@@ -151,18 +155,21 @@ pub fn stream_aep_from_vfs(
     zeroize_bytes(chunk);
 
     if offset < 32 || (offset as u64) < expected_total || &stage[0..4] != &AEP_MAGIC {
-        zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+        let zero_len = offset.min(stage.len());
+        zeroize_bytes(&mut stage[..zero_len]);
         return Err(AepLoadError::InvalidHeader);
     }
     let payload_len = u32::from_le_bytes([stage[20], stage[21], stage[22], stage[23]]) as usize;
     let Some(base_total) = 32usize.checked_add(payload_len) else {
-        zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+        let zero_len = offset.min(stage.len());
+        zeroize_bytes(&mut stage[..zero_len]);
         return Err(AepLoadError::InvalidHeader);
     };
     let has_trailer = base_total.checked_add(32) == Some(offset)
         && stage.get(base_total..base_total + 4) == Some(&ABANTO_WX_TRAILER_MAGIC);
     if base_total != offset && !has_trailer {
-        zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+        let zero_len = offset.min(stage.len());
+        zeroize_bytes(&mut stage[..zero_len]);
         return Err(AepLoadError::InvalidHeader);
     }
     Ok(&stage[..offset])
