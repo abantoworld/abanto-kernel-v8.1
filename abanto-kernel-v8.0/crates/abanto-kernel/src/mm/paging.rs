@@ -622,6 +622,51 @@ impl AddressSpace {
         Some(old_phys)
     }
 
+    /// Updates the paging permission flags of an existing mapped 4 KiB page while preserving its
+    /// physical frame address (including any active SEV encryption bit), invalidating local and
+    /// remote TLBs via `INVLPG` / `INVPCID` + IPI shootdown.
+    pub fn protect_4k(&self, virt: u64, new_flags: u64) -> Option<u64> {
+        let hhdm = hhdm_offset();
+        let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
+        let pd_idx = ((virt >> 21) & 0x1FF) as usize;
+        let pt_idx = ((virt >> 12) & 0x1FF) as usize;
+
+        let phys = unsafe {
+            let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
+            let e4 = pml4.entries[pml4_idx];
+            if (e4 & FLAG_PRESENT) == 0 {
+                return None;
+            }
+            let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
+            let e3 = pdpt.entries[pdpt_idx];
+            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
+                return None;
+            }
+            let pd = &*((hhdm + (e3 & ADDR_MASK)) as *const PageTable);
+            let e2 = pd.entries[pd_idx];
+            if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE_2M) != 0 {
+                return None;
+            }
+            let pt = &mut *((hhdm + (e2 & ADDR_MASK)) as *mut PageTable);
+            let e1 = pt.entries[pt_idx];
+            if (e1 & FLAG_PRESENT) == 0 {
+                return None;
+            }
+            let frame_bits = e1 & ADDR_MASK;
+            pt.entries[pt_idx] = frame_bits | (new_flags & !ADDR_MASK) | FLAG_PRESENT;
+            let sev_mask = crate::proc::enclave_sev_mask();
+            frame_bits & !sev_mask
+        };
+        if self.pml4_phys == read_cr3() {
+            invlpg(virt);
+        } else if self.pcid != 0 {
+            invpcid_single_addr(self.pcid, virt);
+        }
+        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
+        Some(phys)
+    }
+
     /// Unmaps a single 2 MiB PDE huge-page entry, invalidating TLB / `INVPCID`.
     pub fn unmap_2m(&self, virt: u64) -> Option<u64> {
         if !is_2m_aligned(virt) {

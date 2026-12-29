@@ -238,6 +238,16 @@ unsafe fn ensure_kernel_gs_for_fault(cs: u64) {
     }
 }
 
+#[inline(always)]
+unsafe fn restore_gs_for_fault_return(cs: u64) {
+    if (cs & 3) == 3 {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        unsafe {
+            core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 extern "x86-interrupt" fn ud_handler(frame: InterruptFrame) {
     unsafe { ensure_kernel_gs_for_fault(frame.cs) };
     let dom_id = crate::proc::domain::active_domain_id();
@@ -293,6 +303,11 @@ extern "x86-interrupt" fn pf_handler(frame: InterruptFrame, err: u64) {
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
     }
     let dom_id = crate::proc::domain::active_domain_id();
+    let active_cr3 = crate::mm::paging::read_cr3();
+    if crate::proc::adm_mgr::try_handle_domain_page_fault(dom_id, active_cr3, cr2, err) {
+        unsafe { restore_gs_for_fault_return(frame.cs) };
+        return;
+    }
     if dom_id != 0 {
         crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
         let _ = crate::proc::grant_revoke_all_for_domain(dom_id);

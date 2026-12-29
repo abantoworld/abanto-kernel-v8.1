@@ -12,7 +12,8 @@
 use crate::afs_v30::{FsClient, MAX_VFS_IO_BYTES};
 use abanto_abi::module_format::fnv1a_64;
 use abanto_abi::module_lifecycle::{
-    AbantoUri, AbantoWxTrailer, AepAppHeader, ABANTO_WX_TRAILER_MAGIC, AEP_MAGIC, AEP_VERSION,
+    AbantoLargeImageDescriptor, AbantoUri, AbantoWxTrailer, AepAppHeader,
+    ABANTO_LARGE_TRAILER_MAGIC, ABANTO_WX_TRAILER_MAGIC, AEP_MAGIC, AEP_VERSION,
 };
 use abanto_sdk::pqc_aep::{
     decrypt_aep_pqc_in_place, is_aep_pqc_encrypted, verify_aep_pqc_seal, zeroize_bytes,
@@ -40,6 +41,8 @@ static mut AEP_RAW_STREAM_STAGE: [u8; 32 + AEP_MAX_IMAGE_BYTES + 32] =
 static mut AEP_EXEC_IMAGE: [u8; 32 + AEP_MAX_IMAGE_BYTES + 32] = [0; 32 + AEP_MAX_IMAGE_BYTES + 32];
 
 /// Metadata produced by successful `.aep` validation / in-place decryption.
+/// Includes full `u64` fields so multi-gigabyte to multi-terabyte demand-paged binaries
+/// are represented without 32-bit truncation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LoadedAepInfo {
     pub app_id: u16,
@@ -49,6 +52,10 @@ pub struct LoadedAepInfo {
     pub exit_offset: u32,
     pub plaintext_len: usize,
     pub bss_len: usize,
+    pub entry_offset_u64: u64,
+    pub exit_offset_u64: u64,
+    pub plaintext_len_u64: u64,
+    pub bss_len_u64: u64,
     pub text_pages: u32,
     pub rodata_pages: u32,
     pub pqc_encrypted: bool,
@@ -59,6 +66,19 @@ impl LoadedAepInfo {
     pub const fn total_mem_len(&self) -> usize {
         self.plaintext_len.saturating_add(self.bss_len)
     }
+
+    #[inline]
+    pub const fn total_mem_len_u64(&self) -> u64 {
+        self.plaintext_len_u64.saturating_add(self.bss_len_u64)
+    }
+}
+
+/// Result of inspecting or streaming an `.aep` package from VFS.
+pub enum AepStreamResult {
+    /// Image fits within the static in-RAM staging window and is ready for immediate execution.
+    InMemory(&'static [u8]),
+    /// Image exceeds the static staging window and must be mapped via `u64` VMA demand paging.
+    DemandPagedVma(LoadedAepInfo),
 }
 
 /// Errors emitted when rejecting malformed or tampered `.aep` binaries.
@@ -86,7 +106,9 @@ impl AepLoadError {
                 "PQC nonce binding mismatch (tampered .aep rejected)"
             }
             Self::TamperDetected(_) => "PQC AEP8 envelope validation failed",
-            Self::DomainBufferTooSmall => "AEP8 payload exceeds 4 MiB isolated Ring-3 domain pages",
+            Self::DomainBufferTooSmall => {
+                "AEP8 payload exceeds static staging window (use probe_aep_header_u64 for demand-paged VMA)"
+            }
         }
     }
 }
@@ -98,9 +120,96 @@ fn decode_wx_from_env_flags(flags: u32) -> (u32, u32) {
     (text_pages, rodata_pages)
 }
 
-/// Streams a large (up to `4 MiB + 64 KiB`) `.aep` binary from VFS in 64 KiB chunks via
-/// `FsClient::read_file_chunked` into static `.bss` (`AEP_RAW_STREAM_STAGE`) with zero stack
-/// bloat and zero heap allocation.
+/// Probes an arbitrarily large (`u64` scale: 2 MiB -> 2 GiB -> 100 GiB -> 1,000 GiB+) `.aep`
+/// binary directly from VFS by reading only its initial 64 KiB header chunk (plus optional
+/// trailing 64-byte `AB64` descriptor), requiring zero full-file RAM copy.
+pub fn probe_aep_header_u64(
+    volume: &mut FsClient,
+    uri: &[u8],
+) -> Result<LoadedAepInfo, AepLoadError> {
+    if AbantoUri::parse(uri).is_err() {
+        return Err(AepLoadError::InvalidHeader);
+    }
+    let chunk = unsafe { &mut *core::ptr::addr_of_mut!(AEP_STREAM_CHUNK) };
+    let Ok((read, total_size)) = volume.read_file_chunked(uri, 0, chunk) else {
+        zeroize_bytes(chunk);
+        return Err(AepLoadError::InvalidHeader);
+    };
+    if read < AepAppHeader::SIZE || total_size < (AepAppHeader::SIZE as u64) || &chunk[0..4] != &AEP_MAGIC {
+        zeroize_bytes(chunk);
+        return Err(AepLoadError::InvalidHeader);
+    }
+    let app_id = u16::from_le_bytes([chunk[6], chunk[7]]);
+    let app_rev = u16::from_le_bytes([chunk[8], chunk[9]]);
+    let window_flags = u16::from_le_bytes([chunk[10], chunk[11]]);
+    let entry_offset = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+    let exit_offset = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+    let payload_len_u32 = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+    let pqc_encrypted = (window_flags & AEP8_FLAG_PQC_ENCRYPTED) != 0;
+    zeroize_bytes(chunk);
+
+    // Optional trailing 64-byte `AB64` descriptor for true `u64` multi-GB/TB image geometry.
+    let mut ab64_opt: Option<AbantoLargeImageDescriptor> = None;
+    if total_size >= (AepAppHeader::SIZE as u64) + (AbantoLargeImageDescriptor::SIZE as u64) {
+        let tail_off = total_size - (AbantoLargeImageDescriptor::SIZE as u64);
+        if let Ok((tread, _)) = volume.read_file_chunked(uri, tail_off, chunk) {
+            if tread >= AbantoLargeImageDescriptor::SIZE {
+                ab64_opt = AbantoLargeImageDescriptor::parse_from_slice(
+                    &chunk[..AbantoLargeImageDescriptor::SIZE],
+                );
+            }
+        }
+        zeroize_bytes(chunk);
+    }
+
+    if let Some(d) = ab64_opt {
+        let text_pages = ((d.text_bytes.saturating_add(4095) / 4096).min(u32::MAX as u64)) as u32;
+        let rodata_pages = ((d.rodata_bytes.saturating_add(4095) / 4096).min(u32::MAX as u64)) as u32;
+        return Ok(LoadedAepInfo {
+            app_id,
+            app_rev,
+            window_flags,
+            entry_offset: d.entry_offset.min(u32::MAX as u64) as u32,
+            exit_offset: d.exit_offset.min(u32::MAX as u64) as u32,
+            plaintext_len: d.payload_bytes.min(usize::MAX as u64) as usize,
+            bss_len: d.bss_bytes.min(usize::MAX as u64) as usize,
+            entry_offset_u64: d.entry_offset,
+            exit_offset_u64: d.exit_offset,
+            plaintext_len_u64: d.payload_bytes,
+            bss_len_u64: d.bss_bytes,
+            text_pages,
+            rodata_pages,
+            pqc_encrypted,
+        });
+    }
+
+    let payload_len_u64 = if payload_len_u32 == 0 {
+        total_size.saturating_sub(AepAppHeader::SIZE as u64)
+    } else {
+        payload_len_u32 as u64
+    };
+    Ok(LoadedAepInfo {
+        app_id,
+        app_rev,
+        window_flags,
+        entry_offset,
+        exit_offset,
+        plaintext_len: payload_len_u64.min(usize::MAX as u64) as usize,
+        bss_len: 0,
+        entry_offset_u64: entry_offset as u64,
+        exit_offset_u64: exit_offset as u64,
+        plaintext_len_u64: payload_len_u64,
+        bss_len_u64: 0,
+        text_pages: 0,
+        rodata_pages: 0,
+        pqc_encrypted,
+    })
+}
+
+/// Streams an `.aep` binary from VFS in 64 KiB chunks via `FsClient::read_file_chunked` into
+/// static `.bss` (`AEP_RAW_STREAM_STAGE`) with zero stack bloat and zero heap allocation.
+/// Uses full `u64` offset/size validation; oversized binaries should use `probe_aep_header_u64`
+/// for lazy demand-paged VMA execution.
 pub fn stream_aep_from_vfs(
     volume: &mut FsClient,
     uri: &[u8],
@@ -110,19 +219,19 @@ pub fn stream_aep_from_vfs(
     }
     let stage = unsafe { &mut *core::ptr::addr_of_mut!(AEP_RAW_STREAM_STAGE) };
     let chunk = unsafe { &mut *core::ptr::addr_of_mut!(AEP_STREAM_CHUNK) };
-    let mut offset = 0usize;
+    let mut offset_u64 = 0u64;
     let mut expected_total = 0u64;
 
     loop {
-        let Ok((read, total_size)) = volume.read_file_chunked(uri, offset as u64, chunk) else {
+        let Ok((read, total_size)) = volume.read_file_chunked(uri, offset_u64, chunk) else {
             zeroize_bytes(chunk);
-            let zero_len = offset.min(stage.len());
+            let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
             zeroize_bytes(&mut stage[..zero_len]);
             return Err(AepLoadError::InvalidHeader);
         };
-        if total_size == 0 || (total_size as usize) > stage.len() {
+        if total_size == 0 || total_size > (stage.len() as u64) {
             zeroize_bytes(chunk);
-            let zero_len = offset.min(stage.len());
+            let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
             zeroize_bytes(&mut stage[..zero_len]);
             return Err(if total_size == 0 {
                 AepLoadError::InvalidHeader
@@ -134,45 +243,51 @@ pub fn stream_aep_from_vfs(
         if read == 0 {
             break;
         }
-        let Some(next_off) = offset.checked_add(read) else {
+        let Some(next_off_u64) = offset_u64.checked_add(read as u64) else {
             zeroize_bytes(chunk);
-            let zero_len = offset.min(stage.len());
+            let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
             zeroize_bytes(&mut stage[..zero_len]);
             return Err(AepLoadError::DomainBufferTooSmall);
         };
-        if next_off > stage.len() {
+        if next_off_u64 > (stage.len() as u64) {
             zeroize_bytes(chunk);
-            let zero_len = offset.min(stage.len());
+            let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
             zeroize_bytes(&mut stage[..zero_len]);
             return Err(AepLoadError::DomainBufferTooSmall);
         }
-        stage[offset..next_off].copy_from_slice(&chunk[..read]);
-        offset = next_off;
-        if (offset as u64) >= total_size {
+        let off = offset_u64 as usize;
+        let next_off = next_off_u64 as usize;
+        stage[off..next_off].copy_from_slice(&chunk[..read]);
+        offset_u64 = next_off_u64;
+        if offset_u64 >= total_size {
             break;
         }
     }
     zeroize_bytes(chunk);
 
-    if offset < 32 || (offset as u64) < expected_total || &stage[0..4] != &AEP_MAGIC {
-        let zero_len = offset.min(stage.len());
+    if offset_u64 < 32 || offset_u64 < expected_total || &stage[0..4] != &AEP_MAGIC {
+        let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
         zeroize_bytes(&mut stage[..zero_len]);
         return Err(AepLoadError::InvalidHeader);
     }
-    let payload_len = u32::from_le_bytes([stage[20], stage[21], stage[22], stage[23]]) as usize;
-    let Some(base_total) = 32usize.checked_add(payload_len) else {
-        let zero_len = offset.min(stage.len());
+    let payload_len = u32::from_le_bytes([stage[20], stage[21], stage[22], stage[23]]) as u64;
+    let Some(base_total) = 32u64.checked_add(payload_len) else {
+        let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
         zeroize_bytes(&mut stage[..zero_len]);
         return Err(AepLoadError::InvalidHeader);
     };
-    let has_trailer = base_total.checked_add(32) == Some(offset)
-        && stage.get(base_total..base_total + 4) == Some(&ABANTO_WX_TRAILER_MAGIC);
-    if base_total != offset && !has_trailer {
-        let zero_len = offset.min(stage.len());
+    let base_idx = base_total as usize;
+    let has_wx_trailer = base_total.checked_add(32) == Some(offset_u64)
+        && stage.get(base_idx..base_idx + 4) == Some(&ABANTO_WX_TRAILER_MAGIC);
+    let has_ab64_trailer = base_total.checked_add(AbantoLargeImageDescriptor::SIZE as u64)
+        == Some(offset_u64)
+        && stage.get(base_idx..base_idx + 4) == Some(&ABANTO_LARGE_TRAILER_MAGIC);
+    if base_total != offset_u64 && !has_wx_trailer && !has_ab64_trailer {
+        let zero_len = (offset_u64.min(stage.len() as u64)) as usize;
         zeroize_bytes(&mut stage[..zero_len]);
         return Err(AepLoadError::InvalidHeader);
     }
-    Ok(&stage[..offset])
+    Ok(&stage[..offset_u64 as usize])
 }
 
 /// Validates an `.aep` package buffer without decrypting to disk/VFS.
@@ -190,6 +305,10 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             exit_offset: hdr.exit_offset,
             plaintext_len: env.plaintext_len as usize,
             bss_len: env.bss_len as usize,
+            entry_offset_u64: hdr.entry_offset as u64,
+            exit_offset_u64: hdr.exit_offset as u64,
+            plaintext_len_u64: env.plaintext_len as u64,
+            bss_len_u64: env.bss_len as u64,
             text_pages,
             rodata_pages,
             pqc_encrypted: true,
@@ -209,6 +328,10 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             exit_offset: hdr.exit_offset,
             plaintext_len: payload.len(),
             bss_len: 0,
+            entry_offset_u64: hdr.entry_offset as u64,
+            exit_offset_u64: hdr.exit_offset as u64,
+            plaintext_len_u64: payload.len() as u64,
+            bss_len_u64: 0,
             text_pages,
             rodata_pages,
             pqc_encrypted: false,
@@ -249,6 +372,10 @@ pub fn load_and_decrypt_aep_into_domain(
             exit_offset: hdr.exit_offset,
             plaintext_len: pt_len,
             bss_len,
+            entry_offset_u64: hdr.entry_offset as u64,
+            exit_offset_u64: hdr.exit_offset as u64,
+            plaintext_len_u64: pt_len as u64,
+            bss_len_u64: bss_len as u64,
             text_pages,
             rodata_pages,
             pqc_encrypted: true,
@@ -272,6 +399,10 @@ pub fn load_and_decrypt_aep_into_domain(
             exit_offset: hdr.exit_offset,
             plaintext_len: payload.len(),
             bss_len: 0,
+            entry_offset_u64: hdr.entry_offset as u64,
+            exit_offset_u64: hdr.exit_offset as u64,
+            plaintext_len_u64: payload.len() as u64,
+            bss_len_u64: 0,
             text_pages,
             rodata_pages,
             pqc_encrypted: false,

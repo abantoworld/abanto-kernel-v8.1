@@ -1010,6 +1010,155 @@ impl AbantoWxTrailer {
     }
 }
 
+/// Magic identifier for the optional 64-byte `u64`-scale image descriptor trailer (`"AB64"`).
+/// Supports arbitrary binary sizes from 2 MiB up to 2 GiB, 100 GiB, 1,000 GiB+, and beyond.
+pub const ABANTO_LARGE_TRAILER_MAGIC: [u8; 4] = *b"AB64";
+pub const ABANTO_LARGE_TRAILER_VERSION: u16 = 1;
+
+/// Virtual memory area (VMA) permission and backing flags for demand-paged `.adm` / `.aep` regions.
+pub const ADM_VMA_FLAG_READ: u64 = 1 << 0;
+pub const ADM_VMA_FLAG_WRITE: u64 = 1 << 1;
+pub const ADM_VMA_FLAG_EXEC: u64 = 1 << 2;
+pub const ADM_VMA_FLAG_HUGE_2M: u64 = 1 << 3;
+
+/// Backing store kind used by the kernel `#PF` demand pager.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum VmaBackingKind {
+    /// Zero-filled anonymous pages (`.bss`, large heap growth).
+    ZeroDemand = 0,
+    /// Persistent kernel-staged physical RAM extent (e.g. `STAGED_CATALOG`).
+    StagedPhys = 1,
+    /// Disk-backed extent streamed on-demand via `abantofs.adm` / NVMe (`u64` LBA offsets).
+    NvmeVfsExtent = 2,
+}
+
+/// Exact 64-byte `u64`-scale image descriptor appended after a flat payload (optional,
+/// backward-compatible with 32-byte `AdmModuleHeader` / `AepAppHeader` and `AbantoWxTrailer`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AbantoLargeImageDescriptor {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub flags: u16,
+    pub total_file_bytes: u64,
+    pub payload_bytes: u64,
+    pub bss_bytes: u64,
+    pub text_bytes: u64,
+    pub rodata_bytes: u64,
+    pub entry_offset: u64,
+    pub exit_offset: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<AbantoLargeImageDescriptor>() == 64);
+
+impl AbantoLargeImageDescriptor {
+    pub const SIZE: usize = 64;
+
+    pub const fn new(
+        flags: u16,
+        total_file_bytes: u64,
+        payload_bytes: u64,
+        bss_bytes: u64,
+        text_bytes: u64,
+        rodata_bytes: u64,
+        entry_offset: u64,
+        exit_offset: u64,
+    ) -> Self {
+        Self {
+            magic: ABANTO_LARGE_TRAILER_MAGIC,
+            version: ABANTO_LARGE_TRAILER_VERSION,
+            flags,
+            total_file_bytes,
+            payload_bytes,
+            bss_bytes,
+            text_bytes,
+            rodata_bytes,
+            entry_offset,
+            exit_offset,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.total_file_bytes.to_le_bytes());
+        out[16..24].copy_from_slice(&self.payload_bytes.to_le_bytes());
+        out[24..32].copy_from_slice(&self.bss_bytes.to_le_bytes());
+        out[32..40].copy_from_slice(&self.text_bytes.to_le_bytes());
+        out[40..48].copy_from_slice(&self.rodata_bytes.to_le_bytes());
+        out[48..56].copy_from_slice(&self.entry_offset.to_le_bytes());
+        out[56..64].copy_from_slice(&self.exit_offset.to_le_bytes());
+        out
+    }
+
+    pub fn parse_from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() < Self::SIZE || &slice[0..4] != &ABANTO_LARGE_TRAILER_MAGIC {
+            return None;
+        }
+        let version = u16::from_le_bytes([slice[4], slice[5]]);
+        if version != ABANTO_LARGE_TRAILER_VERSION {
+            return None;
+        }
+        Some(Self {
+            magic: ABANTO_LARGE_TRAILER_MAGIC,
+            version,
+            flags: u16::from_le_bytes([slice[6], slice[7]]),
+            total_file_bytes: u64::from_le_bytes([
+                slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14],
+                slice[15],
+            ]),
+            payload_bytes: u64::from_le_bytes([
+                slice[16], slice[17], slice[18], slice[19], slice[20], slice[21], slice[22],
+                slice[23],
+            ]),
+            bss_bytes: u64::from_le_bytes([
+                slice[24], slice[25], slice[26], slice[27], slice[28], slice[29], slice[30],
+                slice[31],
+            ]),
+            text_bytes: u64::from_le_bytes([
+                slice[32], slice[33], slice[34], slice[35], slice[36], slice[37], slice[38],
+                slice[39],
+            ]),
+            rodata_bytes: u64::from_le_bytes([
+                slice[40], slice[41], slice[42], slice[43], slice[44], slice[45], slice[46],
+                slice[47],
+            ]),
+            entry_offset: u64::from_le_bytes([
+                slice[48], slice[49], slice[50], slice[51], slice[52], slice[53], slice[54],
+                slice[55],
+            ]),
+            exit_offset: u64::from_le_bytes([
+                slice[56], slice[57], slice[58], slice[59], slice[60], slice[61], slice[62],
+                slice[63],
+            ]),
+        })
+    }
+
+    pub fn parse_after_payload(raw_slice: &[u8], payload_end: usize) -> Option<Self> {
+        let tail = raw_slice.get(payload_end..payload_end.checked_add(Self::SIZE)?)?;
+        Self::parse_from_slice(tail)
+    }
+}
+
+/// Full `u64`-scale virtual memory area descriptor used to register lazy demand-paged regions
+/// (up to multi-terabyte sparse/disk-backed `.aep` / `.adm` segments).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct VmaRegionDesc {
+    pub va_start: u64,
+    pub va_len: u64,
+    pub file_offset: u64,
+    pub file_len: u64,
+    pub backing_phys: u64,
+    pub backing_lba: u64,
+    pub flags: u64,
+    pub backing_kind: u8,
+    pub reserved: [u8; 7],
+}
+
 /// Hardware & capability sandbox descriptor passed to `.adm` `module_init(ctx)` / `module_unload(ctx)`.
 #[repr(C)]
 #[derive(Copy, Clone)]

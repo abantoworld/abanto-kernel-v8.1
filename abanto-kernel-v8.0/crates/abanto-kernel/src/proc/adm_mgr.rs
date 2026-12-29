@@ -10,10 +10,12 @@ use crate::hw::acpi::AcpiPmInfo;
 use crate::hw::pcie::{
     config_read32, enable_pci_bus_master_mmio, PciDeviceInfo, PciInventory, MAX_PCI_DEVICES,
 };
-use crate::mm::frame::{alloc_contiguous_frames, alloc_frame, free_frame, hhdm_offset};
+use crate::mm::frame::{
+    alloc_contiguous_frames, alloc_frame, free_frame, free_frame_count, hhdm_offset,
+};
 use crate::mm::paging::{
     read_cr3, write_combining_flags, AddressSpace, FLAG_BORROWED, FLAG_CACHE_DISABLE,
-    FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE,
+    FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE, HUGE_PAGE_2M,
 };
 use abanto_abi::audio_ring::{AsutraAudioRing, AUDIO_RING_PAGES, AUDIO_RING_VA};
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
@@ -24,17 +26,18 @@ use abanto_abi::gdi::{
 };
 use abanto_abi::input_ring::{AsutraInputEvent, AsutraInputRing};
 use abanto_abi::module_lifecycle::{
-    derive_module_name_from_path, detect_package_kind, AbantoUri, AbantoWxTrailer, AdmCatalogEntry,
-    AdmCatalogResponse, AdmLifecycleRequest, AdmModuleHeader, AdmModuleInfo,
-    AdmModuleListResponse, AepAppHeader, AppContext, AppContextV2Tail, DriverContext, InputPollFn,
-    ADM_CONTEXT_VA, ADM_DMA_VA, ADM_DYNAMIC_ID_BASE, ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER,
-    ADM_ID_ATA_AHCI, ADM_ID_AUDIO, ADM_ID_AUDIO_V2, ADM_ID_HYBRID_INPUT, ADM_ID_PS2_MOUSE,
-    ADM_ID_USB_XHCI_HID, ADM_MAGIC, ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA,
-    ADM_STACK_VA, ADM_STATE_ACTIVE, ADM_STATE_FREE, ADM_STATE_UNLOADED, ADM_STATE_UPDATING,
-    ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA, ADM_VFS_REQ_VA, AEP_APP_BASE_VA, AEP_CONTEXT_VA,
-    AEP_CONTEXT_V2_TAIL_OFFSET, AEP_GPU_RING_VA, AEP_HEAP_VA, AEP_INPUT_RING_VA, AEP_MAGIC,
-    AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES, MAX_DYNAMIC_MODULES, PKG_KIND_ADM,
-    PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
+    derive_module_name_from_path, detect_package_kind, AbantoLargeImageDescriptor, AbantoUri,
+    AbantoWxTrailer, AdmCatalogEntry, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleHeader,
+    AdmModuleInfo, AdmModuleListResponse, AepAppHeader, AppContext, AppContextV2Tail,
+    DriverContext, InputPollFn, VmaBackingKind, ADM_CONTEXT_VA, ADM_DMA_VA, ADM_DYNAMIC_ID_BASE,
+    ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER, ADM_ID_ATA_AHCI, ADM_ID_AUDIO, ADM_ID_AUDIO_V2,
+    ADM_ID_HYBRID_INPUT, ADM_ID_PS2_MOUSE, ADM_ID_USB_XHCI_HID, ADM_MAGIC, ADM_MMIO_VA,
+    ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA, ADM_STACK_VA, ADM_STATE_ACTIVE, ADM_STATE_FREE,
+    ADM_STATE_UNLOADED, ADM_STATE_UPDATING, ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA, ADM_VFS_REQ_VA,
+    ADM_VMA_FLAG_EXEC, ADM_VMA_FLAG_HUGE_2M, ADM_VMA_FLAG_READ, ADM_VMA_FLAG_WRITE,
+    AEP_APP_BASE_VA, AEP_CONTEXT_VA, AEP_CONTEXT_V2_TAIL_OFFSET, AEP_GPU_RING_VA, AEP_HEAP_VA,
+    AEP_INPUT_RING_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES,
+    MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
 };
 use abanto_abi::net_socket::{
     NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX, ADM_NET_DATA_VA, ADM_NET_REQ_VA,
@@ -679,17 +682,24 @@ pub fn resolve_and_copy_adm_binary(
     let hhdm = hhdm_offset();
 
     if req.bytes_ptr != 0 && req.bytes_len > 0 {
-        const MAX_USER_PKG_BYTES: usize = 16 * 1024 * 1024;
-        let len = req.bytes_len as usize;
-        let end_va = req.bytes_ptr.checked_add(len as u64).unwrap_or(u64::MAX);
-        if len < AdmModuleHeader::SIZE
-            || len > MAX_USER_PKG_BYTES
+        let len_u64 = req.bytes_len;
+        let Some(end_va) = req.bytes_ptr.checked_add(len_u64) else {
+            return Err("Overflow in user package buffer range");
+        };
+        if len_u64 < (AdmModuleHeader::SIZE as u64)
             || req.bytes_ptr >= 0x0000_8000_0000_0000
             || end_va > 0x0000_8000_0000_0000
         {
             return Err("Invalid user package buffer pointer/size");
         }
-        let pages = (len + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+        let len = usize::try_from(len_u64).map_err(|_| "Package exceeds addressable memory")?;
+        let pages_u64 = len_u64
+            .saturating_add((PAGE_SIZE_4K as u64) - 1)
+            / (PAGE_SIZE_4K as u64);
+        let pages = usize::try_from(pages_u64).map_err(|_| "Package page count overflow")?;
+        if pages > free_frame_count() {
+            return Err("Insufficient free physical frames to stage package");
+        }
         let phys = alloc_contiguous_frames(pages).ok_or("OOM staging package binary")?;
         let dst = (hhdm + phys) as *mut u8;
         let mut copied = 0usize;
@@ -766,11 +776,339 @@ pub struct PreparedSandbox {
     pub cap_count: usize,
 }
 
+/// Payloads up to 2 MiB are eagerly mapped; larger payloads with persistent catalog or NVMe
+/// backing map only entry pages upfront and stream the rest on-demand via `#PF`.
+const DEMAND_EAGER_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_KERNEL_VMAS: usize = 128;
+
+#[derive(Copy, Clone)]
+struct KernelVma {
+    valid: bool,
+    backing_kind: u8,
+    pcid: u16,
+    domain_id: u64,
+    pml4_phys: u64,
+    va_start: u64,
+    va_end: u64,
+    text_end_va: u64,
+    rodata_end_va: u64,
+    file_offset: u64,
+    file_len: u64,
+    backing_phys: u64,
+    backing_lba: u64,
+    flags: u64,
+}
+
+impl KernelVma {
+    const EMPTY: Self = Self {
+        valid: false,
+        backing_kind: VmaBackingKind::ZeroDemand as u8,
+        pcid: 0,
+        domain_id: 0,
+        pml4_phys: 0,
+        va_start: 0,
+        va_end: 0,
+        text_end_va: 0,
+        rodata_end_va: 0,
+        file_offset: 0,
+        file_len: 0,
+        backing_phys: 0,
+        backing_lba: 0,
+        flags: 0,
+    };
+}
+
+static mut VMA_TABLE: [KernelVma; MAX_KERNEL_VMAS] = [KernelVma::EMPTY; MAX_KERNEL_VMAS];
+
+fn register_domain_vma(vma: KernelVma) {
+    unsafe {
+        for i in 0..MAX_KERNEL_VMAS {
+            if VMA_TABLE[i].valid
+                && VMA_TABLE[i].pml4_phys == vma.pml4_phys
+                && VMA_TABLE[i].va_start == vma.va_start
+            {
+                VMA_TABLE[i] = vma;
+                return;
+            }
+        }
+        for i in 0..MAX_KERNEL_VMAS {
+            if !VMA_TABLE[i].valid {
+                VMA_TABLE[i] = vma;
+                return;
+            }
+        }
+    }
+}
+
+/// Registers a lazy `u64`-scale demand-paged VMA region for a Ring-3 domain (supports multi-GB
+/// to 1,000 GB+ sparse/NVMe-backed `.aep` / `.adm` segments without upfront full-file copy).
+#[allow(clippy::too_many_arguments)]
+pub fn register_lazy_vma_for_domain(
+    domain_id: u64,
+    space: &AddressSpace,
+    va_start: u64,
+    va_len: u64,
+    text_bytes: u64,
+    rodata_bytes: u64,
+    file_offset: u64,
+    file_len: u64,
+    backing_kind: VmaBackingKind,
+    backing_phys: u64,
+    backing_lba: u64,
+    flags: u64,
+) -> Result<(), &'static str> {
+    let va_end = va_start.checked_add(va_len).ok_or("VMA VA range overflow")?;
+    if va_len == 0 || va_end > 0x0000_8000_0000_0000 {
+        return Err("Invalid VMA virtual address range");
+    }
+    let text_end_va = va_start.saturating_add(text_bytes).min(va_end);
+    let rodata_end_va = text_end_va.saturating_add(rodata_bytes).min(va_end);
+    register_domain_vma(KernelVma {
+        valid: true,
+        backing_kind: backing_kind as u8,
+        pcid: space.pcid,
+        domain_id,
+        pml4_phys: space.pml4_phys,
+        va_start,
+        va_end,
+        text_end_va,
+        rodata_end_va,
+        file_offset,
+        file_len,
+        backing_phys,
+        backing_lba,
+        flags,
+    });
+    Ok(())
+}
+
+/// Releases all VMA metadata entries bound to an address space PML4 during teardown.
+pub fn unregister_domain_vmas_for_cr3(pml4_phys: u64) {
+    if pml4_phys == 0 {
+        return;
+    }
+    unsafe {
+        for i in 0..MAX_KERNEL_VMAS {
+            if VMA_TABLE[i].valid && VMA_TABLE[i].pml4_phys == pml4_phys {
+                VMA_TABLE[i] = KernelVma::EMPTY;
+            }
+        }
+    }
+}
+
+fn find_persistent_staged_payload_phys(
+    path_in: &[u8],
+    hdr_size: usize,
+    payload_len: usize,
+) -> Option<u64> {
+    if path_in.is_empty() {
+        return None;
+    }
+    let parsed_uri = AbantoUri::parse(path_in).ok()?;
+    let mut norm_qbuf = [0u8; 96];
+    let qpath = parsed_uri.format_into(&mut norm_qbuf);
+    let qbase = uri_basename(parsed_uri.rel_path);
+    let needed = hdr_size.checked_add(payload_len)?;
+    unsafe {
+        for i in 0..MAX_CATALOG_MODULES {
+            let entry = &STAGED_CATALOG[i];
+            if !entry.valid || entry.bytes_phys == 0 || entry.bytes_len < needed {
+                continue;
+            }
+            let epath = &entry.path[..(entry.path_len as usize).min(96)];
+            if epath == qpath || (!qbase.is_empty() && ends_with_filename(epath, qbase)) {
+                return Some(entry.bytes_phys + (hdr_size as u64));
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn vma_page_flags(vma: &KernelVma, page_va: u64) -> u64 {
+    if page_va < vma.text_end_va && (vma.flags & ADM_VMA_FLAG_EXEC) != 0 {
+        FLAG_PRESENT | FLAG_USER
+    } else if page_va < vma.rodata_end_va {
+        FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE
+    } else if (vma.flags & ADM_VMA_FLAG_WRITE) != 0 {
+        FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE
+    } else {
+        FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE
+    }
+}
+
+#[inline]
+fn fill_demand_page(vma: &KernelVma, page_off: u64, dst_virt: *mut u8, page_bytes: usize) {
+    let hhdm = hhdm_offset();
+    unsafe {
+        core::ptr::write_bytes(dst_virt, 0, page_bytes);
+    }
+    if page_off >= vma.file_len {
+        return;
+    }
+    let avail = (vma.file_len - page_off).min(page_bytes as u64) as usize;
+    if avail == 0 {
+        return;
+    }
+    match vma.backing_kind {
+        k if k == VmaBackingKind::StagedPhys as u8 => {
+            if vma.backing_phys == 0 {
+                return;
+            }
+            let src_phys = vma.backing_phys.saturating_add(vma.file_offset).saturating_add(page_off);
+            unsafe {
+                core::ptr::copy_nonoverlapping((hhdm + src_phys) as *const u8, dst_virt, avail);
+            }
+        }
+        k if k == VmaBackingKind::NvmeVfsExtent as u8 => {
+            let file_pos = vma.file_offset.saturating_add(page_off);
+            let lba_off = file_pos / 512;
+            let byte_in_sector = (file_pos % 512) as usize;
+            let total_span = byte_in_sector.saturating_add(avail);
+            let sectors = ((total_span + 511) / 512) as u16;
+            if sectors == 0 {
+                return;
+            }
+            let lba = vma.backing_lba.saturating_add(lba_off);
+            if byte_in_sector == 0 && (avail % 512) == 0 {
+                let _ = crate::hw::nvme::read_primary_sectors(lba, sectors, dst_virt, avail);
+            } else {
+                let mut copied = 0usize;
+                let mut cur_lba = lba;
+                let mut skip = byte_in_sector;
+                let mut sector_buf = [0u8; 512];
+                while copied < avail {
+                    if crate::hw::nvme::read_primary_sectors(cur_lba, 1, sector_buf.as_mut_ptr(), 512)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let take = (512 - skip).min(avail - copied);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            sector_buf.as_ptr().add(skip),
+                            dst_virt.add(copied),
+                            take,
+                        );
+                    }
+                    copied += take;
+                    skip = 0;
+                    cur_lba = cur_lba.saturating_add(1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Attempts to resolve a Ring-3 `#PF` fault for a registered domain VMA without halting:
+/// 1. `err & 0x15 == 0x15` (Present + User + Instruction Fetch NX fault inside verified payload):
+///    promotes the faulting 4 KiB page strictly to `R+X` (`FLAG_PRESENT | FLAG_USER`, no W!).
+/// 2. `err & 1 == 0` (Not-Present demand fault inside VMA):
+///    allocates a 2 MiB huge page (when aligned & uniform flags) or 4 KiB frame, fills from
+///    `StagedPhys` / `NvmeVfsExtent` / zero-demand BSS, and maps it into the faulting CR3.
+pub fn try_handle_domain_page_fault(domain_id: u64, active_cr3: u64, cr2: u64, err: u64) -> bool {
+    let mut matched_idx: Option<usize> = None;
+    let mut vma = KernelVma::EMPTY;
+    unsafe {
+        for i in 0..MAX_KERNEL_VMAS {
+            let entry = &VMA_TABLE[i];
+            if !entry.valid {
+                continue;
+            }
+            let space_match = (active_cr3 != 0 && entry.pml4_phys == active_cr3)
+                || (domain_id != 0 && entry.domain_id == domain_id);
+            if space_match && cr2 >= entry.va_start && cr2 < entry.va_end {
+                matched_idx = Some(i);
+                vma = *entry;
+                break;
+            }
+        }
+    }
+    let Some(vma_idx) = matched_idx else {
+        return false;
+    };
+
+    let space = AddressSpace {
+        pml4_phys: vma.pml4_phys,
+        pcid: vma.pcid,
+    };
+    let page_va = cr2 & !((PAGE_SIZE_4K as u64) - 1);
+    let page_off = page_va.saturating_sub(vma.va_start);
+
+    // Case 1: Present + User + Instruction Fetch (NX fault) inside verified executable payload.
+    if (err & 0x15) == 0x15 {
+        if (vma.flags & ADM_VMA_FLAG_EXEC) == 0 || page_off >= vma.file_len {
+            return false;
+        }
+        if space.protect_4k(page_va, FLAG_PRESENT | FLAG_USER).is_some() {
+            let next_end = page_va.saturating_add(PAGE_SIZE_4K as u64);
+            unsafe {
+                if VMA_TABLE[vma_idx].valid && next_end > VMA_TABLE[vma_idx].text_end_va {
+                    VMA_TABLE[vma_idx].text_end_va = next_end;
+                }
+            }
+            crate::kprintln!("[VMA-WX] Promoted verified payload page cr2={:#x} -> R+X", cr2);
+            return true;
+        }
+        return false;
+    }
+
+    // Case 2: Not-present demand page-in.
+    if (err & 1) != 0 {
+        return false;
+    }
+    let hhdm = hhdm_offset();
+
+    // Opportunistic 2 MiB huge-page fault-in when aligned, allowed, and flags are uniform across 2 MiB.
+    let aligned_2m_va = page_va & !(HUGE_PAGE_2M - 1);
+    let can_2m = (vma.flags & ADM_VMA_FLAG_HUGE_2M) != 0
+        && aligned_2m_va >= vma.va_start
+        && aligned_2m_va.saturating_add(HUGE_PAGE_2M) <= vma.va_end
+        && free_frame_count() >= 512;
+    if can_2m {
+        let f_start = vma_page_flags(&vma, aligned_2m_va);
+        let f_end = vma_page_flags(&vma, aligned_2m_va.saturating_add(HUGE_PAGE_2M - PAGE_SIZE_4K as u64));
+        if f_start == f_end {
+            if let Some(phys_2m) = alloc_contiguous_frames(512) {
+                if (phys_2m & (HUGE_PAGE_2M - 1)) == 0 {
+                    fill_demand_page(
+                        &vma,
+                        aligned_2m_va.saturating_sub(vma.va_start),
+                        (hhdm + phys_2m) as *mut u8,
+                        HUGE_PAGE_2M as usize,
+                    );
+                    if space.map_2m(aligned_2m_va, phys_2m, f_start).is_ok() {
+                        return true;
+                    }
+                }
+                for p in 0..512 {
+                    free_frame(phys_2m + (p * PAGE_SIZE_4K) as u64);
+                }
+            }
+        }
+    }
+
+    let Some(frame) = alloc_frame() else {
+        return false;
+    };
+    fill_demand_page(&vma, page_off, (hhdm + frame) as *mut u8, PAGE_SIZE_4K);
+    let pte_flags = vma_page_flags(&vma, page_va);
+    if space.map_4k(page_va, frame, pte_flags).is_err() {
+        free_frame(frame);
+        return false;
+    }
+    true
+}
+
 /// Maps `.adm` / `.aep` flat payload pages with strict W^X / NX segmentation:
 /// - `.text`: `FLAG_PRESENT | FLAG_USER` (R+X)
 /// - `.rodata`: `FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE` (R+NX)
 /// - `.data` + `.bss`: `FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE` (RW+NX)
 /// Never maps any page with both `FLAG_WRITABLE` and execute rights.
+///
+/// When no `AB64`/`ABWX` trailer is present (e.g. external `awe.adm`), every payload page is
+/// mapped `R+X` so execution never traps with an NX page fault (`#PF err=0x15`).
 fn map_wx_payload_pages(
     space: &AddressSpace,
     base_va: u64,
@@ -779,23 +1117,86 @@ fn map_wx_payload_pages(
     payload: &[u8],
     entry_offset: u32,
     exit_offset: u32,
+    path_in: &[u8],
 ) -> Result<(), &'static str> {
     let hhdm = hhdm_offset();
-    let payload_pages = (payload.len() + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
-    let wx = AbantoWxTrailer::parse_after_payload(raw_slice, hdr_size + payload.len());
-    let (text_pages, rodata_pages) = if let Some(t) = wx {
-        let tp = (t.text_pages as usize).min(payload_pages).max(1);
+    let payload_len = payload.len();
+    let payload_pages = (payload_len + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+    if payload_pages == 0 {
+        return Err("Empty executable payload");
+    }
+
+    let max_code_off = (entry_offset.max(exit_offset) as usize).min(payload_len.saturating_sub(1));
+    let min_entry_tp = ((max_code_off / PAGE_SIZE_4K) + 1).min(payload_pages).max(1);
+
+    let ab64 = AbantoLargeImageDescriptor::parse_after_payload(raw_slice, hdr_size + payload_len);
+    let wx = AbantoWxTrailer::parse_after_payload(raw_slice, hdr_size + payload_len);
+
+    let (text_pages, rodata_pages, bss_bytes_u64) = if let Some(d) = ab64 {
+        let tp_u64 = d.text_bytes.saturating_add(4095) / 4096;
+        let rp_u64 = d.rodata_bytes.saturating_add(4095) / 4096;
+        let tp = usize::try_from(tp_u64)
+            .unwrap_or(payload_pages)
+            .max(min_entry_tp)
+            .min(payload_pages)
+            .max(1);
+        let rp = usize::try_from(rp_u64)
+            .unwrap_or(0)
+            .min(payload_pages.saturating_sub(tp));
+        (tp, rp, d.bss_bytes)
+    } else if let Some(t) = wx {
+        let tp = (t.text_pages as usize).max(min_entry_tp).min(payload_pages).max(1);
         let rp = (t.rodata_pages as usize).min(payload_pages.saturating_sub(tp));
-        (tp, rp)
+        let bss = (t.bss_pages as u64).saturating_mul(PAGE_SIZE_4K as u64);
+        (tp, rp, bss)
     } else {
-        let max_code_off = (entry_offset.max(exit_offset) as usize).min(payload.len().saturating_sub(1));
-        let tp = ((max_code_off / PAGE_SIZE_4K) + 1).min(payload_pages).max(1);
-        (tp, 0usize)
+        // External / untrailered binaries (e.g. `awe.adm`): map every payload page R+X
+        // so code pages past page 0 never trigger NX fault `#PF err=0x15`.
+        (payload_pages, 0usize, 0u64)
     };
     let ro_end = text_pages.saturating_add(rodata_pages).min(payload_pages);
 
+    let text_bytes_u64 = (text_pages as u64).saturating_mul(PAGE_SIZE_4K as u64);
+    let rodata_bytes_u64 = (rodata_pages as u64).saturating_mul(PAGE_SIZE_4K as u64);
+    let file_len_u64 = payload_len as u64;
+    let total_va_len = (payload_pages as u64)
+        .saturating_mul(PAGE_SIZE_4K as u64)
+        .saturating_add(bss_bytes_u64);
+    let persistent_phys = find_persistent_staged_payload_phys(path_in, hdr_size, payload_len);
+    let use_lazy_demand = payload_len > DEMAND_EAGER_THRESHOLD_BYTES && persistent_phys.is_some();
+
+    let (backing_kind, backing_phys) = if let Some(phys) = persistent_phys {
+        (VmaBackingKind::StagedPhys, phys)
+    } else {
+        (VmaBackingKind::ZeroDemand, 0)
+    };
+    let vma_flags = ADM_VMA_FLAG_READ | ADM_VMA_FLAG_WRITE | ADM_VMA_FLAG_EXEC | ADM_VMA_FLAG_HUGE_2M;
+    let _ = register_lazy_vma_for_domain(
+        0,
+        space,
+        base_va,
+        total_va_len,
+        text_bytes_u64,
+        rodata_bytes_u64,
+        0,
+        file_len_u64,
+        backing_kind,
+        backing_phys,
+        0,
+        vma_flags,
+    );
+
+    let eager_pages = if use_lazy_demand {
+        min_entry_tp
+    } else {
+        payload_pages
+    };
+    if eager_pages > free_frame_count() {
+        return Err("Insufficient free physical frames for executable payload");
+    }
+
     let mut copied = 0usize;
-    for p in 0..payload_pages {
+    for p in 0..eager_pages {
         let Some(frame) = alloc_frame() else {
             return Err("OOM mapping W^X payload page");
         };
@@ -813,7 +1214,7 @@ fn map_wx_payload_pages(
             free_frame(frame);
             return Err("map_4k failed on W^X payload page");
         }
-        let chunk = payload.len().saturating_sub(copied).min(PAGE_SIZE_4K);
+        let chunk = payload_len.saturating_sub(copied).min(PAGE_SIZE_4K);
         if chunk > 0 {
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -1164,7 +1565,9 @@ fn prepare_adm_driver_sandbox(
         payload,
         hdr.entry_offset,
         hdr.unload_offset,
+        path_in,
     ) {
+        unregister_domain_vmas_for_cr3(space.pml4_phys);
         space.free_user_address_space();
         return Err(msg);
     }
@@ -1893,7 +2296,9 @@ fn prepare_aep_app_sandbox(
         payload,
         hdr.entry_offset,
         hdr.exit_offset,
+        path_in,
     ) {
+        unregister_domain_vmas_for_cr3(space.pml4_phys);
         space.free_user_address_space();
         return Err(msg);
     }
@@ -2286,6 +2691,7 @@ pub fn finish_install(slot_idx: usize, exit_code: i64) -> Result<u32, &'static s
         if exit_code < 0 {
             let sp = slot.space;
             *slot = AdmRegistrySlot::EMPTY;
+            unregister_domain_vmas_for_cr3(sp.pml4_phys);
             sp.free_user_address_space();
             return Err("Driver module_init returned error");
         }
@@ -3014,6 +3420,7 @@ pub fn finish_unload(slot_idx: usize, remove_persisted: bool) {
         let _ = crate::proc::doorbell_revoke_for_domain(sandbox_dom_id);
         let _ = crate::proc::grant_revoke_all_for_domain(sandbox_dom_id);
         let _ = crate::hw::iommu::iommu_revoke_domain_dma(sandbox_dom_id);
+        unregister_domain_vmas_for_cr3(sp.pml4_phys);
         sp.free_user_address_space();
         if remove_persisted && nlen > 0 {
             remove_catalog_persisted_package(kind, &nbuf[..nlen]);
