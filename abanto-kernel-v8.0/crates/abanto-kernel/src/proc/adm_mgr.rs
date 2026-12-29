@@ -29,19 +29,20 @@ use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, detect_package_kind, AbantoLargeImageDescriptor, AbantoUri,
     AbantoWxTrailer, AdmCatalogEntry, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleHeader,
     AdmModuleInfo, AdmModuleListResponse, AepAppHeader, AppContext, AppContextV2Tail,
-    DriverContext, InputPollFn, VmaBackingKind, ADM_CONTEXT_VA, ADM_DMA_VA, ADM_DYNAMIC_ID_BASE,
-    ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER, ADM_ID_ATA_AHCI, ADM_ID_AUDIO, ADM_ID_AUDIO_V2,
-    ADM_ID_HYBRID_INPUT, ADM_ID_PS2_MOUSE, ADM_ID_USB_XHCI_HID, ADM_MAGIC, ADM_MMIO_VA,
-    ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA, ADM_STACK_VA, ADM_STATE_ACTIVE, ADM_STATE_FREE,
-    ADM_STATE_UNLOADED, ADM_STATE_UPDATING, ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA, ADM_VFS_REQ_VA,
-    ADM_VMA_FLAG_EXEC, ADM_VMA_FLAG_HUGE_2M, ADM_VMA_FLAG_READ, ADM_VMA_FLAG_WRITE,
-    AEP_APP_BASE_VA, AEP_CONTEXT_VA, AEP_CONTEXT_V2_TAIL_OFFSET, AEP_GPU_RING_VA, AEP_HEAP_VA,
-    AEP_INPUT_RING_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES,
-    MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
+    DriverContext, GdiDispatchFn, InputPollFn, VmaBackingKind, ADM_CONTEXT_VA, ADM_DMA_VA,
+    ADM_DYNAMIC_ID_BASE, ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER, ADM_ID_ATA_AHCI, ADM_ID_AUDIO,
+    ADM_ID_AUDIO_V2, ADM_ID_HYBRID_INPUT, ADM_ID_PS2_MOUSE, ADM_ID_USB_XHCI_HID, ADM_MAGIC,
+    ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA, ADM_STACK_VA, ADM_STATE_ACTIVE,
+    ADM_STATE_FREE, ADM_STATE_UNLOADED, ADM_STATE_UPDATING, ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA,
+    ADM_VFS_REQ_VA, ADM_VMA_FLAG_EXEC, ADM_VMA_FLAG_HUGE_2M, ADM_VMA_FLAG_READ,
+    ADM_VMA_FLAG_WRITE, AEP_APP_BASE_VA, AEP_CONTEXT_VA, AEP_CONTEXT_V2_TAIL_OFFSET,
+    AEP_GPU_RING_VA, AEP_HEAP_VA, AEP_INPUT_RING_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA,
+    MAX_CATALOG_MODULES, MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS,
+    URI_SYSTEM_DRIVERS, VfsOpRequest,
 };
 use abanto_abi::net_socket::{
-    NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX, ADM_NET_DATA_VA, ADM_NET_REQ_VA,
-    ADM_NET_RING_VA,
+    NetDispatchFn, NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX, ADM_NET_DATA_VA,
+    ADM_NET_REQ_VA, ADM_NET_RING_VA,
 };
 use abanto_abi::{ABANTO_ABI_MAGIC, PAGE_SIZE_4K};
 use core::mem::size_of;
@@ -2249,10 +2250,35 @@ fn prepare_adm_driver_sandbox(
             cap_count += 1;
         }
         if unsafe { ACTIVE_NET_SLOT.is_some() && ACTIVE_NET_DISPATCH_RIP != 0 } {
+            let net_rip = unsafe { ACTIVE_NET_DISPATCH_RIP };
+            ctx.net_dispatch = Some(unsafe {
+                core::mem::transmute::<usize, NetDispatchFn>(net_rip as usize)
+            });
             bound_mask |= 1 << 0;
         }
         if unsafe { ACTIVE_GDI_SLOT.is_some() && ACTIVE_GDI_DISPATCH_RIP != 0 } {
+            let gdi_rip = unsafe { ACTIVE_GDI_DISPATCH_RIP };
+            ctx.gdi_dispatch = Some(unsafe {
+                core::mem::transmute::<usize, GdiDispatchFn>(gdi_rip as usize)
+            });
             bound_mask |= 1 << 1;
+        }
+        let active_input_rip = unsafe {
+            if ACTIVE_HYBRID_INPUT_SLOT.is_some() && ACTIVE_HYBRID_INPUT_POLL_RIP != 0 {
+                ACTIVE_HYBRID_INPUT_POLL_RIP
+            } else if ACTIVE_USB_HID_SLOT.is_some() && ACTIVE_USB_HID_POLL_RIP != 0 {
+                ACTIVE_USB_HID_POLL_RIP
+            } else if ACTIVE_PS2_MOUSE_SLOT.is_some() && ACTIVE_PS2_MOUSE_POLL_RIP != 0 {
+                ACTIVE_PS2_MOUSE_POLL_RIP
+            } else {
+                0
+            }
+        };
+        if active_input_rip != 0 {
+            ctx.input_poll_fn = Some(unsafe {
+                core::mem::transmute::<usize, InputPollFn>(active_input_rip as usize)
+            });
+            bound_mask |= 1 << 4;
         }
         ctx.dynamic_bound_mask = bound_mask;
     }
@@ -2897,14 +2923,24 @@ pub fn finish_install(slot_idx: usize, exit_code: i64) -> Result<u32, &'static s
         if slot.module_id >= ADM_DYNAMIC_ID_BASE {
             let net_rip = ACTIVE_NET_DISPATCH_RIP;
             let gdi_rip = ACTIVE_GDI_DISPATCH_RIP;
+            let input_rip = if ACTIVE_HYBRID_INPUT_SLOT.is_some() && ACTIVE_HYBRID_INPUT_POLL_RIP != 0 {
+                ACTIVE_HYBRID_INPUT_POLL_RIP
+            } else if ACTIVE_USB_HID_SLOT.is_some() && ACTIVE_USB_HID_POLL_RIP != 0 {
+                ACTIVE_USB_HID_POLL_RIP
+            } else if ACTIVE_PS2_MOUSE_SLOT.is_some() && ACTIVE_PS2_MOUSE_POLL_RIP != 0 {
+                ACTIVE_PS2_MOUSE_POLL_RIP
+            } else {
+                0
+            };
             let sname = core::str::from_utf8(&svc_stem[..svc_stem_len]).unwrap_or("dyn");
             crate::kprintln!(
-                "[SVC] Bound dynamic .adm '{}' id={} slot #{} (net_dispatch={:#x}, gdi_dispatch={:#x})",
+                "[SVC] Bound dynamic .adm '{}' id={} slot #{} (net_dispatch={:#x}, gdi_dispatch={:#x}, input_poll={:#x})",
                 sname,
                 slot.module_id,
                 slot.slot_id,
                 net_rip,
-                gdi_rip
+                gdi_rip,
+                input_rip
             );
         }
         let id = slot.slot_id;
