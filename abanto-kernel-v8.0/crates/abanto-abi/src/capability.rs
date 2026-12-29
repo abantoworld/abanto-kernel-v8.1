@@ -26,6 +26,7 @@ impl CapabilityRights {
     pub const POWER_CONTROL: Self = Self(1 << 17);
     pub const NET_SOCKET: Self = Self(1 << 18);
     pub const GDI_DISPATCH: Self = Self(1 << 19);
+    pub const AUDIO_PCM_IO: Self = Self(1 << 20);
 
     #[inline(always)]
     pub const fn contains(self, required: Self) -> bool {
@@ -60,6 +61,7 @@ pub enum CapabilityKind {
     GdiDevice = 16,
     DmaArena = 17,
     TelemetryRing = 18,
+    AudioPcmRing = 19,
 }
 
 #[repr(C)]

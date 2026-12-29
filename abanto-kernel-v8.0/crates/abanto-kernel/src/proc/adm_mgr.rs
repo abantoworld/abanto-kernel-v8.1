@@ -15,6 +15,7 @@ use crate::mm::paging::{
     read_cr3, write_combining_flags, AddressSpace, FLAG_BORROWED, FLAG_CACHE_DISABLE,
     FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE,
 };
+use abanto_abi::audio_ring::{AsutraAudioRing, AUDIO_RING_PAGES, AUDIO_RING_VA};
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
 use abanto_abi::gdi::{
     GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA,
@@ -23,15 +24,17 @@ use abanto_abi::gdi::{
 };
 use abanto_abi::input_ring::{AsutraInputEvent, AsutraInputRing};
 use abanto_abi::module_lifecycle::{
-    derive_module_name_from_path, detect_package_kind, AbantoUri, AdmCatalogEntry,
+    derive_module_name_from_path, detect_package_kind, AbantoUri, AbantoWxTrailer, AdmCatalogEntry,
     AdmCatalogResponse, AdmLifecycleRequest, AdmModuleHeader, AdmModuleInfo,
-    AdmModuleListResponse, AepAppHeader, AppContext, DriverContext, InputPollFn, ADM_CONTEXT_VA,
-    ADM_DMA_VA, ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER, ADM_ID_ATA_AHCI, ADM_ID_PS2_MOUSE,
-    ADM_ID_HYBRID_INPUT, ADM_ID_USB_XHCI_HID, ADM_MAGIC, ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA,
+    AdmModuleListResponse, AepAppHeader, AppContext, AppContextV2Tail, DriverContext, InputPollFn,
+    ADM_CONTEXT_VA, ADM_DMA_VA, ADM_DYNAMIC_ID_BASE, ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER,
+    ADM_ID_ATA_AHCI, ADM_ID_AUDIO, ADM_ID_AUDIO_V2, ADM_ID_HYBRID_INPUT, ADM_ID_PS2_MOUSE,
+    ADM_ID_USB_XHCI_HID, ADM_MAGIC, ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA,
     ADM_STACK_VA, ADM_STATE_ACTIVE, ADM_STATE_FREE, ADM_STATE_UNLOADED, ADM_STATE_UPDATING,
     ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA, ADM_VFS_REQ_VA, AEP_APP_BASE_VA, AEP_CONTEXT_VA,
-    AEP_GPU_RING_VA, AEP_HEAP_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES,
-    MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
+    AEP_CONTEXT_V2_TAIL_OFFSET, AEP_GPU_RING_VA, AEP_HEAP_VA, AEP_INPUT_RING_VA, AEP_MAGIC,
+    AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES, MAX_DYNAMIC_MODULES, PKG_KIND_ADM,
+    PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
 };
 use abanto_abi::net_socket::{
     NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX, ADM_NET_DATA_VA, ADM_NET_REQ_VA,
@@ -39,16 +42,17 @@ use abanto_abi::net_socket::{
 };
 use abanto_abi::{ABANTO_ABI_MAGIC, PAGE_SIZE_4K};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 const ADM_DMA_PAGES: usize = 4; // 16 KiB DMA ring per `.adm` driver
 const ADM_XHCI_DMA_PAGES: usize = 12; // 48 KiB contiguous DMA rings for usb_xhci_hid.adm
 const ADM_GPU_DMA_PAGES: usize = 32; // 128 KiB DMA rings/staging for asutra_gpu.adm
 const ADM_STACK_PAGES: usize = 16; // 64 KiB NX Ring-3 stack (RS(512,480) safe headroom)
-const ADM_VFS_DATA_PAGES: usize = ADM_VFS_DATA_MAX / PAGE_SIZE_4K; // 8 pages = 32 KiB
+const ADM_VFS_DATA_PAGES: usize = ADM_VFS_DATA_MAX / PAGE_SIZE_4K; // 16 pages = 64 KiB
 const ADM_NET_DATA_PAGES: usize = ADM_NET_DATA_MAX / PAGE_SIZE_4K; // 4 pages = 16 KiB
 const ADM_GDI_DATA_PAGES: usize = ADM_GDI_DATA_MAX / PAGE_SIZE_4K; // 8 pages = 32 KiB
 const AEP_HEAP_PAGES: usize = 8; // 32 KiB NX user-space heap per `.aep` app
+const ADM_MAX_SLOT_CAPS: usize = 12;
 
 /// Ring-3 return trampoline machine code mapped at `ADM_RETURN_STUB_VA` / `AEP_RETURN_STUB_VA`:
 ///   48 89 C7          mov rdi, rax   (exit_code = fn return value)
@@ -80,7 +84,7 @@ pub struct AdmRegistrySlot {
     pub path: [u8; 96],
     pub space: AddressSpace,
     pub context_phys: u64,
-    pub caps: [CapabilityToken; 6],
+    pub caps: [CapabilityToken; ADM_MAX_SLOT_CAPS],
     pub cap_count: usize,
 }
 
@@ -108,7 +112,7 @@ impl AdmRegistrySlot {
         path: [0; 96],
         space: AddressSpace::EMPTY,
         context_phys: 0,
-        caps: [CapabilityToken::EMPTY; 6],
+        caps: [CapabilityToken::EMPTY; ADM_MAX_SLOT_CAPS],
         cap_count: 0,
     };
 }
@@ -182,9 +186,50 @@ static mut ACTIVE_HYBRID_INPUT_SLOT: Option<usize> = None;
 static mut ACTIVE_HYBRID_INPUT_POLL_RIP: u64 = 0;
 static mut ACTIVE_GDI_SLOT: Option<usize> = None;
 static mut ACTIVE_GDI_DISPATCH_RIP: u64 = 0;
+static mut AUDIO_RING_PHYS: Option<(u64, usize)> = None;
+static mut ACTIVE_AUDIO_SLOT: Option<usize> = None;
+
+/// Fixed-size `#![no_std]` Kernel Service Registry Table (`[KernelServiceEntry; 64]`)
+/// mapping ASCII service names (`[u8; 32]`) to dynamic `u16` IDs (`>= 256`) and `IpcEndpoint` capabilities.
+#[derive(Copy, Clone)]
+pub struct KernelServiceEntry {
+    pub active: bool,
+    pub service_id: u16,
+    pub slot_idx: usize,
+    pub slot_id: u16,
+    pub pkg_kind: u8,
+    pub flags: u8,
+    pub name_len: u8,
+    pub service_name: [u8; 32],
+    pub ipc_cap: CapabilityToken,
+}
+
+impl KernelServiceEntry {
+    pub const EMPTY: Self = Self {
+        active: false,
+        service_id: 0,
+        slot_idx: 0,
+        slot_id: 0,
+        pkg_kind: PKG_KIND_ADM,
+        flags: 0,
+        name_len: 0,
+        service_name: [0; 32],
+        ipc_cap: CapabilityToken::EMPTY,
+    };
+
+    #[inline]
+    pub fn name_bytes(&self) -> &[u8] {
+        let len = (self.name_len as usize).min(32);
+        &self.service_name[..len]
+    }
+}
+
+static mut SERVICE_REGISTRY_TABLE: [KernelServiceEntry; MAX_DYNAMIC_MODULES] =
+    [const { KernelServiceEntry::EMPTY }; MAX_DYNAMIC_MODULES];
 
 static REGISTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_DRIVER_HANDLE: AtomicU64 = AtomicU64::new(5000);
+static NEXT_DYNAMIC_ADM_ID: AtomicU16 = AtomicU16::new(ADM_DYNAMIC_ID_BASE);
 
 #[inline]
 pub fn mint_package_seal(
@@ -215,6 +260,204 @@ pub fn register_gpu_ring(ring: Option<(u64, usize)>) {
 pub fn register_net_ring(ring: Option<(u64, usize)>) {
     unsafe {
         NET_RING_PHYS = ring;
+    }
+}
+
+pub fn register_audio_ring(ring: Option<(u64, usize)>) {
+    unsafe {
+        AUDIO_RING_PHYS = ring;
+    }
+}
+
+#[inline]
+pub fn audio_ring_phys() -> Option<(u64, usize)> {
+    unsafe { AUDIO_RING_PHYS }
+}
+
+#[inline]
+pub fn has_active_audio_driver() -> bool {
+    unsafe { ACTIVE_AUDIO_SLOT.is_some() }
+}
+
+#[inline]
+fn is_core_system_adm_id(raw_id: u16) -> bool {
+    matches!(
+        raw_id,
+        ADM_ID_AUDIO
+            | ADM_ID_AUDIO_V2
+            | ADM_ID_ABANTOFS
+            | ADM_ID_ATA_AHCI
+            | ADM_ID_ACPI_POWER
+            | ADM_ID_NETSTACK
+            | ADM_ID_PS2_MOUSE
+            | ADM_ID_USB_XHCI_HID
+            | ADM_ID_HYBRID_INPUT
+            | ADM_ID_ASUTRA_GPU
+    )
+}
+
+#[inline]
+fn allocate_effective_adm_id(raw_hdr_id: u16) -> u16 {
+    if raw_hdr_id != 0 && raw_hdr_id < ADM_DYNAMIC_ID_BASE && is_core_system_adm_id(raw_hdr_id) {
+        raw_hdr_id
+    } else {
+        loop {
+            let candidate = NEXT_DYNAMIC_ADM_ID.fetch_add(1, Ordering::Relaxed);
+            if candidate >= ADM_DYNAMIC_ID_BASE {
+                return candidate;
+            }
+            NEXT_DYNAMIC_ADM_ID.store(ADM_DYNAMIC_ID_BASE, Ordering::Release);
+        }
+    }
+}
+
+fn format_canonical_service_name(stem: &[u8], out: &mut [u8; 32]) -> usize {
+    *out = [0; 32];
+    if stem.is_empty() {
+        return 0;
+    }
+    if stem.contains(&b'.') {
+        let n = stem.len().min(32);
+        out[..n].copy_from_slice(&stem[..n]);
+        return n;
+    }
+    let mapped: Option<&[u8]> = match stem {
+        b"abantofs" => Some(b"fs.abantofs"),
+        b"ata_ahci" => Some(b"block.ata_ahci"),
+        b"acpi_power" => Some(b"power.acpi"),
+        b"netstack" => Some(b"net.stack"),
+        b"asutra_gpu" => Some(b"gfx.gdi.v1"),
+        b"hybrid_input" => Some(b"input.hybrid"),
+        b"audio" | b"audio_v2" => Some(b"audio.pcm"),
+        b"disk_setup" => Some(b"disk.setup"),
+        b"awe" | b"web_engine" => Some(b"abanto.web_engine"),
+        _ => None,
+    };
+    if let Some(fixed) = mapped {
+        let n = fixed.len().min(32);
+        out[..n].copy_from_slice(&fixed[..n]);
+        return n;
+    }
+    let prefix = b"drv.";
+    let plen = prefix.len();
+    out[..plen].copy_from_slice(prefix);
+    let slen = stem.len().min(32 - plen);
+    out[plen..plen + slen].copy_from_slice(&stem[..slen]);
+    plen + slen
+}
+
+fn register_kernel_service(
+    slot_idx: usize,
+    slot_id: u16,
+    service_id: u16,
+    pkg_kind: u8,
+    flags: u8,
+    stem: &[u8],
+    ipc_cap: CapabilityToken,
+) {
+    let mut name_buf = [0u8; 32];
+    let nlen = format_canonical_service_name(stem, &mut name_buf);
+    if nlen == 0 {
+        return;
+    }
+    unsafe {
+        let mut target_idx: Option<usize> = None;
+        for i in 0..MAX_DYNAMIC_MODULES {
+            let e = &SERVICE_REGISTRY_TABLE[i];
+            if e.active && (e.slot_idx == slot_idx || e.name_bytes() == &name_buf[..nlen]) {
+                target_idx = Some(i);
+                break;
+            }
+            if !e.active && target_idx.is_none() {
+                target_idx = Some(i);
+            }
+        }
+        if let Some(idx) = target_idx {
+            SERVICE_REGISTRY_TABLE[idx] = KernelServiceEntry {
+                active: true,
+                service_id,
+                slot_idx,
+                slot_id,
+                pkg_kind,
+                flags,
+                name_len: nlen as u8,
+                service_name: name_buf,
+                ipc_cap,
+            };
+        }
+    }
+}
+
+pub fn unregister_kernel_service_slot(slot_idx: usize) {
+    unsafe {
+        for i in 0..MAX_DYNAMIC_MODULES {
+            if SERVICE_REGISTRY_TABLE[i].active && SERVICE_REGISTRY_TABLE[i].slot_idx == slot_idx {
+                SERVICE_REGISTRY_TABLE[i] = KernelServiceEntry::EMPTY;
+            }
+        }
+    }
+}
+
+pub fn lookup_kernel_service(name: &[u8]) -> Option<KernelServiceEntry> {
+    if name.is_empty() || name.len() > 32 {
+        return None;
+    }
+    unsafe {
+        for i in 0..MAX_DYNAMIC_MODULES {
+            let e = &SERVICE_REGISTRY_TABLE[i];
+            if e.active && e.name_bytes() == name {
+                return Some(*e);
+            }
+        }
+    }
+    None
+}
+
+pub fn count_registered_dynamic_services() -> u16 {
+    let mut cnt = 0u16;
+    unsafe {
+        for i in 0..MAX_DYNAMIC_MODULES {
+            let e = &SERVICE_REGISTRY_TABLE[i];
+            if e.active && e.service_id >= ADM_DYNAMIC_ID_BASE {
+                cnt = cnt.saturating_add(1);
+            }
+        }
+    }
+    cnt
+}
+
+/// Revokes any `AudioPcmRing` capabilities held by `domain_id`, unmaps `AUDIO_RING_VA`
+/// from its page tables, and volatile-zeroes the shared 64 KiB `AsutraAudioRing` PCM
+/// payload to guarantee zero cross-domain audio sample leakage on exit, unload, or quarantine.
+pub fn revoke_and_zero_audio_for_domain(
+    domain_id: u64,
+    space: &AddressSpace,
+    caps: &mut [CapabilityToken],
+    force_zero_ring: bool,
+) {
+    let mut had_audio = force_zero_ring;
+    for cap in caps.iter_mut() {
+        if cap.is_valid() && cap.kind == CapabilityKind::AudioPcmRing {
+            *cap = CapabilityToken::EMPTY;
+            had_audio = true;
+        }
+    }
+    if had_audio && space.pml4_phys != 0 {
+        for p in 0..AUDIO_RING_PAGES {
+            let _ = space.unmap_4k(AUDIO_RING_VA + (p * PAGE_SIZE_4K) as u64);
+        }
+    }
+    if had_audio {
+        if let Some((ring_phys, ring_pages)) = unsafe { AUDIO_RING_PHYS } {
+            if ring_pages >= AUDIO_RING_PAGES {
+                let ring = unsafe { &mut *((hhdm_offset() + ring_phys) as *mut AsutraAudioRing) };
+                ring.zeroize_samples();
+            }
+        }
+        crate::kprintln!(
+            "[AUDIO] Revoked audio_cap & zero-filled AsutraAudioRing for domain {}",
+            domain_id
+        );
     }
 }
 
@@ -519,8 +762,109 @@ pub struct PreparedSandbox {
     pub entry_rip: u64,
     pub stack_top: u64,
     pub context_vaddr: u64,
-    pub caps: [CapabilityToken; 6],
+    pub caps: [CapabilityToken; ADM_MAX_SLOT_CAPS],
     pub cap_count: usize,
+}
+
+/// Maps `.adm` / `.aep` flat payload pages with strict W^X / NX segmentation:
+/// - `.text`: `FLAG_PRESENT | FLAG_USER` (R+X)
+/// - `.rodata`: `FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE` (R+NX)
+/// - `.data` + `.bss`: `FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE` (RW+NX)
+/// Never maps any page with both `FLAG_WRITABLE` and execute rights.
+fn map_wx_payload_pages(
+    space: &AddressSpace,
+    base_va: u64,
+    raw_slice: &[u8],
+    hdr_size: usize,
+    payload: &[u8],
+    entry_offset: u32,
+    exit_offset: u32,
+) -> Result<(), &'static str> {
+    let hhdm = hhdm_offset();
+    let payload_pages = (payload.len() + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+    let wx = AbantoWxTrailer::parse_after_payload(raw_slice, hdr_size + payload.len());
+    let (text_pages, rodata_pages) = if let Some(t) = wx {
+        let tp = (t.text_pages as usize).min(payload_pages).max(1);
+        let rp = (t.rodata_pages as usize).min(payload_pages.saturating_sub(tp));
+        (tp, rp)
+    } else {
+        let max_code_off = (entry_offset.max(exit_offset) as usize).min(payload.len().saturating_sub(1));
+        let tp = ((max_code_off / PAGE_SIZE_4K) + 1).min(payload_pages).max(1);
+        (tp, 0usize)
+    };
+    let ro_end = text_pages.saturating_add(rodata_pages).min(payload_pages);
+
+    let mut copied = 0usize;
+    for p in 0..payload_pages {
+        let Some(frame) = alloc_frame() else {
+            return Err("OOM mapping W^X payload page");
+        };
+        let pte_flags = if p < text_pages {
+            FLAG_PRESENT | FLAG_USER
+        } else if p < ro_end {
+            FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE
+        } else {
+            FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE
+        };
+        if space
+            .map_4k(base_va + (p * PAGE_SIZE_4K) as u64, frame, pte_flags)
+            .is_err()
+        {
+            free_frame(frame);
+            return Err("map_4k failed on W^X payload page");
+        }
+        let chunk = payload.len().saturating_sub(copied).min(PAGE_SIZE_4K);
+        if chunk > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    payload.as_ptr().add(copied),
+                    (hhdm + frame) as *mut u8,
+                    chunk,
+                );
+            }
+            copied += chunk;
+        }
+    }
+    Ok(())
+}
+
+/// Maps the shared 64 KiB RW+NX `AsutraAudioRing` at `AUDIO_RING_VA` with `FLAG_BORROWED`
+/// and mints a PQC-sealed `CapabilityKind::AudioPcmRing` token.
+fn map_and_mint_audio_cap(
+    space: &AddressSpace,
+    sandbox_dom_id: u64,
+    audio_pages_out: &mut usize,
+) -> Result<Option<CapabilityToken>, &'static str> {
+    let Some((audio_phys, audio_pages)) = (unsafe { AUDIO_RING_PHYS }) else {
+        return Ok(None);
+    };
+    let expected_pages = audio_pages.min(AUDIO_RING_PAGES);
+    for p in 0..expected_pages {
+        if space
+            .map_4k(
+                AUDIO_RING_VA + (p * PAGE_SIZE_4K) as u64,
+                audio_phys + (p * PAGE_SIZE_4K) as u64,
+                FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
+            )
+            .is_err()
+        {
+            return Err("map_4k failed on AsutraAudioRing");
+        }
+    }
+    *audio_pages_out = *audio_pages_out + expected_pages;
+    let aud_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let aud_r = CapabilityRights(
+        CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::AUDIO_PCM_IO.0,
+    );
+    Ok(Some(CapabilityToken {
+        handle: aud_h,
+        kind: CapabilityKind::AudioPcmRing,
+        _pad: 0,
+        rights: aud_r,
+        base_vaddr: AUDIO_RING_VA,
+        byte_len: (expected_pages * PAGE_SIZE_4K) as u64,
+        kernel_seal: mint_package_seal(sandbox_dom_id, aud_h, CapabilityKind::AudioPcmRing, aud_r),
+    }))
 }
 
 fn find_matching_pci_device(vendor_id: u16, device_id: u16) -> Option<PciDeviceInfo> {
@@ -812,31 +1156,17 @@ fn prepare_adm_driver_sandbox(
     let space = AddressSpace::new_user_isolated().ok_or("OOM creating .adm sandbox CR3")?;
     let payload_pages = (payload.len() + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
 
-    let mut copied = 0usize;
-    for p in 0..payload_pages {
-        let Some(frame) = alloc_frame() else {
-            space.free_user_address_space();
-            return Err("OOM mapping .adm payload");
-        };
-        if space
-            .map_4k(
-                ADM_MODULE_BASE_VA + (p * PAGE_SIZE_4K) as u64,
-                frame,
-                FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE,
-            )
-            .is_err()
-        {
-            free_frame(frame);
-            space.free_user_address_space();
-            return Err("map_4k failed on .adm payload");
-        }
-        let chunk = payload.len().saturating_sub(copied).min(PAGE_SIZE_4K);
-        if chunk > 0 {
-            unsafe {
-                core::ptr::copy_nonoverlapping(payload.as_ptr().add(copied), (hhdm + frame) as *mut u8, chunk);
-            }
-            copied += chunk;
-        }
+    if let Err(msg) = map_wx_payload_pages(
+        &space,
+        ADM_MODULE_BASE_VA,
+        raw_slice,
+        AdmModuleHeader::SIZE,
+        payload,
+        hdr.entry_offset,
+        hdr.unload_offset,
+    ) {
+        space.free_user_address_space();
+        return Err(msg);
     }
 
     let Some(stub_phys) = alloc_frame() else {
@@ -920,9 +1250,10 @@ fn prepare_adm_driver_sandbox(
         return Err(msg);
     }
     crate::proc::shield_register_domain(sandbox_dom_id);
+    let effective_module_id = allocate_effective_adm_id(hdr.module_id);
     let mut ctx = DriverContext::EMPTY;
     ctx.abi_magic = ABANTO_ABI_MAGIC;
-    ctx.module_id = hdr.module_id;
+    ctx.module_id = effective_module_id;
     ctx.driver_rev = 1;
     ctx.pci_vendor_id = hdr.pci_vendor_id;
     ctx.pci_device_id = hdr.pci_device_id;
@@ -1049,7 +1380,7 @@ fn prepare_adm_driver_sandbox(
         kernel_seal: mint_package_seal(sandbox_dom_id, con_h, CapabilityKind::ConsolePort, con_r),
     };
 
-    let mut caps = [CapabilityToken::EMPTY; 6];
+    let mut caps = [CapabilityToken::EMPTY; ADM_MAX_SLOT_CAPS];
     let mut cap_count = 0usize;
     caps[cap_count] = ctx.console_cap;
     cap_count += 1;
@@ -1309,6 +1640,147 @@ fn prepare_adm_driver_sandbox(
         }
     }
 
+    if hdr.module_id == ADM_ID_AUDIO || hdr.module_id == ADM_ID_AUDIO_V2 {
+        match map_and_mint_audio_cap(&space, sandbox_dom_id, &mut extra_pages) {
+            Ok(Some(aud_tok)) => {
+                ctx.audio_cap = aud_tok;
+                if cap_count < caps.len() {
+                    caps[cap_count] = aud_tok;
+                    cap_count += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                space.free_user_address_space();
+                return Err(msg);
+            }
+        }
+    }
+
+    if effective_module_id >= ADM_DYNAMIC_ID_BASE {
+        let mut bound_mask: u32 = 0;
+        if let Some((gop_phys, gop_w, gop_h, gop_pitch, gop_bpp)) = crate::hw::gpu::gop_fb_info() {
+            ctx.gop_fb_phys = gop_phys;
+            ctx.screen_width = gop_w;
+            ctx.screen_height = gop_h;
+            ctx.gop_fb_pitch = gop_pitch;
+            ctx.gop_bpp = gop_bpp as u8;
+            let total_gop_bytes = (gop_pitch as usize).saturating_mul(gop_h as usize);
+            let gop_pages = ((total_gop_bytes + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K).min(2048);
+            for p in 0..gop_pages {
+                let _ = space.map_4k(
+                    ADM_GPU_GOP_VA + (p * PAGE_SIZE_4K) as u64,
+                    gop_phys + (p * PAGE_SIZE_4K) as u64,
+                    FLAG_PRESENT
+                        | FLAG_USER
+                        | FLAG_WRITABLE
+                        | write_combining_flags()
+                        | FLAG_NO_EXECUTE
+                        | FLAG_BORROWED,
+                );
+            }
+            bound_mask |= 1 << 2;
+        }
+        if let Some((ring_phys, ring_pages)) = unsafe { GPU_RING_PHYS } {
+            for p in 0..ring_pages {
+                if space
+                    .map_4k(
+                        AEP_GPU_RING_VA + (p * PAGE_SIZE_4K) as u64,
+                        ring_phys + (p * PAGE_SIZE_4K) as u64,
+                        FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
+                    )
+                    .is_err()
+                {
+                    space.free_user_address_space();
+                    return Err("map_4k failed on dynamic ADM GDI ring");
+                }
+            }
+        }
+        if ring_phys != 0 {
+            let _ = space.map_4k(
+                AEP_INPUT_RING_VA,
+                ring_phys,
+                FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE | FLAG_BORROWED,
+            );
+        }
+        match map_and_mint_audio_cap(&space, sandbox_dom_id, &mut extra_pages) {
+            Ok(Some(aud_tok)) => {
+                ctx.audio_cap = aud_tok;
+                if cap_count < caps.len() {
+                    caps[cap_count] = aud_tok;
+                    cap_count += 1;
+                }
+                bound_mask |= 1 << 3;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                space.free_user_address_space();
+                return Err(msg);
+            }
+        }
+        let sock_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let sock_r = CapabilityRights(
+            CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0,
+        );
+        ctx.net_sock_cap = CapabilityToken {
+            handle: sock_h,
+            kind: CapabilityKind::NetSocketEndpoint,
+            _pad: 0,
+            rights: sock_r,
+            base_vaddr: 0,
+            byte_len: 0,
+            kernel_seal: mint_package_seal(
+                sandbox_dom_id,
+                sock_h,
+                CapabilityKind::NetSocketEndpoint,
+                sock_r,
+            ),
+        };
+        if cap_count < caps.len() {
+            caps[cap_count] = ctx.net_sock_cap;
+            cap_count += 1;
+        }
+        let ipc_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let ipc_r = CapabilityRights(CapabilityRights::IPC_SEND.0 | CapabilityRights::IPC_RECV.0);
+        ctx.ipc_cap = CapabilityToken {
+            handle: ipc_h,
+            kind: CapabilityKind::IpcEndpoint,
+            _pad: 0,
+            rights: ipc_r,
+            base_vaddr: 0,
+            byte_len: 0,
+            kernel_seal: mint_package_seal(sandbox_dom_id, ipc_h, CapabilityKind::IpcEndpoint, ipc_r),
+        };
+        if cap_count < caps.len() {
+            caps[cap_count] = ctx.ipc_cap;
+            cap_count += 1;
+        }
+        let gdi_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let gdi_r = CapabilityRights(
+            CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::GDI_DISPATCH.0,
+        );
+        ctx.gdi_cap = CapabilityToken {
+            handle: gdi_h,
+            kind: CapabilityKind::GdiDevice,
+            _pad: 0,
+            rights: gdi_r,
+            base_vaddr: ADM_GPU_GOP_VA,
+            byte_len: 0,
+            kernel_seal: mint_package_seal(sandbox_dom_id, gdi_h, CapabilityKind::GdiDevice, gdi_r),
+        };
+        if cap_count < caps.len() {
+            caps[cap_count] = ctx.gdi_cap;
+            cap_count += 1;
+        }
+        if unsafe { ACTIVE_NET_SLOT.is_some() && ACTIVE_NET_DISPATCH_RIP != 0 } {
+            bound_mask |= 1 << 0;
+        }
+        if unsafe { ACTIVE_GDI_SLOT.is_some() && ACTIVE_GDI_DISPATCH_RIP != 0 } {
+            bound_mask |= 1 << 1;
+        }
+        ctx.dynamic_bound_mask = bound_mask;
+    }
+
     let nl = normalized_name.len().min(32);
     ctx.driver_name[..nl].copy_from_slice(&normalized_name[..nl]);
 
@@ -1343,7 +1815,7 @@ fn prepare_adm_driver_sandbox(
         entry.running = true;
         entry.magic = ADM_MAGIC;
         entry.slot_id = (slot_idx + 1) as u32;
-        entry.module_id = hdr.module_id;
+        entry.module_id = effective_module_id;
         entry.version = hdr.version;
         entry.driver_rev = ctx.driver_rev;
         entry.pci_vendor_id = hdr.pci_vendor_id;
@@ -1412,32 +1884,18 @@ fn prepare_aep_app_sandbox(
     let space = AddressSpace::new_user_isolated().ok_or("OOM creating .aep sandbox CR3")?;
     let payload_pages = (payload.len() + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
 
-    // 1. Map `.aep` code & data at canonical Ring-3 VA `AEP_APP_BASE_VA`
-    let mut copied = 0usize;
-    for p in 0..payload_pages {
-        let Some(frame) = alloc_frame() else {
-            space.free_user_address_space();
-            return Err("OOM mapping .aep payload");
-        };
-        if space
-            .map_4k(
-                AEP_APP_BASE_VA + (p * PAGE_SIZE_4K) as u64,
-                frame,
-                FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE,
-            )
-            .is_err()
-        {
-            free_frame(frame);
-            space.free_user_address_space();
-            return Err("map_4k failed on .aep payload");
-        }
-        let chunk = payload.len().saturating_sub(copied).min(PAGE_SIZE_4K);
-        if chunk > 0 {
-            unsafe {
-                core::ptr::copy_nonoverlapping(payload.as_ptr().add(copied), (hhdm + frame) as *mut u8, chunk);
-            }
-            copied += chunk;
-        }
+    // 1. Map `.aep` code, rodata & data/bss at canonical Ring-3 VA `AEP_APP_BASE_VA` with strict W^X / NX
+    if let Err(msg) = map_wx_payload_pages(
+        &space,
+        AEP_APP_BASE_VA,
+        raw_slice,
+        AepAppHeader::SIZE,
+        payload,
+        hdr.entry_offset,
+        hdr.exit_offset,
+    ) {
+        space.free_user_address_space();
+        return Err(msg);
     }
 
     // 2. Map Ring-3 return trampoline at `AEP_RETURN_STUB_VA`
@@ -1523,7 +1981,7 @@ fn prepare_aep_app_sandbox(
     ctx.user_heap_vaddr = AEP_HEAP_VA;
     ctx.user_heap_bytes = (AEP_HEAP_PAGES * PAGE_SIZE_4K) as u64;
 
-    let mut caps = [CapabilityToken::EMPTY; 6];
+    let mut caps = [CapabilityToken::EMPTY; ADM_MAX_SLOT_CAPS];
     let mut cap_cnt = 0usize;
 
     let con_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
@@ -1547,7 +2005,7 @@ fn prepare_aep_app_sandbox(
                 .map_4k(
                     AEP_GPU_RING_VA + (p * PAGE_SIZE_4K) as u64,
                     ring_phys + (p * PAGE_SIZE_4K) as u64,
-                    FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE,
+                    FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
                 )
                 .is_err()
             {
@@ -1588,11 +2046,112 @@ fn prepare_aep_app_sandbox(
     caps[cap_cnt] = ctx.afs_file_cap;
     cap_cnt += 1;
 
+    // 5b. Provision ABI v8.3 AppContextV2Tail capabilities (net_sock, ipc, input, audio)
+    let mut tail = AppContextV2Tail::EMPTY;
+    let dyn_svc_count = count_registered_dynamic_services();
+    tail.dynamic_service_count = dyn_svc_count;
+    if unsafe { AUDIO_RING_PHYS.is_some() } {
+        tail.flags |= 1 << 0;
+    }
+    if dyn_svc_count > 0 {
+        tail.flags |= 1 << 1;
+    }
+
+    let sock_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let sock_r = CapabilityRights(
+        CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0,
+    );
+    tail.net_sock_cap = CapabilityToken {
+        handle: sock_h,
+        kind: CapabilityKind::NetSocketEndpoint,
+        _pad: 0,
+        rights: sock_r,
+        base_vaddr: 0,
+        byte_len: 0,
+        kernel_seal: mint_package_seal(
+            sandbox_dom_id,
+            sock_h,
+            CapabilityKind::NetSocketEndpoint,
+            sock_r,
+        ),
+    };
+    if cap_cnt < caps.len() {
+        caps[cap_cnt] = tail.net_sock_cap;
+        cap_cnt += 1;
+    }
+
+    let ipc_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let ipc_r = CapabilityRights(CapabilityRights::IPC_SEND.0 | CapabilityRights::IPC_RECV.0);
+    tail.ipc_cap = CapabilityToken {
+        handle: ipc_h,
+        kind: CapabilityKind::IpcEndpoint,
+        _pad: 0,
+        rights: ipc_r,
+        base_vaddr: 0,
+        byte_len: 0,
+        kernel_seal: mint_package_seal(sandbox_dom_id, ipc_h, CapabilityKind::IpcEndpoint, ipc_r),
+    };
+    if cap_cnt < caps.len() {
+        caps[cap_cnt] = tail.ipc_cap;
+        cap_cnt += 1;
+    }
+
+    let input_phys = crate::hw::xhci::input_ring_phys();
+    if input_phys != 0 {
+        if space
+            .map_4k(
+                AEP_INPUT_RING_VA,
+                input_phys,
+                FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE | FLAG_BORROWED,
+            )
+            .is_err()
+        {
+            space.free_user_address_space();
+            return Err("map_4k failed on AEP AsutraInputRing");
+        }
+        let in_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let in_r = CapabilityRights::INPUT_READ;
+        tail.input_cap = CapabilityToken {
+            handle: in_h,
+            kind: CapabilityKind::InputEventRing,
+            _pad: 0,
+            rights: in_r,
+            base_vaddr: AEP_INPUT_RING_VA,
+            byte_len: PAGE_SIZE_4K as u64,
+            kernel_seal: mint_package_seal(
+                sandbox_dom_id,
+                in_h,
+                CapabilityKind::InputEventRing,
+                in_r,
+            ),
+        };
+        if cap_cnt < caps.len() {
+            caps[cap_cnt] = tail.input_cap;
+            cap_cnt += 1;
+        }
+    }
+
+    let mut aep_extra_audio_pages = 0usize;
+    match map_and_mint_audio_cap(&space, sandbox_dom_id, &mut aep_extra_audio_pages) {
+        Ok(Some(aud_tok)) => {
+            tail.audio_cap = aud_tok;
+            if cap_cnt < caps.len() {
+                caps[cap_cnt] = aud_tok;
+                cap_cnt += 1;
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => {
+            space.free_user_address_space();
+            return Err(msg);
+        }
+    }
+
     let nl = normalized_name.len().min(32);
     ctx.app_name[..nl].copy_from_slice(&normalized_name[..nl]);
     ctx.window_title[..nl].copy_from_slice(&normalized_name[..nl]);
 
-    // 6. Map AppContext page at `AEP_CONTEXT_VA`
+    // 6. Map AppContext + AppContextV2Tail page at `AEP_CONTEXT_VA`
     let Some(ctx_phys) = alloc_frame() else {
         space.free_user_address_space();
         return Err("OOM mapping AppContext");
@@ -1610,7 +2169,13 @@ fn prepare_aep_app_sandbox(
         return Err("map_4k failed on AppContext");
     }
     unsafe {
-        core::ptr::write_volatile((hhdm + ctx_phys) as *mut AppContext, ctx);
+        let base_ptr = (hhdm + ctx_phys) as *mut u8;
+        core::ptr::write_bytes(base_ptr, 0, PAGE_SIZE_4K);
+        core::ptr::write_volatile(base_ptr as *mut AppContext, ctx);
+        core::ptr::write_volatile(
+            base_ptr.add(AEP_CONTEXT_V2_TAIL_OFFSET) as *mut AppContextV2Tail,
+            tail,
+        );
     }
 
     let total_mapped = ((payload_pages + ADM_STACK_PAGES + AEP_HEAP_PAGES + 2) * PAGE_SIZE_4K) as u64;
@@ -1813,6 +2378,55 @@ pub fn finish_install(slot_idx: usize, exit_code: i64) -> Result<u32, &'static s
                     ACTIVE_GDI_DISPATCH_RIP
                 );
             }
+        }
+        if slot.module_id == ADM_ID_AUDIO || slot.module_id == ADM_ID_AUDIO_V2 {
+            ACTIVE_AUDIO_SLOT = Some(slot_idx);
+            crate::kprintln!(
+                "[AUDIO] Bound active audio.adm driver slot #{} (AsutraAudioRing @ {:#x})",
+                slot.slot_id,
+                AUDIO_RING_VA
+            );
+        }
+        let svc_stem_len = (slot.name_len as usize).min(32);
+        let mut svc_stem = [0u8; 32];
+        svc_stem[..svc_stem_len].copy_from_slice(&slot.name[..svc_stem_len]);
+        let ipc_tok = if ctx.ipc_cap.is_valid() {
+            ctx.ipc_cap
+        } else {
+            let ipc_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+            let ipc_r = CapabilityRights(CapabilityRights::IPC_SEND.0 | CapabilityRights::IPC_RECV.0);
+            let sandbox_dom_id = 1000u64 + (slot_idx as u64);
+            CapabilityToken {
+                handle: ipc_h,
+                kind: CapabilityKind::IpcEndpoint,
+                _pad: 0,
+                rights: ipc_r,
+                base_vaddr: 0,
+                byte_len: 0,
+                kernel_seal: mint_package_seal(sandbox_dom_id, ipc_h, CapabilityKind::IpcEndpoint, ipc_r),
+            }
+        };
+        register_kernel_service(
+            slot_idx,
+            slot.slot_id as u16,
+            slot.module_id,
+            PKG_KIND_ADM,
+            if slot.module_id >= ADM_DYNAMIC_ID_BASE { 1 } else { 0 },
+            &svc_stem[..svc_stem_len],
+            ipc_tok,
+        );
+        if slot.module_id >= ADM_DYNAMIC_ID_BASE {
+            let net_rip = ACTIVE_NET_DISPATCH_RIP;
+            let gdi_rip = ACTIVE_GDI_DISPATCH_RIP;
+            let sname = core::str::from_utf8(&svc_stem[..svc_stem_len]).unwrap_or("dyn");
+            crate::kprintln!(
+                "[SVC] Bound dynamic .adm '{}' id={} slot #{} (net_dispatch={:#x}, gdi_dispatch={:#x})",
+                sname,
+                slot.module_id,
+                slot.slot_id,
+                net_rip,
+                gdi_rip
+            );
         }
         let id = slot.slot_id;
         let name = core::str::from_utf8(&slot.name[..(slot.name_len as usize).min(32)]).unwrap_or("adm");
@@ -2283,6 +2897,18 @@ pub fn prepare_run_aep(slot_idx: usize) -> Result<PreparedSandbox, &'static str>
             .space
             .translate(AEP_STACK_VA + ((ADM_STACK_PAGES - 1) * PAGE_SIZE_4K) as u64)
             .ok_or("Missing .aep stack page")?;
+        if let Some((audio_phys, audio_pages)) = AUDIO_RING_PHYS {
+            if slot.space.translate(AUDIO_RING_VA).is_none() {
+                let expected_pages = audio_pages.min(AUDIO_RING_PAGES);
+                for p in 0..expected_pages {
+                    let _ = slot.space.map_4k(
+                        AUDIO_RING_VA + (p * PAGE_SIZE_4K) as u64,
+                        audio_phys + (p * PAGE_SIZE_4K) as u64,
+                        FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
+                    );
+                }
+            }
+        }
         let stack_top = AEP_STACK_VA + (ADM_STACK_PAGES * PAGE_SIZE_4K) as u64 - 8;
         let ret_slot = (hhdm + top_stack_phys + PAGE_SIZE_4K as u64 - 8) as *mut u64;
         core::ptr::write_volatile(ret_slot, AEP_RETURN_STUB_VA);
@@ -2379,8 +3005,12 @@ pub fn finish_unload(slot_idx: usize, remove_persisted: bool) {
         let sp = slot.space;
         let id = slot.slot_id;
         let irq = slot.irq_line;
+        let mut slot_caps = slot.caps;
         *slot = AdmRegistrySlot::EMPTY;
         let sandbox_dom_id = 1000u64 + (slot_idx as u64);
+        let is_audio_drv = ACTIVE_AUDIO_SLOT == Some(slot_idx);
+        revoke_and_zero_audio_for_domain(sandbox_dom_id, &sp, &mut slot_caps, is_audio_drv);
+        unregister_kernel_service_slot(slot_idx);
         let _ = crate::proc::doorbell_revoke_for_domain(sandbox_dom_id);
         let _ = crate::proc::grant_revoke_all_for_domain(sandbox_dom_id);
         let _ = crate::hw::iommu::iommu_revoke_domain_dma(sandbox_dom_id);
@@ -2424,6 +3054,10 @@ pub fn finish_unload(slot_idx: usize, remove_persisted: bool) {
             crate::proc::gdi_mgr::clear_driver_mappings_flag();
             crate::proc::gdi_mgr::on_gpu_driver_status_changed(false);
             crate::kprintln!("[GPU] Detached active asutra_gpu.adm driver slot #{}", slot_idx + 1);
+        }
+        if ACTIVE_AUDIO_SLOT == Some(slot_idx) {
+            ACTIVE_AUDIO_SLOT = None;
+            crate::kprintln!("[AUDIO] Detached active audio.adm driver slot #{}", slot_idx + 1);
         }
         let name = core::str::from_utf8(&nbuf[..nlen]).unwrap_or("pkg");
         if kind == PKG_KIND_AEP {

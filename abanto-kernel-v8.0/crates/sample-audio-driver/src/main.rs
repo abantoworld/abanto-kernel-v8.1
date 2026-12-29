@@ -8,8 +8,10 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use abanto_abi::audio_ring::{AsutraAudioRing, AUDIO_RING_MAX_BYTES, AUDIO_RING_VA};
+use abanto_abi::capability::CapabilityKind;
 use abanto_abi::module_lifecycle::DriverContext;
-use abanto_abi::syscall::sys_console_write;
+use abanto_abi::syscall::{sys_audio_submit, sys_console_write};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
@@ -61,6 +63,36 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
         d.status_flags |= 0x4;
     }
 
+    // Bind lock-free 64 KiB AsutraAudioRing (`AUDIO_RING_VA`) and pump into HDA/AC97 DMA ring
+    if d.audio_cap.is_valid()
+        && d.audio_cap.kind == CapabilityKind::AudioPcmRing
+        && d.audio_cap.base_vaddr == AUDIO_RING_VA
+        && d.audio_cap.byte_len >= AUDIO_RING_MAX_BYTES as u64
+    {
+        let ring = unsafe { &mut *(d.audio_cap.base_vaddr as *mut AsutraAudioRing) };
+        if ring.is_valid_header() {
+            let mut drain_buf = [0u8; 256];
+            let popped_bytes = ring.try_pop_frames(&mut drain_buf);
+            if popped_bytes > 0
+                && d.dma_cap.is_valid()
+                && d.dma_cap.base_vaddr != 0
+                && d.dma_cap.byte_len >= 64 + (popped_bytes as u64)
+            {
+                let dma_pcm = (d.dma_cap.base_vaddr + 64) as *mut u8;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(drain_buf.as_ptr(), dma_pcm, popped_bytes);
+                    core::ptr::write_volatile(
+                        (d.dma_cap.base_vaddr + 4) as *mut u32,
+                        popped_bytes as u32,
+                    );
+                }
+            }
+            let frames = (popped_bytes / abanto_abi::audio_ring::AUDIO_FRAME_BYTES) as u64;
+            let _ = sys_audio_submit(d.audio_cap.handle, frames, 1);
+            d.status_flags |= 0x8;
+        }
+    }
+
     let msg = if cfg!(feature = "v2") {
         b"[ADM:audio] v2.0 HDA DSP live-initialized in Ring-3 CR3 sandbox.\n".as_slice()
     } else {
@@ -83,6 +115,10 @@ pub extern "C" fn module_unload(ctx: *mut DriverContext) -> i64 {
         unsafe {
             core::ptr::write_volatile(d.dma_cap.base_vaddr as *mut u32, 0);
         }
+    }
+
+    if d.audio_cap.is_valid() && d.audio_cap.base_vaddr == AUDIO_RING_VA {
+        let _ = sys_audio_submit(d.audio_cap.handle, 0, 1);
     }
 
     let _ = sys_console_write(

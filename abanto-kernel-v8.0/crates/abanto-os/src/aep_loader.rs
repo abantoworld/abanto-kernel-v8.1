@@ -9,22 +9,35 @@
 //!   immediately after execution handoff via `wipe_domain_pages()`.
 //! - Legacy unencrypted `AEP8` v1 packages remain supported via FNV-1a verification.
 
-use crate::afs_v30::MAX_VFS_IO_BYTES;
+use crate::afs_v30::{FsClient, MAX_VFS_IO_BYTES};
 use abanto_abi::module_format::fnv1a_64;
-use abanto_abi::module_lifecycle::{AepAppHeader, AEP_MAGIC, AEP_VERSION};
+use abanto_abi::module_lifecycle::{
+    AbantoUri, AbantoWxTrailer, AepAppHeader, ABANTO_WX_TRAILER_MAGIC, AEP_MAGIC, AEP_VERSION,
+};
 use abanto_sdk::pqc_aep::{
     decrypt_aep_pqc_in_place, is_aep_pqc_encrypted, verify_aep_pqc_seal, zeroize_bytes,
     AepPqcError, AEP8_FLAG_PQC_ENCRYPTED, AEP_PQC_ENVELOPE_SIZE,
 };
 
-/// Isolated zero-heap static `.bss` staging pages simulating the Ring-3 domain map
-/// where PQC-encrypted `.aep` payloads are decrypted strictly in-memory.
-static mut AEP_DOMAIN_PAGES: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
+/// Maximum supported `.aep` binary image span (`4 MiB + 64 KiB` for `PQC8` envelope + header)
+/// so large sandboxed apps (`abanto-browser.aep`, `youtube.aep`) stream & verify zero-heap.
+pub const AEP_MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 
-/// Isolated zero-heap static `.bss` buffer holding a kernel-compatible flat `AEP8` v1 image
-/// (32-byte `AepAppHeader` + decrypted flat code with `PQC8` stripped) for `sys_module_install` /
-/// `sys_module_update` / `sys_package_run`.
-static mut AEP_EXEC_IMAGE: [u8; 32 + MAX_VFS_IO_BYTES] = [0; 32 + MAX_VFS_IO_BYTES];
+/// 64 KiB chunk size matching `ADM_VFS_DATA_MAX` (`read_file_chunked` VFS window).
+pub const AEP_STREAM_CHUNK_BYTES: usize = MAX_VFS_IO_BYTES;
+
+/// Static `.bss` 64 KiB chunk buffer used by `stream_aep_from_vfs` (zero stack bloat).
+static mut AEP_STREAM_CHUNK: [u8; AEP_STREAM_CHUNK_BYTES] = [0; AEP_STREAM_CHUNK_BYTES];
+
+/// Static `.bss` 4 MiB+ receive buffer holding chunked VFS reads of large `.aep` binaries.
+static mut AEP_RAW_STREAM_STAGE: [u8; 32 + AEP_MAX_IMAGE_BYTES + 32] =
+    [0; 32 + AEP_MAX_IMAGE_BYTES + 32];
+
+/// Isolated zero-heap static `.bss` staging buffer holding both the in-place decrypted
+/// domain payload (`out[32..]`) and its kernel-compatible `AEP8` v1 header + optional
+/// `ABWX` W^X segmentation trailer for `sys_module_install` / `sys_module_update` /
+/// `sys_package_run`.
+static mut AEP_EXEC_IMAGE: [u8; 32 + AEP_MAX_IMAGE_BYTES + 32] = [0; 32 + AEP_MAX_IMAGE_BYTES + 32];
 
 /// Metadata produced by successful `.aep` validation / in-place decryption.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -36,6 +49,8 @@ pub struct LoadedAepInfo {
     pub exit_offset: u32,
     pub plaintext_len: usize,
     pub bss_len: usize,
+    pub text_pages: u32,
+    pub rodata_pages: u32,
     pub pqc_encrypted: bool,
 }
 
@@ -71,9 +86,86 @@ impl AepLoadError {
                 "PQC nonce binding mismatch (tampered .aep rejected)"
             }
             Self::TamperDetected(_) => "PQC AEP8 envelope validation failed",
-            Self::DomainBufferTooSmall => "AEP8 payload exceeds isolated Ring-3 domain pages",
+            Self::DomainBufferTooSmall => "AEP8 payload exceeds 4 MiB isolated Ring-3 domain pages",
         }
     }
+}
+
+#[inline]
+fn decode_wx_from_env_flags(flags: u32) -> (u32, u32) {
+    let text_pages = (flags >> 8) & 0xFFF;
+    let rodata_pages = (flags >> 20) & 0xFFF;
+    (text_pages, rodata_pages)
+}
+
+/// Streams a large (up to `4 MiB + 64 KiB`) `.aep` binary from VFS in 64 KiB chunks via
+/// `FsClient::read_file_chunked` into static `.bss` (`AEP_RAW_STREAM_STAGE`) with zero stack
+/// bloat and zero heap allocation.
+pub fn stream_aep_from_vfs(
+    volume: &mut FsClient,
+    uri: &[u8],
+) -> Result<&'static [u8], AepLoadError> {
+    if AbantoUri::parse(uri).is_err() {
+        return Err(AepLoadError::InvalidHeader);
+    }
+    let stage = unsafe { &mut *core::ptr::addr_of_mut!(AEP_RAW_STREAM_STAGE) };
+    let chunk = unsafe { &mut *core::ptr::addr_of_mut!(AEP_STREAM_CHUNK) };
+    let mut offset = 0usize;
+    let mut expected_total = 0u64;
+
+    loop {
+        let Ok((read, total_size)) = volume.read_file_chunked(uri, offset as u64, chunk) else {
+            zeroize_bytes(chunk);
+            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            return Err(AepLoadError::InvalidHeader);
+        };
+        if total_size == 0 || (total_size as usize) > stage.len() {
+            zeroize_bytes(chunk);
+            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            return Err(if total_size == 0 {
+                AepLoadError::InvalidHeader
+            } else {
+                AepLoadError::DomainBufferTooSmall
+            });
+        }
+        expected_total = total_size;
+        if read == 0 {
+            break;
+        }
+        let Some(next_off) = offset.checked_add(read) else {
+            zeroize_bytes(chunk);
+            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            return Err(AepLoadError::DomainBufferTooSmall);
+        };
+        if next_off > stage.len() {
+            zeroize_bytes(chunk);
+            zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+            return Err(AepLoadError::DomainBufferTooSmall);
+        }
+        stage[offset..next_off].copy_from_slice(&chunk[..read]);
+        offset = next_off;
+        if (offset as u64) >= total_size {
+            break;
+        }
+    }
+    zeroize_bytes(chunk);
+
+    if offset < 32 || (offset as u64) < expected_total || &stage[0..4] != &AEP_MAGIC {
+        zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+        return Err(AepLoadError::InvalidHeader);
+    }
+    let payload_len = u32::from_le_bytes([stage[20], stage[21], stage[22], stage[23]]) as usize;
+    let Some(base_total) = 32usize.checked_add(payload_len) else {
+        zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+        return Err(AepLoadError::InvalidHeader);
+    };
+    let has_trailer = base_total.checked_add(32) == Some(offset)
+        && stage.get(base_total..base_total + 4) == Some(&ABANTO_WX_TRAILER_MAGIC);
+    if base_total != offset && !has_trailer {
+        zeroize_bytes(&mut stage[..offset.min(stage.len())]);
+        return Err(AepLoadError::InvalidHeader);
+    }
+    Ok(&stage[..offset])
 }
 
 /// Validates an `.aep` package buffer without decrypting to disk/VFS.
@@ -82,6 +174,7 @@ impl AepLoadError {
 pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
     if is_aep_pqc_encrypted(raw) {
         let (hdr, env) = verify_aep_pqc_seal(raw).map_err(AepLoadError::TamperDetected)?;
+        let (text_pages, rodata_pages) = decode_wx_from_env_flags(env.envelope_flags);
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -90,11 +183,17 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             exit_offset: hdr.exit_offset,
             plaintext_len: env.plaintext_len as usize,
             bss_len: env.bss_len as usize,
+            text_pages,
+            rodata_pages,
             pqc_encrypted: true,
         })
     } else {
         let (hdr, payload) =
             AepAppHeader::parse(raw).map_err(|_| AepLoadError::InvalidHeader)?;
+        let (text_pages, rodata_pages) =
+            AbantoWxTrailer::parse_after_payload(raw, AepAppHeader::SIZE + payload.len())
+                .map(|w| (w.text_pages, w.rodata_pages))
+                .unwrap_or((0, 0));
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -103,6 +202,8 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             exit_offset: hdr.exit_offset,
             plaintext_len: payload.len(),
             bss_len: 0,
+            text_pages,
+            rodata_pages,
             pqc_encrypted: false,
         })
     }
@@ -122,12 +223,17 @@ pub fn load_and_decrypt_aep_into_domain(
                 zeroize_bytes(domain_pages);
                 AepLoadError::TamperDetected(e)
             })?;
-        let bss_len = if raw.len() >= AepAppHeader::SIZE + AEP_PQC_ENVELOPE_SIZE {
-            let b = &raw[AepAppHeader::SIZE + 812..AepAppHeader::SIZE + 816];
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
-        } else {
-            0
-        };
+        let (text_pages, rodata_pages, bss_len) =
+            if raw.len() >= AepAppHeader::SIZE + AEP_PQC_ENVELOPE_SIZE {
+                let f = &raw[AepAppHeader::SIZE + 12..AepAppHeader::SIZE + 16];
+                let flags = u32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+                let (tp, rp) = decode_wx_from_env_flags(flags);
+                let b = &raw[AepAppHeader::SIZE + 812..AepAppHeader::SIZE + 816];
+                let bss = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                (tp, rp, bss)
+            } else {
+                (0, 0, 0)
+            };
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -136,6 +242,8 @@ pub fn load_and_decrypt_aep_into_domain(
             exit_offset: hdr.exit_offset,
             plaintext_len: pt_len,
             bss_len,
+            text_pages,
+            rodata_pages,
             pqc_encrypted: true,
         })
     } else {
@@ -145,6 +253,10 @@ pub fn load_and_decrypt_aep_into_domain(
             return Err(AepLoadError::DomainBufferTooSmall);
         }
         domain_pages[..payload.len()].copy_from_slice(payload);
+        let (text_pages, rodata_pages) =
+            AbantoWxTrailer::parse_after_payload(raw, AepAppHeader::SIZE + payload.len())
+                .map(|w| (w.text_pages, w.rodata_pages))
+                .unwrap_or((0, 0));
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -153,30 +265,31 @@ pub fn load_and_decrypt_aep_into_domain(
             exit_offset: hdr.exit_offset,
             plaintext_len: payload.len(),
             bss_len: 0,
+            text_pages,
+            rodata_pages,
             pqc_encrypted: false,
         })
     }
 }
 
 /// Convenience wrapper decrypting directly into `abanto-os.aos`'s isolated static
-/// `AEP_DOMAIN_PAGES` `.bss` buffer (never touching heap or VFS).
+/// `AEP_EXEC_IMAGE[32..]` `.bss` buffer (never touching heap or VFS).
 pub fn verify_and_decrypt_staged(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
-    let domain_pages = unsafe { &mut *core::ptr::addr_of_mut!(AEP_DOMAIN_PAGES) };
-    load_and_decrypt_aep_into_domain(raw, domain_pages)
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(AEP_EXEC_IMAGE) };
+    load_and_decrypt_aep_into_domain(raw, &mut out[32..32 + AEP_MAX_IMAGE_BYTES])
 }
 
-/// Packs the already-verified, decrypted flat payload from `AEP_DOMAIN_PAGES` with a clean
-/// 32-byte `AepAppHeader` (`AEP8_FLAG_PQC_ENCRYPTED` cleared, `PQC8` envelope stripped) so the
-/// unmodified Ring-0 kernel maps executable `app_main` code directly at `AEP_APP_BASE_VA`.
+/// Packs the already-verified, decrypted flat payload in `AEP_EXEC_IMAGE[32..]` with a clean
+/// 32-byte `AepAppHeader` (`AEP8_FLAG_PQC_ENCRYPTED` cleared, `PQC8` envelope stripped) and
+/// optional 32-byte `AbantoWxTrailer` so the Ring-0 kernel maps `.text`/`.rodata`/`.data+.bss`
+/// with strict W^X permissions starting at `AEP_APP_BASE_VA`.
 pub fn build_kernel_aep_image(info: &LoadedAepInfo) -> Option<&'static [u8]> {
     let pt_len = info.plaintext_len;
     let total_mem = pt_len.checked_add(info.bss_len)?;
-    if pt_len == 0 || total_mem > MAX_VFS_IO_BYTES {
+    if pt_len == 0 || total_mem > AEP_MAX_IMAGE_BYTES {
         return None;
     }
-    let domain_pages = unsafe { &*core::ptr::addr_of!(AEP_DOMAIN_PAGES) };
     let out = unsafe { &mut *core::ptr::addr_of_mut!(AEP_EXEC_IMAGE) };
-    out[32..32 + pt_len].copy_from_slice(&domain_pages[..pt_len]);
     if info.bss_len > 0 {
         out[32 + pt_len..32 + total_mem].fill(0);
     }
@@ -192,15 +305,30 @@ pub fn build_kernel_aep_image(info: &LoadedAepInfo) -> Option<&'static [u8]> {
     out[16..20].copy_from_slice(&info.exit_offset.to_le_bytes());
     out[20..24].copy_from_slice(&(total_mem as u32).to_le_bytes());
     out[24..32].copy_from_slice(&checksum.to_le_bytes());
-    Some(&out[..32 + total_mem])
+
+    if info.text_pages > 0 {
+        let pt_pages = ((pt_len + 4095) / 4096) as u32;
+        let data_pages = pt_pages.saturating_sub(info.text_pages.saturating_add(info.rodata_pages));
+        let bss_pages = ((info.bss_len + 4095) / 4096) as u32;
+        let trailer = AbantoWxTrailer::new(info.text_pages, info.rodata_pages, data_pages, bss_pages);
+        let t_off = 32 + total_mem;
+        out[t_off..t_off + 32].copy_from_slice(&trailer.to_bytes());
+        Some(&out[..t_off + 32])
+    } else {
+        Some(&out[..32 + total_mem])
+    }
 }
 
 /// Volatile-zeroizes the isolated Ring-3 staging pages and flat exec image after handoff.
 pub fn wipe_domain_pages(byte_count: usize) {
-    let domain_pages = unsafe { &mut *core::ptr::addr_of_mut!(AEP_DOMAIN_PAGES) };
-    let n = byte_count.min(domain_pages.len());
-    zeroize_bytes(&mut domain_pages[..n]);
     let exec_img = unsafe { &mut *core::ptr::addr_of_mut!(AEP_EXEC_IMAGE) };
-    let m = byte_count.saturating_add(32).min(exec_img.len());
+    let m = byte_count.saturating_add(64).min(exec_img.len());
     zeroize_bytes(&mut exec_img[..m]);
+}
+
+/// Volatile-zeroizes the streamed `.aep` staging buffer (`AEP_RAW_STREAM_STAGE`).
+pub fn wipe_raw_stream_stage(byte_count: usize) {
+    let stage = unsafe { &mut *core::ptr::addr_of_mut!(AEP_RAW_STREAM_STAGE) };
+    let n = byte_count.min(stage.len());
+    zeroize_bytes(&mut stage[..n]);
 }

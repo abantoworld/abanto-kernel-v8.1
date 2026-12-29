@@ -9,9 +9,10 @@ use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, detect_package_kind, format_app_binary_uri,
     format_app_data_dir, format_app_data_file, validate_app_sandbox_uri, AbantoUri,
     AdmCatalogResponse, AdmLifecycleRequest, AdmModuleInfo, AdmModuleListResponse,
-    PartitionTableSnapshot, ADM_STATE_ACTIVE, ADM_STATE_UPDATING, AFS_ONLY_REQUIRED_ERR_MSG,
-    FS_KIND_AFS24, FS_KIND_FAT32_ESP, GPT_MAX_SLOTS, PKG_KIND_ADM, PKG_KIND_AEP, POWER_MODE_OFF,
-    POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT, URI_USERS_APPDATA_ROOT, URI_USERS_ROOT,
+    PartitionTableSnapshot, ABANTO_WX_TRAILER_MAGIC, ADM_STATE_ACTIVE, ADM_STATE_UPDATING,
+    AFS_ONLY_REQUIRED_ERR_MSG, FS_KIND_AFS24, FS_KIND_FAT32_ESP, GPT_MAX_SLOTS, PKG_KIND_ADM,
+    PKG_KIND_AEP, POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
+    URI_USERS_APPDATA_ROOT, URI_USERS_ROOT, VFS_CHUNK_FLAG_FINAL, VFS_CHUNK_FLAG_FIRST,
 };
 use abanto_abi::net_ring::AsutraNetRing;
 use abanto_abi::net_socket::{BbrPhase, NetSocketOp, NetSocketRequest};
@@ -740,16 +741,45 @@ fn try_read_pkg_from_vfs(volume: &mut FsClient, path: &[u8], buf: &mut [u8]) -> 
     if AbantoUri::parse(path).is_ok() {
         let n = volume.cat(path, buf).ok().filter(|&n| n >= 32)?;
         // Reject truncated ADM8/AEP8 reads (e.g., packages larger than the VFS window)
-        // so sys_module_install / sys_package_run resolve the full binary from STAGED_CATALOG.
+        // so sys_module_install / sys_package_run or stream_aep_from_vfs resolves the full binary.
         if &buf[0..4] == b"ADM8" || &buf[0..4] == b"AEP8" {
             let payload_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
-            if 32usize.checked_add(payload_len) != Some(n) {
+            let base_end = 32usize.checked_add(payload_len)?;
+            let has_wx_trailer = base_end.checked_add(32) == Some(n)
+                && buf.get(base_end..base_end + 4) == Some(&ABANTO_WX_TRAILER_MAGIC);
+            if base_end != n && !has_wx_trailer {
                 return None;
             }
         }
         return Some(n);
     }
     None
+}
+
+fn write_pkg_to_vfs_chunked(volume: &mut FsClient, uri: &[u8], data: &[u8]) -> bool {
+    if AbantoUri::parse(uri).is_err() || data.is_empty() {
+        return false;
+    }
+    let total = data.len() as u64;
+    let mut off = 0usize;
+    while off < data.len() {
+        let take = (data.len() - off).min(MAX_VFS_IO_BYTES);
+        let mut flags = 0u8;
+        if off == 0 {
+            flags |= VFS_CHUNK_FLAG_FIRST;
+        }
+        if off + take == data.len() {
+            flags |= VFS_CHUNK_FLAG_FINAL;
+        }
+        if volume
+            .write_file_chunked(uri, off as u64, total, flags, &data[off..off + take])
+            .is_err()
+        {
+            return false;
+        }
+        off += take;
+    }
+    true
 }
 
 pub fn is_pkg_in_catalog(mc: u64, path: &[u8]) -> bool {
@@ -1033,6 +1063,49 @@ pub fn boot_autoload_disk_setup_driver(console_cap: u64, mod_cap: u64, volume: &
             console_cap,
             "[APM-BOOT] disk_setup.adm not auto-loaded (install via `apm install abanto://samples/disk_setup.adm`)\n",
         );
+    }
+}
+
+/// Generic lazy autoloader for optional third-party `.adm` drivers staged in VFS/catalog
+/// (`module_id == 0` or `module_id >= ADM_DYNAMIC_ID_BASE = 256`).
+/// Silently skips with zero errors when no optional third-party `.adm` drivers exist.
+pub fn boot_autoload_dynamic_drivers(console_cap: u64, mod_cap: u64, _volume: &mut FsClient) {
+    let cat = unsafe { &mut *core::ptr::addr_of_mut!(CLI_CAT_SCRATCH) };
+    if sys_module_catalog(mod_cap, cat) < 0 {
+        return;
+    }
+    let cnt = (cat.count as usize).min(cat.entries.len());
+    for i in 0..cnt {
+        let e = &cat.entries[i];
+        if e.pkg_kind != PKG_KIND_ADM || e.loaded != 0 {
+            continue;
+        }
+        if e.module_id != 0 && e.module_id < abanto_abi::module_lifecycle::ADM_DYNAMIC_ID_BASE {
+            continue;
+        }
+        let stem = e.name_bytes();
+        let path = e.path_bytes();
+        if stem.is_empty() || path.is_empty() {
+            continue;
+        }
+        let req = AdmLifecycleRequest::from_path(stem, path, None);
+        let rc = sys_module_install(mod_cap, &req);
+        if rc >= 0 {
+            let assigned_id = crate::services::register_module_service(
+                stem,
+                abanto_sdk::AUTO_ID,
+                PKG_KIND_ADM,
+                e.version,
+                0,
+            );
+            write_str(console_cap, "[APM-BOOT] Dynamic-loaded ");
+            let _ = sys_console_write(console_cap, path);
+            write_str(console_cap, " into slot #");
+            write_u64_dec(console_cap, rc as u64);
+            write_str(console_cap, " (id=");
+            write_u64_dec(console_cap, assigned_id as u64);
+            write_str(console_cap, ")\n");
+        }
     }
 }
 
@@ -1387,25 +1460,38 @@ fn handle_apm_command(
         let stem = strip_ver(derive_module_name_from_path(path));
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         let local_len = try_read_pkg_from_vfs(volume, path, scratch);
-        let pkg_kind = if let Some(n) = local_len {
+        let mut streamed_aep: Option<&[u8]> = None;
+        let mut streamed_len = 0usize;
+        let initial_kind = if let Some(n) = local_len {
             detect_package_kind(&scratch[..n])
         } else {
             detect_kind_from_catalog(mc, path)
         };
-        let raw_hdr_id = local_len
-            .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
+        if local_len.is_none() && (initial_kind == PKG_KIND_AEP || path.ends_with(b".aep")) {
+            if let Ok(raw_stream) = crate::aep_loader::stream_aep_from_vfs(volume, path) {
+                streamed_len = raw_stream.len();
+                streamed_aep = Some(raw_stream);
+            }
+        }
+        let raw_pkg: Option<&[u8]> = streamed_aep.or_else(|| local_len.map(|n| &scratch[..n]));
+        let pkg_kind = raw_pkg.map(detect_package_kind).unwrap_or(initial_kind);
+        let raw_hdr_id = raw_pkg
+            .and_then(abanto_sdk::read_package_header_id)
             .map(|(_, id)| id)
             .unwrap_or(abanto_sdk::AUTO_ID);
         let mut aep_exec_override: Option<&[u8]> = None;
         let mut aep_wipe_len = 0usize;
         if pkg_kind == PKG_KIND_AEP {
-            if let Some(n) = local_len {
-                match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
+            if let Some(raw_bytes) = raw_pkg {
+                match crate::aep_loader::verify_and_decrypt_staged(raw_bytes) {
                     Ok(info) => {
                         aep_wipe_len = info.total_mem_len();
-                        if info.pqc_encrypted {
+                        if info.pqc_encrypted || streamed_aep.is_some() {
                             let Some(exec_img) = crate::aep_loader::build_kernel_aep_image(&info) else {
                                 crate::aep_loader::wipe_domain_pages(info.total_mem_len());
+                                if streamed_len > 0 {
+                                    crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+                                }
                                 write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for Ring-3 mapping\n");
                                 return false;
                             };
@@ -1413,6 +1499,9 @@ fn handle_apm_command(
                         }
                     }
                     Err(err) => {
+                        if streamed_len > 0 {
+                            crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+                        }
                         write_str(console_cap, "[SECURITY] Refused .aep install: ");
                         write_str(console_cap, err.as_str());
                         write_str(console_cap, "\n");
@@ -1431,7 +1520,7 @@ fn handle_apm_command(
             }
         }
         let res = {
-            let local_bytes = aep_exec_override.or_else(|| local_len.map(|n| &scratch[..n]));
+            let local_bytes = aep_exec_override.or(raw_pkg);
             let req = AdmLifecycleRequest::from_path(stem, path, local_bytes);
             sys_module_install(mc, &req)
         };
@@ -1454,11 +1543,18 @@ fn handle_apm_command(
             );
             if final_kind == PKG_KIND_AEP {
                 let mut app_uri_buf = [0u8; 96];
-                if let Some(n) = local_len {
+                if let Some(raw_bytes) = raw_pkg {
                     let _ = volume.mkdir(b"abanto://apps");
                     if let Some(app_bin_uri) = format_app_binary_uri(stem, &mut app_uri_buf) {
-                        let _ = volume.write_file_from_scratch(app_bin_uri, n, scratch);
+                        if raw_bytes.len() <= MAX_VFS_IO_BYTES {
+                            let _ = volume.write_file(app_bin_uri, raw_bytes, scratch);
+                        } else {
+                            let _ = write_pkg_to_vfs_chunked(volume, app_bin_uri, raw_bytes);
+                        }
                     }
+                }
+                if streamed_len > 0 {
+                    crate::aep_loader::wipe_raw_stream_stage(streamed_len);
                 }
                 let _ = volume.mkdir(URI_USERS_ROOT);
                 let _ = volume.mkdir(URI_USERS_APPDATA_ROOT);
@@ -1484,6 +1580,9 @@ fn handle_apm_command(
                     write_str(console_cap, "/'\n");
                 }
             } else {
+                if streamed_len > 0 {
+                    crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+                }
                 write_str(console_cap, "[APM] Magic=ADM8 -> Installed driver 'abanto://system/drivers/");
                 let _ = sys_console_write(console_cap, stem);
                 write_str(console_cap, ".adm' into slot #");
@@ -1497,6 +1596,9 @@ fn handle_apm_command(
             }
             return true;
         } else {
+            if streamed_len > 0 {
+                crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+            }
             write_apm_err(console_cap, "Install", res);
         }
         return false;
@@ -1518,19 +1620,32 @@ fn handle_apm_command(
         let name = strip_ver(derive_module_name_from_path(raw_name));
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         let local_len = try_read_pkg_from_vfs(volume, path, scratch);
-        let is_aep = local_len
-            .map(|n| detect_package_kind(&scratch[..n]) == PKG_KIND_AEP)
+        let mut streamed_aep: Option<&[u8]> = None;
+        let mut streamed_len = 0usize;
+        let known_aep = lookup_installed_kind(mc, name) == PKG_KIND_AEP || path.ends_with(b".aep");
+        if local_len.is_none() && known_aep {
+            if let Ok(raw_stream) = crate::aep_loader::stream_aep_from_vfs(volume, path) {
+                streamed_len = raw_stream.len();
+                streamed_aep = Some(raw_stream);
+            }
+        }
+        let raw_pkg: Option<&[u8]> = streamed_aep.or_else(|| local_len.map(|n| &scratch[..n]));
+        let is_aep = raw_pkg
+            .map(|b| detect_package_kind(b) == PKG_KIND_AEP)
             .unwrap_or_else(|| lookup_installed_kind(mc, name) == PKG_KIND_AEP);
         let mut aep_exec_override: Option<&[u8]> = None;
         let mut aep_wipe_len = 0usize;
         if is_aep {
-            if let Some(n) = local_len {
-                match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
+            if let Some(raw_bytes) = raw_pkg {
+                match crate::aep_loader::verify_and_decrypt_staged(raw_bytes) {
                     Ok(info) => {
                         aep_wipe_len = info.total_mem_len();
-                        if info.pqc_encrypted {
+                        if info.pqc_encrypted || streamed_aep.is_some() {
                             let Some(exec_img) = crate::aep_loader::build_kernel_aep_image(&info) else {
                                 crate::aep_loader::wipe_domain_pages(info.total_mem_len());
+                                if streamed_len > 0 {
+                                    crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+                                }
                                 write_str(console_cap, "[SECURITY] Failed to stage flat AEP8 image for Ring-3 mapping\n");
                                 return false;
                             };
@@ -1538,6 +1653,9 @@ fn handle_apm_command(
                         }
                     }
                     Err(err) => {
+                        if streamed_len > 0 {
+                            crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+                        }
                         write_str(console_cap, "[SECURITY] Refused .aep update: ");
                         write_str(console_cap, err.as_str());
                         write_str(console_cap, "\n");
@@ -1556,7 +1674,7 @@ fn handle_apm_command(
             }
         }
         let res = {
-            let local_bytes = aep_exec_override.or_else(|| local_len.map(|n| &scratch[..n]));
+            let local_bytes = aep_exec_override.or(raw_pkg);
             let req = AdmLifecycleRequest::from_path(name, path, local_bytes);
             sys_module_update(mc, &req)
         };
@@ -1565,13 +1683,20 @@ fn handle_apm_command(
         }
         if res >= 0 {
             if is_aep {
-                if let Some(n) = local_len {
+                if let Some(raw_bytes) = raw_pkg {
                     let _ = volume.mkdir(b"abanto://apps");
                     let mut app_uri_buf = [0u8; 96];
                     if let Some(app_bin_uri) = format_app_binary_uri(name, &mut app_uri_buf) {
-                        let _ = volume.write_file_from_scratch(app_bin_uri, n, scratch);
+                        if raw_bytes.len() <= MAX_VFS_IO_BYTES {
+                            let _ = volume.write_file(app_bin_uri, raw_bytes, scratch);
+                        } else {
+                            let _ = write_pkg_to_vfs_chunked(volume, app_bin_uri, raw_bytes);
+                        }
                     }
                 }
+            }
+            if streamed_len > 0 {
+                crate::aep_loader::wipe_raw_stream_stage(streamed_len);
             }
             let _ = volume.refresh_status();
             if is_aep {
@@ -1595,6 +1720,9 @@ fn handle_apm_command(
             }
             return true;
         } else {
+            if streamed_len > 0 {
+                crate::aep_loader::wipe_raw_stream_stage(streamed_len);
+            }
             write_apm_err(console_cap, "Update", res);
         }
         return false;
@@ -1679,6 +1807,7 @@ fn handle_apm_command(
             return false;
         }
         let stem = strip_ver(derive_module_name_from_path(raw_app));
+        let mut streamed_wipe_len = 0usize;
         let (staged_wipe_len, exec_override) = {
             let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
             let mut app_uri_buf = [0u8; 96];
@@ -1686,7 +1815,43 @@ fn handle_apm_command(
                 format_app_binary_uri(stem, &mut app_uri_buf)
                     .and_then(|u| try_read_pkg_from_vfs(volume, u, scratch))
             });
-            if let Some(n) = local_len {
+            let streamed_raw = if local_len.is_none() {
+                crate::aep_loader::stream_aep_from_vfs(volume, raw_app)
+                    .ok()
+                    .or_else(|| {
+                        format_app_binary_uri(stem, &mut app_uri_buf)
+                            .and_then(|u| crate::aep_loader::stream_aep_from_vfs(volume, u).ok())
+                    })
+            } else {
+                None
+            };
+            if let Some(raw_bytes) = streamed_raw {
+                streamed_wipe_len = raw_bytes.len();
+                match crate::aep_loader::verify_and_decrypt_staged(raw_bytes) {
+                    Ok(info) => {
+                        let Some(img) = crate::aep_loader::build_kernel_aep_image(&info) else {
+                            crate::aep_loader::wipe_domain_pages(info.total_mem_len());
+                            crate::aep_loader::wipe_raw_stream_stage(streamed_wipe_len);
+                            write_str(console_cap, "[SECURITY] Failed to stage large AEP8 image for execution\n");
+                            return false;
+                        };
+                        if info.pqc_encrypted {
+                            write_str(
+                                console_cap,
+                                "[PQC-AEP8] SLH-DSA/SHA3-256 + Poly1305 OK -> streamed & unwrapped (zero-heap)\n",
+                            );
+                        }
+                        (info.total_mem_len(), Some(img))
+                    }
+                    Err(err) => {
+                        crate::aep_loader::wipe_raw_stream_stage(streamed_wipe_len);
+                        write_str(console_cap, "[SECURITY] Refused large .aep execution: ");
+                        write_str(console_cap, err.as_str());
+                        write_str(console_cap, "\n");
+                        return false;
+                    }
+                }
+            } else if let Some(n) = local_len {
                 match crate::aep_loader::verify_and_decrypt_staged(&scratch[..n]) {
                     Ok(info) => {
                         let exec_img = if info.pqc_encrypted {
@@ -1720,6 +1885,9 @@ fn handle_apm_command(
         let res = sys_package_run(mc, &req);
         if staged_wipe_len > 0 {
             crate::aep_loader::wipe_domain_pages(staged_wipe_len);
+        }
+        if streamed_wipe_len > 0 {
+            crate::aep_loader::wipe_raw_stream_stage(streamed_wipe_len);
         }
         if res >= 0 {
             let _ = volume.mkdir(URI_USERS_ROOT);

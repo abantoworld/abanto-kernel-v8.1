@@ -1182,6 +1182,18 @@ const ADM_ENV_POLY_PREFIX_LEN: usize = 800;
 const ADM_ENV_AUTH_PREFIX_LEN: usize = ADM_PQC_ENVELOPE_SIZE - 32; // 832
 
 /// Strips ELF debug/symbol metadata using `llvm-strip --strip-all` or `strip --strip-all`
+fn build_abwx_trailer(text_pages: u32, rodata_pages: u32, data_pages: u32, bss_pages: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(b"ABWX");
+    out[4..6].copy_from_slice(&1u16.to_le_bytes());
+    out[6..8].copy_from_slice(&0u16.to_le_bytes());
+    out[8..12].copy_from_slice(&text_pages.to_le_bytes());
+    out[12..16].copy_from_slice(&rodata_pages.to_le_bytes());
+    out[16..20].copy_from_slice(&data_pages.to_le_bytes());
+    out[20..24].copy_from_slice(&bss_pages.to_le_bytes());
+    out
+}
+
 /// if available, then extracts ONLY flat `PT_LOAD` bytes anchored at `base_va`.
 fn strip_and_extract_flat(
     elf: &[u8],
@@ -1189,7 +1201,7 @@ fn strip_and_extract_flat(
     base_va: u64,
     entry_sym: &str,
     exit_sym: &str,
-) -> (Vec<u8>, u32, u32, u32) {
+) -> (Vec<u8>, u32, u32, u32, u32, u32) {
     let e_entry = read_u64_le(elf, 24);
     let entry_va = find_elf64_symbol_vaddr(elf, entry_sym).unwrap_or(e_entry);
     let exit_va = find_elf64_symbol_vaddr(elf, exit_sym)
@@ -1222,12 +1234,15 @@ fn strip_and_extract_flat(
 
     let mut init_end = base_va;
     let mut mem_end = base_va;
+    let mut text_end = base_va;
+    let mut rodata_end = base_va;
     let mut segments: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
         if read_u32_le(&working_elf, off) != 1 {
             continue;
         }
+        let p_flags = read_u32_le(&working_elf, off + 4);
         let p_offset = read_u64_le(&working_elf, off + 8) as usize;
         let p_vaddr = read_u64_le(&working_elf, off + 16);
         let p_filesz = read_u64_le(&working_elf, off + 32) as usize;
@@ -1242,6 +1257,11 @@ fn strip_and_extract_flat(
             base_va,
             elf_path.display()
         );
+        if (p_flags & 1) != 0 {
+            text_end = text_end.max(p_vaddr + p_memsz as u64);
+        } else if (p_flags & 2) == 0 {
+            rodata_end = rodata_end.max(p_vaddr + p_memsz as u64);
+        }
         if p_filesz > 0 {
             assert!(
                 p_offset.checked_add(p_filesz).map_or(false, |end| end <= working_elf.len()),
@@ -1266,9 +1286,12 @@ fn strip_and_extract_flat(
         }
     }
 
+    let text_pages = ((text_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let rodata_end_pages = ((rodata_end.saturating_sub(base_va) + 4095) / 4096) as u32;
+    let rodata_pages = rodata_end_pages.saturating_sub(text_pages);
     let entry_offset = (entry_va - base_va) as u32;
     let exit_offset = (exit_va - base_va) as u32;
-    (payload, bss_len, entry_offset, exit_offset)
+    (payload, bss_len, entry_offset, exit_offset, text_pages, rodata_pages)
 }
 
 /// Packs a `#![no_std]` or freestanding C driver ELF64 into a symbol-stripped `ADM8` v2
@@ -1288,7 +1311,7 @@ fn pack_adm_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "Driver {} is not ELF64", elf_path.display());
 
-    let (payload, bss_len, entry_offset, unload_offset) =
+    let (payload, bss_len, entry_offset, unload_offset, text_pages, rodata_pages) =
         strip_and_extract_flat(&elf, elf_path, ADM_MODULE_BASE_VA, "module_init", "module_unload");
     let body_len = ADM_PQC_ENVELOPE_SIZE + payload.len();
 
@@ -1341,14 +1364,14 @@ fn pack_adm_file(
     env[4..6].copy_from_slice(&ADM_PQC_VERSION.to_le_bytes());
     env[6..8].copy_from_slice(&sec_flags.to_le_bytes());
     env[8..10].copy_from_slice(&ADM_PQC_CIPHER_MLKEM512_CHACHA_SLHDSA.to_le_bytes());
-    env[10..12].copy_from_slice(&0u16.to_le_bytes());
+    env[10..12].copy_from_slice(&(text_pages.min(u16::MAX as u32) as u16).to_le_bytes());
     env[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     env[16..20].copy_from_slice(&entry_offset.to_le_bytes());
     env[20..24].copy_from_slice(&unload_offset.to_le_bytes());
     env[24..26].copy_from_slice(&pci_vendor_id.to_le_bytes());
     env[26..28].copy_from_slice(&pci_device_id.to_le_bytes());
     env[28..30].copy_from_slice(&module_id.to_le_bytes());
-    env[30..32].copy_from_slice(&0u16.to_le_bytes());
+    env[30..32].copy_from_slice(&(rodata_pages.min(u16::MAX as u32) as u16).to_le_bytes());
     env[32..32 + MLKEM_CT_BYTES].copy_from_slice(&kem_ct);
     env[800..812].copy_from_slice(&nonce);
 
@@ -1420,7 +1443,7 @@ fn pack_adm_legacy_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "Driver {} is not ELF64", elf_path.display());
 
-    let (init_payload, bss_len, entry_offset, unload_offset) =
+    let (init_payload, bss_len, entry_offset, unload_offset, text_pages, rodata_pages) =
         strip_and_extract_flat(&elf, elf_path, ADM_MODULE_BASE_VA, "module_init", "module_unload");
     let init_len = init_payload.len();
     let mut payload = init_payload;
@@ -1429,7 +1452,7 @@ fn pack_adm_legacy_file(
     }
     let checksum = fnv1a_64(&payload);
 
-    let mut out = Vec::with_capacity(32 + payload.len());
+    let mut out = Vec::with_capacity(32 + payload.len() + 32);
     out.extend_from_slice(&MAGIC_ADM8);
     out.extend_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
     out.extend_from_slice(&module_id.to_le_bytes());
@@ -1440,6 +1463,13 @@ fn pack_adm_legacy_file(
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&payload);
+    if text_pages > 0 {
+        let total_pages = ((payload.len() + 4095) / 4096) as u32;
+        let bss_pages = ((bss_len as usize + 4095) / 4096) as u32;
+        let data_pages = total_pages
+            .saturating_sub(text_pages.saturating_add(rodata_pages).saturating_add(bss_pages));
+        out.extend_from_slice(&build_abwx_trailer(text_pages, rodata_pages, data_pages, bss_pages));
+    }
 
     fs::write(out_path, &out).unwrap_or_else(|e| {
         eprintln!("[xtask] Failed to write {}: {e}", out_path.display());
@@ -1689,7 +1719,7 @@ fn mlkem512_encapsulate_for_system(coins: &[u8; 32]) -> ([u8; MLKEM_CT_BYTES], [
 /// Strips ELF debug/symbol metadata using `llvm-strip --strip-all` or `strip --strip-all`
 /// if available, then extracts ONLY flat `PT_LOAD` executable/rodata/data bytes anchored
 /// at `AEP_APP_BASE_VA` with zero container headers (no ELF/ZIP/TAR).
-fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32, u32) {
+fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32, u32, u32, u32) {
     let e_entry = read_u64_le(elf, 24);
     let main_va = find_elf64_symbol_vaddr(elf, "app_main").unwrap_or(e_entry);
     let close_va = find_elf64_symbol_vaddr(elf, "app_close")
@@ -1724,12 +1754,15 @@ fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32
 
     let mut init_end = AEP_APP_BASE_VA;
     let mut mem_end = AEP_APP_BASE_VA;
+    let mut text_end = AEP_APP_BASE_VA;
+    let mut rodata_end = AEP_APP_BASE_VA;
     let mut segments: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
         if read_u32_le(&working_elf, off) != 1 {
             continue;
         }
+        let p_flags = read_u32_le(&working_elf, off + 4);
         let p_offset = read_u64_le(&working_elf, off + 8) as usize;
         let p_vaddr = read_u64_le(&working_elf, off + 16);
         let p_filesz = read_u64_le(&working_elf, off + 32) as usize;
@@ -1742,6 +1775,11 @@ fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32
             "App VA below AEP_APP_BASE_VA in {}",
             elf_path.display()
         );
+        if (p_flags & 1) != 0 {
+            text_end = text_end.max(p_vaddr + p_memsz as u64);
+        } else if (p_flags & 2) == 0 {
+            rodata_end = rodata_end.max(p_vaddr + p_memsz as u64);
+        }
         if p_filesz > 0 {
             assert!(
                 p_offset.checked_add(p_filesz).map_or(false, |end| end <= working_elf.len()),
@@ -1766,9 +1804,12 @@ fn strip_and_extract_aep_flat(elf: &[u8], elf_path: &Path) -> (Vec<u8>, u32, u32
         }
     }
 
+    let text_pages = ((text_end.saturating_sub(AEP_APP_BASE_VA) + 4095) / 4096) as u32;
+    let rodata_end_pages = ((rodata_end.saturating_sub(AEP_APP_BASE_VA) + 4095) / 4096) as u32;
+    let rodata_pages = rodata_end_pages.saturating_sub(text_pages);
     let entry_offset = (main_va - AEP_APP_BASE_VA) as u32;
     let exit_offset = (close_va - AEP_APP_BASE_VA) as u32;
-    (payload, bss_len, entry_offset, exit_offset)
+    (payload, bss_len, entry_offset, exit_offset, text_pages, rodata_pages)
 }
 
 /// Packs a `#![no_std]` or freestanding C user app ELF64 into a **non-extractable**
@@ -1787,7 +1828,8 @@ fn pack_aep_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "App {} is not ELF64", elf_path.display());
 
-    let (payload, bss_len, entry_offset, exit_offset) = strip_and_extract_aep_flat(&elf, elf_path);
+    let (payload, bss_len, entry_offset, exit_offset, text_pages, rodata_pages) =
+        strip_and_extract_aep_flat(&elf, elf_path);
     let body_len = AEP_PQC_ENVELOPE_SIZE + payload.len();
     let flagged = window_flags | AEP8_FLAG_PQC_ENCRYPTED;
 
@@ -1839,7 +1881,11 @@ fn pack_aep_file(
     env[4..6].copy_from_slice(&AEP_PQC_VERSION.to_le_bytes());
     env[6..8].copy_from_slice(&AEP_PQC_CIPHER_MLKEM512_CHACHA_SLHDSA.to_le_bytes());
     env[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    env[12..16].copy_from_slice(&(AEP_ENV_FLAG_STRIPPED | AEP_ENV_FLAG_NO_ARCHIVE).to_le_bytes());
+    let aep_env_flags = AEP_ENV_FLAG_STRIPPED
+        | AEP_ENV_FLAG_NO_ARCHIVE
+        | ((text_pages & 0xFFF) << 8)
+        | ((rodata_pages & 0xFFF) << 20);
+    env[12..16].copy_from_slice(&aep_env_flags.to_le_bytes());
     env[16..16 + MLKEM_CT_BYTES].copy_from_slice(&kem_ct);
     env[784..796].copy_from_slice(&nonce);
 
@@ -1912,7 +1958,8 @@ fn pack_aep_legacy_file(
     });
     assert!(elf.len() >= 64 && &elf[0..4] == b"\x7FELF", "App {} is not ELF64", elf_path.display());
 
-    let (init_payload, bss_len, entry_offset, exit_offset) = strip_and_extract_aep_flat(&elf, elf_path);
+    let (init_payload, bss_len, entry_offset, exit_offset, text_pages, rodata_pages) =
+        strip_and_extract_aep_flat(&elf, elf_path);
     let init_len = init_payload.len();
     let mut payload = init_payload;
     if bss_len > 0 {
@@ -1920,7 +1967,7 @@ fn pack_aep_legacy_file(
     }
     let checksum = fnv1a_64(&payload);
 
-    let mut out = Vec::with_capacity(32 + payload.len());
+    let mut out = Vec::with_capacity(32 + payload.len() + 32);
     out.extend_from_slice(&MAGIC_AEP8);
     out.extend_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
     out.extend_from_slice(&app_id.to_le_bytes());
@@ -1931,6 +1978,13 @@ fn pack_aep_legacy_file(
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&payload);
+    if text_pages > 0 {
+        let total_pages = ((payload.len() + 4095) / 4096) as u32;
+        let bss_pages = ((bss_len as usize + 4095) / 4096) as u32;
+        let data_pages = total_pages
+            .saturating_sub(text_pages.saturating_add(rodata_pages).saturating_add(bss_pages));
+        out.extend_from_slice(&build_abwx_trailer(text_pages, rodata_pages, data_pages, bss_pages));
+    }
 
     fs::write(out_path, &out).unwrap_or_else(|e| {
         eprintln!("[xtask] Failed to write {}: {e}", out_path.display());

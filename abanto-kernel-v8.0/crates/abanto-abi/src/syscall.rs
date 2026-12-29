@@ -55,6 +55,10 @@ pub enum SyscallNumber {
     Munmap = 34,
     Clone = 35,
     Futex = 36,
+    /// Submits/drains verified PCM frames on the shared 64 KiB `AsutraAudioRing` (`AUDIO_RING_VA`).
+    AudioSubmit = 37,
+    /// Dynamically resolves a kernel-registered `.adm` service by ASCII name (`[u8; 32]`).
+    LookupService = 38,
     ExitDomain = 60,
 }
 
@@ -68,6 +72,8 @@ pub const SYS_MMAP: u64 = SyscallNumber::Mmap as u64;
 pub const SYS_MUNMAP: u64 = SyscallNumber::Munmap as u64;
 pub const SYS_CLONE: u64 = SyscallNumber::Clone as u64;
 pub const SYS_FUTEX: u64 = SyscallNumber::Futex as u64;
+pub const SYS_AUDIO_SUBMIT: u64 = SyscallNumber::AudioSubmit as u64;
+pub const SYS_LOOKUP_SERVICE: u64 = SyscallNumber::LookupService as u64;
 
 #[repr(i64)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -125,6 +131,8 @@ impl SyscallNumber {
             34 => Some(Self::Munmap),
             35 => Some(Self::Clone),
             36 => Some(Self::Futex),
+            37 => Some(Self::AudioSubmit),
+            38 => Some(Self::LookupService),
             60 => Some(Self::ExitDomain),
             _ => None,
         }
@@ -763,6 +771,50 @@ pub fn sys_futex(uaddr: *const u32, op: u32, val: u32, timeout_ms: u64) -> isize
     {
         let _ = (uaddr, op, val, timeout_ms);
         -1
+    }
+}
+
+/// Submits or drains PCM audio frames on the mapped 64 KiB `AsutraAudioRing`.
+/// Returns total ring frames validated/submitted (`>= 0`), or negative `SyscallError`.
+#[inline(always)]
+pub fn sys_audio_submit(audio_cap: u64, submitted_frames: u64, flags: u64) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(
+            SyscallNumber::AudioSubmit,
+            audio_cap,
+            submitted_frames,
+            flags,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (audio_cap, submitted_frames, flags);
+        0
+    }
+}
+
+/// Resolves a kernel-registered `.adm` service by ASCII name (max 32 bytes, e.g., `"abanto.web_engine"`)
+/// into a `ServiceLookupResult` containing its dynamically assigned `u16` service ID and `IpcEndpoint` capability.
+/// Returns `service_id as i64` (`>= 1`) on success, or negative `SyscallError::NotFound`.
+#[inline(always)]
+pub fn sys_lookup_service(
+    name: &[u8],
+    out: &mut crate::module_lifecycle::ServiceLookupResult,
+) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall3(
+            SyscallNumber::LookupService,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            out as *mut _ as u64,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (name, out);
+        SyscallError::NotFound as i64
     }
 }
 

@@ -1,4 +1,9 @@
 pub use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
+pub use abanto_abi::audio_ring::{
+    AsutraAudioRing, AUDIO_CHANNELS_STEREO, AUDIO_FORMAT_PCM_S16LE, AUDIO_FRAME_BYTES,
+    AUDIO_RING_DATA_BYTES, AUDIO_RING_HEADER_BYTES, AUDIO_RING_MAGIC, AUDIO_RING_MAX_BYTES,
+    AUDIO_RING_PAGES, AUDIO_RING_VA, AUDIO_RING_VERSION, AUDIO_SAMPLE_RATE_HZ,
+};
 pub use pqc_adm::{
     Adm8SecureHeader, AdmPqcError, ADM_PQC_ENVELOPE_SIZE, ADM_PQC_MAGIC, ADM_PQC_VERSION,
     ADM_SEC_FLAG_SEALED, ADM_SEC_FLAG_SIGNED,
@@ -23,22 +28,26 @@ pub use abanto_abi::grant::{
 };
 pub use abanto_abi::module_format::fnv1a_64;
 pub use abanto_abi::module_lifecycle::{
-    AbantoUri, AbantoUriScheme, AdmModuleHeader, AepAppHeader, AppContext, DrivePartitionSlot,
-    DriverContext, PartitionTableSnapshot, VfsOpKind, VfsOpRequest, ABANTO_CFG_ESP_PATH,
-    ADM_MAGIC, ADM_VERSION, ADM_VFS_DATA_MAX, AEP_MAGIC, AEP_VERSION, FS_KIND_AFS24,
-    FS_KIND_FAT32_ESP, FS_KIND_NONE, FS_KIND_RAW, GPT_MAX_SLOTS, GPT_SNAPSHOT_MAGIC,
-    PKG_KIND_ADM, PKG_KIND_AEP, PKG_KIND_UNKNOWN, POWER_MODE_OFF, POWER_MODE_RESTART,
-    POWER_MODE_SLEEP, SETUP_SUBOP_DELETE_PART, SETUP_SUBOP_ENSURE_ESP,
-    SETUP_SUBOP_ESP_WRITE_CHUNK, SETUP_SUBOP_FORMAT_PART, SETUP_SUBOP_INSTALL_BOOT_TO_TARGET,
-    SETUP_SUBOP_LIST_VOLUMES, SETUP_SUBOP_NEW_PART, SETUP_SUBOP_RESCAN_MOUNTS,
-    SETUP_SUBOP_SCAN_GPT, SETUP_SUBOP_SET_TARGET_OS, SETUP_SUBOP_SHIFT, URI_ABANTO_ROOT,
-    URI_DRIVE_C_ROOT, URI_DRIVE_D_ROOT, URI_DRIVE_E_ROOT, URI_DRIVE_F_ROOT, VFS_CHUNK_FLAG_FINAL,
+    AbantoUri, AbantoUriScheme, AbantoWxTrailer, AdmModuleHeader, AepAppHeader, AppContext,
+    AppContextV2Tail, DrivePartitionSlot, DriverContext, PartitionTableSnapshot,
+    ServiceLookupResult, VfsOpKind, VfsOpRequest, ABANTO_CFG_ESP_PATH, ABANTO_WX_TRAILER_MAGIC,
+    ADM_AUDIO_RING_VA, ADM_DYNAMIC_ID_BASE, ADM_ID_AUDIO, ADM_ID_AUDIO_V2, ADM_MAGIC, ADM_VERSION,
+    ADM_VFS_DATA_MAX, AEP_AUDIO_RING_VA, AEP_CONTEXT_V2_TAIL_MAGIC, AEP_CONTEXT_V2_TAIL_OFFSET,
+    AEP_CONTEXT_V2_TAIL_VERSION, AEP_INPUT_RING_VA, AEP_MAGIC, AEP_VERSION, FS_KIND_AFS24,
+    FS_KIND_FAT32_ESP, FS_KIND_NONE, FS_KIND_RAW, GPT_MAX_SLOTS, GPT_SNAPSHOT_MAGIC, PKG_KIND_ADM,
+    PKG_KIND_AEP, PKG_KIND_UNKNOWN, POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP,
+    SETUP_SUBOP_DELETE_PART, SETUP_SUBOP_ENSURE_ESP, SETUP_SUBOP_ESP_WRITE_CHUNK,
+    SETUP_SUBOP_FORMAT_PART, SETUP_SUBOP_INSTALL_BOOT_TO_TARGET, SETUP_SUBOP_LIST_VOLUMES,
+    SETUP_SUBOP_NEW_PART, SETUP_SUBOP_RESCAN_MOUNTS, SETUP_SUBOP_SCAN_GPT,
+    SETUP_SUBOP_SET_TARGET_OS, SETUP_SUBOP_SHIFT, URI_ABANTO_ROOT, URI_DRIVE_C_ROOT,
+    URI_DRIVE_D_ROOT, URI_DRIVE_E_ROOT, URI_DRIVE_F_ROOT, VFS_CHUNK_FLAG_FINAL,
     VFS_CHUNK_FLAG_FIRST, VFS_FLAG_CHUNK_IO, VFS_FLAG_SETUP_SUBOP,
 };
 pub use abanto_abi::syscall::{
-    sys_console_write, sys_doorbell_register, sys_doorbell_ring, sys_exit, sys_gdi_dispatch,
-    sys_gpu_submit, sys_grant_create, sys_grant_map, sys_grant_revoke, sys_ipc_recv, sys_ipc_send,
-    sys_power_control, sys_vfs_dispatch, SyscallError,
+    sys_audio_submit, sys_console_write, sys_doorbell_register, sys_doorbell_ring, sys_exit,
+    sys_gdi_dispatch, sys_gpu_submit, sys_grant_create, sys_grant_map, sys_grant_revoke,
+    sys_ipc_recv, sys_ipc_send, sys_lookup_service, sys_power_control, sys_vfs_dispatch,
+    SyscallError, SYS_AUDIO_SUBMIT, SYS_LOOKUP_SERVICE,
 };
 pub use abanto_abi::ABANTO_ABI_MAGIC;
 
@@ -68,6 +77,7 @@ pub const SVC_INPUT_HYBRID: &[u8] = b"input.hybrid";
 pub const SVC_NET_STACK: &[u8] = b"net.stack";
 pub const SVC_DISK_SETUP: &[u8] = b"disk.setup";
 pub const SVC_APP_SETUP: &[u8] = b"app.setup";
+pub const SVC_WEB_ENGINE: &[u8] = b"abanto.web_engine";
 
 /// Errors returned by zero-heap SDK operations.
 #[repr(i32)]

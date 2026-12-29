@@ -178,6 +178,20 @@ pub extern "C" fn _start() -> ! {
         hw_header.gop_width.max(640),
         hw_header.gop_height.max(480),
     );
+    let audio_ring = mm::frame::alloc_contiguous_frames(abanto_abi::audio_ring::AUDIO_RING_PAGES)
+        .map(|phys| {
+            let va = mm::frame::hhdm_offset() + phys;
+            let ring = unsafe { &mut *(va as *mut abanto_abi::audio_ring::AsutraAudioRing) };
+            ring.init_in_place();
+            (phys, abanto_abi::audio_ring::AUDIO_RING_PAGES)
+        });
+    if let Some((a_phys, a_pages)) = audio_ring {
+        kprintln!(
+            "[AUDIO] AsutraAudioRing online ({} KiB RW+NX @ phys={:#x}, 48kHz PCM_S16LE)",
+            (a_pages * abanto_abi::PAGE_SIZE_4K) / 1024,
+            a_phys
+        );
+    }
 
     let mut nvme_bound = false;
     let mut xhci_bound = false;
@@ -275,6 +289,13 @@ pub extern "C" fn _start() -> ! {
                 KERNEL_HW_DMA_DOMAIN_ID,
                 in_phys,
                 abanto_abi::PAGE_SIZE_4K as u64,
+            );
+        }
+        if let Some((a_phys, a_pages)) = audio_ring {
+            let _ = hw::iommu::iommu_register_domain_dma(
+                KERNEL_HW_DMA_DOMAIN_ID,
+                a_phys,
+                (a_pages * abanto_abi::PAGE_SIZE_4K) as u64,
             );
         }
         let mut bound_bdfs = 0u32;
@@ -430,6 +451,7 @@ pub extern "C" fn _start() -> ! {
     proc::adm_mgr::register_pci_inventory(&pci);
     proc::adm_mgr::register_gpu_ring(gpu_ring);
     proc::adm_mgr::register_net_ring(net_ring);
+    proc::adm_mgr::register_audio_ring(audio_ring);
     if let Some(ref acpi) = acpi_info {
         proc::adm_mgr::register_acpi_pm_info(acpi.pm_info);
     }

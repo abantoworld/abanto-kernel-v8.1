@@ -34,8 +34,13 @@ pub const ADM_MMIO_VA: u64 = 0x0000_0050_0000_0000;
 pub const ADM_DMA_VA: u64 = 0x0000_0060_0000_0000;
 pub const ADM_VFS_REQ_VA: u64 = 0x0000_0062_0000_0000;
 pub const ADM_VFS_DATA_VA: u64 = 0x0000_0064_0000_0000;
-pub const ADM_VFS_DATA_MAX: usize = 32 * 1024; // 32 KiB zero-copy VFS transfer window
+pub const ADM_VFS_DATA_MAX: usize = 64 * 1024; // 64 KiB zero-copy VFS transfer window
+pub const ADM_AUDIO_RING_VA: u64 = crate::audio_ring::AUDIO_RING_VA;
 pub const ADM_STACK_VA: u64 = 0x0000_0078_0000_0000;
+
+/// Reserved module_id for the hot-swappable Audio driver (`audio.adm` / `audio_v2.adm`).
+pub const ADM_ID_AUDIO: u16 = 101;
+pub const ADM_ID_AUDIO_V2: u16 = 102;
 
 /// Reserved module_id for the hot-swappable AbantoFS v24 (`abantofs.adm`) filesystem driver.
 pub const ADM_ID_ABANTOFS: u16 = 200;
@@ -56,6 +61,10 @@ pub const ADM_ID_USB_XHCI_HID: u16 = 214;
 
 /// Reserved module_id for the unified hybrid input driver (`hybrid_input.adm`).
 pub const ADM_ID_HYBRID_INPUT: u16 = 215;
+
+/// Base dynamic ID assigned by the kernel Service Registry to third-party `.adm` drivers.
+/// Core system driver IDs occupy `1..=255`; all third-party drivers receive IDs `>= 256`.
+pub const ADM_DYNAMIC_ID_BASE: u16 = 256;
 
 /// Default auto-assign / canonical IDs for storage setup driver and installer app.
 pub const ADM_ID_DISK_SETUP: u16 = 0;
@@ -211,6 +220,8 @@ pub const AEP_RETURN_STUB_VA: u64 = 0x0000_0079_0000_0000;
 pub const AEP_CONTEXT_VA: u64 = 0x0000_0019_0000_0000;
 pub const AEP_GPU_RING_VA: u64 = 0x0000_0020_0000_0000;
 pub const AEP_HEAP_VA: u64 = 0x0000_0028_0000_0000;
+pub const AEP_INPUT_RING_VA: u64 = 0x0000_0030_0000_0000;
+pub const AEP_AUDIO_RING_VA: u64 = crate::audio_ring::AUDIO_RING_VA;
 pub const AEP_STACK_VA: u64 = 0x0000_007A_0000_0000;
 
 pub const ADM_LIST_ACTIVE: u64 = 0;
@@ -926,6 +937,79 @@ impl AepAppHeader {
     }
 }
 
+pub const ABANTO_WX_TRAILER_MAGIC: [u8; 4] = *b"ABWX";
+pub const ABANTO_WX_TRAILER_VERSION: u16 = 1;
+
+/// Optional 32-byte W^X / NX page segmentation descriptor placed right after the FNV-verified
+/// payload (`&raw[32 + payload_size .. 32 + payload_size + 32]`) for `adm_mgr.rs`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AbantoWxTrailer {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub flags: u16,
+    pub text_pages: u32,
+    pub rodata_pages: u32,
+    pub data_pages: u32,
+    pub bss_pages: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+const _: () = assert!(size_of::<AbantoWxTrailer>() == 32);
+
+impl AbantoWxTrailer {
+    pub const fn new(text_pages: u32, rodata_pages: u32, data_pages: u32, bss_pages: u32) -> Self {
+        Self {
+            magic: ABANTO_WX_TRAILER_MAGIC,
+            version: ABANTO_WX_TRAILER_VERSION,
+            flags: 0,
+            text_pages,
+            rodata_pages,
+            data_pages,
+            bss_pages,
+            reserved0: 0,
+            reserved1: 0,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..12].copy_from_slice(&self.text_pages.to_le_bytes());
+        out[12..16].copy_from_slice(&self.rodata_pages.to_le_bytes());
+        out[16..20].copy_from_slice(&self.data_pages.to_le_bytes());
+        out[20..24].copy_from_slice(&self.bss_pages.to_le_bytes());
+        out[24..28].copy_from_slice(&self.reserved0.to_le_bytes());
+        out[28..32].copy_from_slice(&self.reserved1.to_le_bytes());
+        out
+    }
+
+    pub fn parse_after_payload(raw_slice: &[u8], payload_end: usize) -> Option<Self> {
+        let tail = raw_slice.get(payload_end..payload_end.checked_add(32)?)?;
+        if &tail[0..4] != &ABANTO_WX_TRAILER_MAGIC {
+            return None;
+        }
+        let version = u16::from_le_bytes([tail[4], tail[5]]);
+        if version != ABANTO_WX_TRAILER_VERSION {
+            return None;
+        }
+        Some(Self {
+            magic: ABANTO_WX_TRAILER_MAGIC,
+            version,
+            flags: u16::from_le_bytes([tail[6], tail[7]]),
+            text_pages: u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]),
+            rodata_pages: u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]),
+            data_pages: u32::from_le_bytes([tail[16], tail[17], tail[18], tail[19]]),
+            bss_pages: u32::from_le_bytes([tail[20], tail[21], tail[22], tail[23]]),
+            reserved0: u32::from_le_bytes([tail[24], tail[25], tail[26], tail[27]]),
+            reserved1: u32::from_le_bytes([tail[28], tail[29], tail[30], tail[31]]),
+        })
+    }
+}
+
 /// Hardware & capability sandbox descriptor passed to `.adm` `module_init(ctx)` / `module_unload(ctx)`.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -979,6 +1063,12 @@ pub struct DriverContext {
     pub dma_bytes: u64,
     pub gdi_dispatch: Option<GdiDispatchFn>,
     pub register_gdi_driver: Option<RegisterGdiDriverFn>,
+    pub audio_cap: CapabilityToken,
+    pub net_sock_cap: CapabilityToken,
+    pub ipc_cap: CapabilityToken,
+    pub gdi_cap: CapabilityToken,
+    pub dynamic_bound_mask: u32,
+    pub _v83_pad: u32,
 }
 
 impl DriverContext {
@@ -1032,6 +1122,12 @@ impl DriverContext {
         dma_bytes: 0,
         gdi_dispatch: None,
         register_gdi_driver: None,
+        audio_cap: CapabilityToken::EMPTY,
+        net_sock_cap: CapabilityToken::EMPTY,
+        ipc_cap: CapabilityToken::EMPTY,
+        gdi_cap: CapabilityToken::EMPTY,
+        dynamic_bound_mask: 0,
+        _v83_pad: 0,
     };
 
     /// Registers a storage block device's sector read and write callbacks with the kernel.
@@ -1215,7 +1311,91 @@ impl AppContext {
         )?;
         Ok(&out[..uri_len])
     }
+
+    /// Reads the ABI v8.3 tail extension mapped at `AEP_CONTEXT_VA + AEP_CONTEXT_V2_TAIL_OFFSET`.
+    /// Returns `None` if no valid v8.3 tail header was provisioned on this page.
+    #[inline]
+    pub fn v2_tail(&self) -> Option<&AppContextV2Tail> {
+        let base = self as *const Self as *const u8;
+        let tail = unsafe { &*(base.add(AEP_CONTEXT_V2_TAIL_OFFSET) as *const AppContextV2Tail) };
+        if tail.magic == AEP_CONTEXT_V2_TAIL_MAGIC && tail.version >= AEP_CONTEXT_V2_TAIL_VERSION {
+            Some(tail)
+        } else {
+            None
+        }
+    }
 }
+
+/// Fixed offset inside the 4 KiB `AEP_CONTEXT_VA` page where `AppContextV2Tail` begins.
+pub const AEP_CONTEXT_V2_TAIL_OFFSET: usize = 512;
+pub const AEP_CONTEXT_V2_TAIL_MAGIC: u64 = 0x4145_5056_3254_4149; // "AEPV2TAI"
+pub const AEP_CONTEXT_V2_TAIL_VERSION: u16 = 2;
+
+/// Kernel ABI v8.3 capability tail mapped at `AEP_CONTEXT_VA + 512` inside `.aep` CR3 sandboxes.
+/// Exposes network sockets, IPC mailbox, input ring, audio ring, and dynamic service registry count
+/// while preserving byte-for-byte compatibility with `AppContext` at offset 0.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AppContextV2Tail {
+    pub magic: u64,
+    pub version: u16,
+    pub dynamic_service_count: u16,
+    pub flags: u32,
+    pub net_sock_cap: CapabilityToken,
+    pub ipc_cap: CapabilityToken,
+    pub input_cap: CapabilityToken,
+    pub audio_cap: CapabilityToken,
+}
+
+impl AppContextV2Tail {
+    pub const EMPTY: Self = Self {
+        magic: AEP_CONTEXT_V2_TAIL_MAGIC,
+        version: AEP_CONTEXT_V2_TAIL_VERSION,
+        dynamic_service_count: 0,
+        flags: 0,
+        net_sock_cap: CapabilityToken::EMPTY,
+        ipc_cap: CapabilityToken::EMPTY,
+        input_cap: CapabilityToken::EMPTY,
+        audio_cap: CapabilityToken::EMPTY,
+    };
+}
+
+/// Fixed-size result returned by `SyscallNumber::LookupService` (`sys_lookup_service`) when resolving
+/// dynamic third-party `.adm` drivers by canonical service name (e.g., `"abanto.web_engine"`).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ServiceLookupResult {
+    pub service_id: u16,
+    pub slot_id: u16,
+    pub pkg_kind: u8,
+    pub flags: u8,
+    pub name_len: u8,
+    pub _pad: u8,
+    pub ipc_cap: CapabilityToken,
+    pub service_name: [u8; 32],
+}
+
+impl ServiceLookupResult {
+    pub const EMPTY: Self = Self {
+        service_id: 0,
+        slot_id: 0,
+        pkg_kind: PKG_KIND_UNKNOWN,
+        flags: 0,
+        name_len: 0,
+        _pad: 0,
+        ipc_cap: CapabilityToken::EMPTY,
+        service_name: [0; 32],
+    };
+
+    #[inline]
+    pub fn service_name_bytes(&self) -> &[u8] {
+        let len = (self.name_len as usize).min(32);
+        &self.service_name[..len]
+    }
+}
+
+const _: () = assert!(size_of::<AppContext>() <= AEP_CONTEXT_V2_TAIL_OFFSET);
+const _: () = assert!(AEP_CONTEXT_V2_TAIL_OFFSET + size_of::<AppContextV2Tail>() <= crate::PAGE_SIZE_4K);
 
 /// Unified request payload passed to `SysCall::ModuleInstall`, `ModuleUpdate`, `ModuleRemove`, and `PackageRun`.
 #[repr(C)]

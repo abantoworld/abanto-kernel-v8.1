@@ -69,7 +69,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         .unwrap_or(0);
 
     services::init_registry();
-    cli::write_str(console_cap, "[ABANTO-OS] abanto-os.aos online (ABI v8.2).\n");
+    cli::write_str(console_cap, "[ABANTO-OS] abanto-os.aos online (ABI v8.3).\n");
     cli::write_str(console_cap, "[ABANTO-OS] SMP_cores=");
     cli::write_u64_dec(console_cap, handoff.hardware.online_cpu_count as u64);
     cli::write_str(console_cap, " RAM_MiB=");
@@ -154,6 +154,8 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         cli::boot_autoload_gpu_driver(console_cap, mc, &mut volume);
         // Dynamic Auto-ID Disk Setup & OS Deployment driver (disk_setup.adm, id=0 -> >=1000)
         cli::boot_autoload_disk_setup_driver(console_cap, mc, &mut volume);
+        // Generic lazy-loaded dynamic third-party .adm drivers (dynamic ID >= 256; skips silently if absent)
+        cli::boot_autoload_dynamic_drivers(console_cap, mc, &mut volume);
     }
 
     let input_ring = input_cap

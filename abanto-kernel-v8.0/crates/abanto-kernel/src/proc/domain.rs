@@ -12,6 +12,9 @@ use crate::mm::frame::{alloc_frame, hhdm_offset};
 use crate::mm::frame::hhdm_offset as _hhdm;
 use crate::mm::paging::{AddressSpace, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE};
 use crate::proc::adm_mgr;
+use abanto_abi::audio_ring::{
+    AsutraAudioRing, AUDIO_FRAME_BYTES, AUDIO_RING_DATA_BYTES, AUDIO_RING_MAX_BYTES, AUDIO_RING_VA,
+};
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
 use abanto_abi::gdi::{GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA};
 use abanto_abi::grant::{GrantCreateRequest, GRANT_MAGIC};
@@ -20,9 +23,9 @@ use abanto_abi::handoff::{
     MAX_HANDOFF_CAPS,
 };
 use abanto_abi::module_lifecycle::{
-    AbantoUri, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleListResponse, VfsOpKind,
-    VfsOpRequest, ADM_LIST_CATALOG, ADM_VFS_DATA_MAX, ADM_VFS_REQ_VA, PKG_KIND_ADM, PKG_KIND_AEP,
-    URI_SCHEME_ABANTO, URI_SCHEME_USB0,
+    AbantoUri, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleListResponse,
+    ServiceLookupResult, VfsOpKind, VfsOpRequest, ADM_LIST_CATALOG, ADM_VFS_DATA_MAX,
+    ADM_VFS_REQ_VA, PKG_KIND_ADM, PKG_KIND_AEP, URI_SCHEME_ABANTO, URI_SCHEME_USB0,
 };
 use abanto_abi::net_socket::{
     NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_REQ_VA, NET_REQ_FLAG_ZERO_COPY_GRANT,
@@ -1908,6 +1911,131 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 frame.rax = kernel_sys_futex(dom, arg0 as *const u32, arg1 as u32, arg2 as u32, arg3);
                 0
             }
+            SyscallNumber::AudioSubmit => {
+                if let Err(e) = validate_cap(
+                    dom,
+                    arg0,
+                    CapabilityKind::AudioPcmRing,
+                    CapabilityRights(
+                        CapabilityRights::READ.0
+                            | CapabilityRights::WRITE.0
+                            | CapabilityRights::AUDIO_PCM_IO.0,
+                    ),
+                ) {
+                    frame.rax = e as i64 as u64;
+                    return 0;
+                }
+                let Some((ring_phys, ring_pages)) = adm_mgr::audio_ring_phys() else {
+                    frame.rax = SyscallError::DeviceBusy as i64 as u64;
+                    return 0;
+                };
+                if ring_pages.saturating_mul(PAGE_SIZE_4K) != AUDIO_RING_MAX_BYTES {
+                    frame.rax = SyscallError::HardwareFault as i64 as u64;
+                    return 0;
+                }
+                let last_page_va = AUDIO_RING_VA + (AUDIO_RING_MAX_BYTES - PAGE_SIZE_4K) as u64;
+                let last_page_phys = ring_phys + (AUDIO_RING_MAX_BYTES - PAGE_SIZE_4K) as u64;
+                if dom.space.translate(AUDIO_RING_VA) != Some(ring_phys)
+                    || dom.space.translate(last_page_va) != Some(last_page_phys)
+                {
+                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    return 0;
+                }
+                let ring = &*((hhdm_offset() + ring_phys) as *const AsutraAudioRing);
+                if !ring.is_valid_header() {
+                    frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                    return 0;
+                }
+                let w = ring.write_pos.load(Ordering::Acquire) as usize;
+                let r = ring.read_pos.load(Ordering::Acquire) as usize;
+                if w >= AUDIO_RING_DATA_BYTES
+                    || r >= AUDIO_RING_DATA_BYTES
+                    || (w % AUDIO_FRAME_BYTES) != 0
+                    || (r % AUDIO_FRAME_BYTES) != 0
+                {
+                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    return 0;
+                }
+                let avail_frames = ring.available_read_bytes() / AUDIO_FRAME_BYTES;
+                let is_consumer_ack = (arg2 & 1) != 0;
+                if !is_consumer_ack && (avail_frames > 0 || arg1 > 0) {
+                    wake_waiting_domains();
+                }
+                frame.rax = avail_frames as u64;
+                0
+            }
+            SyscallNumber::LookupService => {
+                let nlen = arg1 as usize;
+                if nlen == 0 || nlen > 32 {
+                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    return 0;
+                }
+                let mut kname = [0u8; 32];
+                let slice = match read_user_slice(dom, arg0, nlen, &mut kname) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        frame.rax = e as i64 as u64;
+                        return 0;
+                    }
+                };
+                let Some(svc) = adm_mgr::lookup_kernel_service(slice) else {
+                    frame.rax = SyscallError::NotFound as i64 as u64;
+                    return 0;
+                };
+                let mut caller_ipc_cap = CapabilityToken::EMPTY;
+                for i in 0..dom.cap_count.min(dom.caps.len()) {
+                    let c = dom.caps[i];
+                    if c.is_valid()
+                        && c.kind == CapabilityKind::IpcEndpoint
+                        && c.base_vaddr == svc.service_id as u64
+                    {
+                        caller_ipc_cap = c;
+                        break;
+                    }
+                }
+                if !caller_ipc_cap.is_valid() {
+                    let ipc_h = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
+                    let ipc_r = CapabilityRights(
+                        CapabilityRights::IPC_SEND.0 | CapabilityRights::IPC_RECV.0,
+                    );
+                    caller_ipc_cap = CapabilityToken {
+                        handle: ipc_h,
+                        kind: CapabilityKind::IpcEndpoint,
+                        _pad: 0,
+                        rights: ipc_r,
+                        base_vaddr: svc.service_id as u64,
+                        byte_len: svc.slot_id as u64,
+                        kernel_seal: adm_mgr::mint_package_seal(
+                            dom.id,
+                            ipc_h,
+                            CapabilityKind::IpcEndpoint,
+                            ipc_r,
+                        ),
+                    };
+                    if dom.cap_count < dom.caps.len() {
+                        let idx = dom.cap_count;
+                        dom.caps[idx] = caller_ipc_cap;
+                        dom.cap_count += 1;
+                    }
+                }
+                let mut out_res = ServiceLookupResult::EMPTY;
+                out_res.service_id = svc.service_id;
+                out_res.slot_id = svc.slot_id;
+                out_res.pkg_kind = svc.pkg_kind;
+                out_res.flags = svc.flags;
+                out_res.name_len = svc.name_len;
+                out_res.ipc_cap = caller_ipc_cap;
+                out_res.service_name = svc.service_name;
+                let out_bytes = core::slice::from_raw_parts(
+                    &out_res as *const ServiceLookupResult as *const u8,
+                    size_of::<ServiceLookupResult>(),
+                );
+                match write_user_bytes(dom, arg2, out_bytes) {
+                    Ok(()) => frame.rax = svc.service_id as u64,
+                    Err(e) => frame.rax = e as i64 as u64,
+                }
+                0
+            }
 
             SyscallNumber::QueryClock => {
                 frame.rax = KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks());
@@ -2010,6 +2138,15 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut TrapFrame, exit_code: i64) -> u64 
         let cpu = smp::current_cpu();
         match phase {
             AdmExecPhase::RunningInit { caller_idx, slot_idx } => {
+                if adm_mgr::slot_pkg_kind(slot_idx) == PKG_KIND_AEP {
+                    let cap_cnt = ADM_EXEC_DCB.cap_count.min(ADM_EXEC_DCB.caps.len());
+                    adm_mgr::revoke_and_zero_audio_for_domain(
+                        ADM_EXEC_DCB.id,
+                        &ADM_EXEC_DCB.space,
+                        &mut ADM_EXEC_DCB.caps[..cap_cnt],
+                        false,
+                    );
+                }
                 let res = match adm_mgr::finish_install(slot_idx, exit_code) {
                     Ok(slot_id) => slot_id as i64 as u64,
                     Err(_) => SyscallError::HardwareFault as i64 as u64,
@@ -2284,6 +2421,13 @@ unsafe fn claim_domain_inner(
             dom.quantum_ticks = 0;
             dom.state = DomainState::Quarantined;
             let wd_action = crate::proc::watchdog::record_domain_fault(dom_id);
+            let cap_cnt = dom.cap_count.min(dom.caps.len());
+            adm_mgr::revoke_and_zero_audio_for_domain(
+                dom_id,
+                &dom.space,
+                &mut dom.caps[..cap_cnt],
+                false,
+            );
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
             let _ = crate::proc::doorbell_revoke_for_domain(dom_id);
             let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
@@ -2416,6 +2560,13 @@ unsafe fn switch_to_next_domain(
         DOMAINS[cur_idx].running_on_cpu.store(NO_RUNNING_CPU, Ordering::Release);
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
+            let cap_cnt = DOMAINS[cur_idx].cap_count.min(DOMAINS[cur_idx].caps.len());
+            adm_mgr::revoke_and_zero_audio_for_domain(
+                DOMAINS[cur_idx].id,
+                &DOMAINS[cur_idx].space,
+                &mut DOMAINS[cur_idx].caps[..cap_cnt],
+                false,
+            );
             crate::proc::gdi_mgr::revoke_domain_gdi_resources(DOMAINS[cur_idx].id);
             let _ = crate::proc::doorbell_revoke_for_domain(DOMAINS[cur_idx].id);
             let _ = crate::proc::grant_revoke_all_for_domain(DOMAINS[cur_idx].id);

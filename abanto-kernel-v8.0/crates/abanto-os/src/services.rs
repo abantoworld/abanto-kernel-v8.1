@@ -12,7 +12,7 @@ use abanto_sdk::{
     bind_service_host_hooks, SdkError, ServiceEntry, ServiceHostHooks, ServiceRegistry, AUTO_ID,
     MAX_SERVICES, PKG_KIND_ADM, PKG_KIND_AEP, SERVICE_NAME_MAX, SVC_APP_SETUP, SVC_BLOCK_ATA_AHCI,
     SVC_DISK_SETUP, SVC_FS_ABANTOFS, SVC_GFX_GDI_V1, SVC_INPUT_HYBRID, SVC_NET_STACK,
-    SVC_POWER_ACPI,
+    SVC_POWER_ACPI, SVC_WEB_ENGINE,
 };
 
 static mut OS_SERVICE_REGISTRY: ServiceRegistry = ServiceRegistry::new();
@@ -121,6 +121,7 @@ pub fn canonical_service_name<'a>(
         b"netstack" => Some(SVC_NET_STACK),
         b"disk_setup" => Some(SVC_DISK_SETUP),
         b"setup" => Some(SVC_APP_SETUP),
+        b"awe" => Some(SVC_WEB_ENGINE),
         _ => None,
     };
     if let Some(name) = fixed {

@@ -12,7 +12,7 @@
 
 use crate::afs_v30::MAX_VFS_IO_BYTES;
 use abanto_abi::module_format::fnv1a_64;
-use abanto_abi::module_lifecycle::{ADM_MAGIC, ADM_VERSION};
+use abanto_abi::module_lifecycle::{AbantoWxTrailer, ADM_MAGIC, ADM_VERSION};
 use abanto_sdk::pqc_adm::{
     is_adm_pqc_signed, unseal_adm_pqc_in_place, verify_adm_pqc_signature, AdmPqcError,
     ADM_SEC_FLAG_SEALED,
@@ -23,8 +23,9 @@ use abanto_sdk::pqc_aep::zeroize_bytes;
 static mut ADM_DOMAIN_PAGES: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
 
 /// Isolated zero-heap static `.bss` buffer holding a kernel-compatible flat `ADM8` v1 image
-/// (32-byte `AdmModuleHeader` + unlocked code payload with `ADMS` stripped) for `sys_module_install`.
-static mut ADM_KERNEL_IMAGE: [u8; 32 + MAX_VFS_IO_BYTES] = [0; 32 + MAX_VFS_IO_BYTES];
+/// (32-byte `AdmModuleHeader` + unlocked code payload with `ADMS` stripped + optional 32B `ABWX`)
+/// for `sys_module_install`.
+static mut ADM_KERNEL_IMAGE: [u8; 32 + MAX_VFS_IO_BYTES + 32] = [0; 32 + MAX_VFS_IO_BYTES + 32];
 
 /// Verified metadata extracted from an authentic `ADM8` v2 driver package.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -36,6 +37,8 @@ pub struct LoadedAdmInfo {
     pub unload_offset: u32,
     pub payload_len: usize,
     pub bss_len: usize,
+    pub text_pages: u32,
+    pub rodata_pages: u32,
     pub pqc_sealed: bool,
 }
 
@@ -99,6 +102,8 @@ pub fn validate_adm_package(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
         unload_offset: hdr.unload_offset,
         payload_len: env.payload_len as usize,
         bss_len: env.bss_len as usize,
+        text_pages: env.reserved0 as u32,
+        rodata_pages: env.reserved1 as u32,
         pqc_sealed: (env.sec_flags & ADM_SEC_FLAG_SEALED) != 0,
     })
 }
@@ -130,6 +135,8 @@ pub fn load_and_verify_adm_into_domain(
         unload_offset: hdr.unload_offset,
         payload_len: drv_len,
         bss_len: env.bss_len as usize,
+        text_pages: env.reserved0 as u32,
+        rodata_pages: env.reserved1 as u32,
         pqc_sealed: (env.sec_flags & ADM_SEC_FLAG_SEALED) != 0,
     })
 }
@@ -149,8 +156,9 @@ pub fn verify_and_stage_adm(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
 }
 
 /// Packs the already-verified, unlocked flat payload from `ADM_DOMAIN_PAGES` with a
-/// clean 32-byte `AdmModuleHeader` (no `ADMS` envelope) so the unmodified Ring-0 kernel
-/// maps executable `module_init` code directly at `ADM_MODULE_BASE_VA = 0x2000000`.
+/// clean 32-byte `AdmModuleHeader` (no `ADMS` envelope) and optional 32-byte `AbantoWxTrailer`
+/// so the Ring-0 kernel maps `.text`/`.rodata`/`.data+.bss` with strict W^X permissions
+/// starting at `ADM_MODULE_BASE_VA = 0x2000000`.
 pub fn build_kernel_adm_image(info: &LoadedAdmInfo) -> Option<&'static [u8]> {
     let payload_len = info.payload_len;
     let total_mem = payload_len.checked_add(info.bss_len)?;
@@ -174,7 +182,19 @@ pub fn build_kernel_adm_image(info: &LoadedAdmInfo) -> Option<&'static [u8]> {
     out[16..20].copy_from_slice(&info.unload_offset.to_le_bytes());
     out[20..24].copy_from_slice(&(total_mem as u32).to_le_bytes());
     out[24..32].copy_from_slice(&checksum.to_le_bytes());
-    Some(&out[..32 + total_mem])
+
+    if info.text_pages > 0 {
+        let init_pages = ((payload_len + 4095) / 4096) as u32;
+        let data_pages =
+            init_pages.saturating_sub(info.text_pages.saturating_add(info.rodata_pages));
+        let bss_pages = ((info.bss_len + 4095) / 4096) as u32;
+        let trailer = AbantoWxTrailer::new(info.text_pages, info.rodata_pages, data_pages, bss_pages);
+        let t_off = 32 + total_mem;
+        out[t_off..t_off + 32].copy_from_slice(&trailer.to_bytes());
+        Some(&out[..t_off + 32])
+    } else {
+        Some(&out[..32 + total_mem])
+    }
 }
 
 /// Volatile-zeroizes the isolated Ring-3 staging pages and flat kernel image after handoff.
@@ -183,6 +203,6 @@ pub fn wipe_adm_domain_pages(byte_count: usize) {
     let n = byte_count.min(domain_pages.len());
     zeroize_bytes(&mut domain_pages[..n]);
     let kernel_img = unsafe { &mut *core::ptr::addr_of_mut!(ADM_KERNEL_IMAGE) };
-    let m = byte_count.saturating_add(32).min(kernel_img.len());
+    let m = byte_count.saturating_add(64).min(kernel_img.len());
     zeroize_bytes(&mut kernel_img[..m]);
 }
