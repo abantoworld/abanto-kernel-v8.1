@@ -13,8 +13,9 @@
 #![no_std]
 #![no_main]
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
-#![feature(naked_functions)]
+#![cfg_attr(target_arch = "x86_64", feature(naked_functions))]
 #![deny(unsafe_op_in_unsafe_fn)]
+#![allow(static_mut_refs)]
 
 pub mod arch;
 pub mod boot;
@@ -132,8 +133,11 @@ pub extern "C" fn _start(handoff_ptr: *const AbantoHandoff) -> ! {
         plat.pcie_ecam_phys
     );
 
-    // Install 2048-byte aligned VBAR_EL1 exception vectors before enabling GIC/timer IRQs.
+    // Install 2048-byte aligned VBAR_EL1 vectors and bind BSP CpuLocal (TPIDR_EL1) before IRQs.
     arch::aarch64::exceptions::install_vectors();
+    unsafe {
+        let _ = arch::aarch64::smp::init_bsp_cpu_local();
+    }
 
     let _root_ttbr = <arch::aarch64::Aarch64Hal as MmuHal>::read_root_table();
     let bsp_hw_id = <arch::aarch64::Aarch64Hal as InterruptHal>::init_bsp_controller();
@@ -255,7 +259,6 @@ fn kernel_common_main(
     }
 
     let numa_nodes = mm::frame::init_numa_from_acpi(acpi_info.as_ref());
-    #[cfg(target_arch = "x86_64")]
     arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
     kprintln!(
         "[MM] NUMA_nodes={} Page1GB={} PerCoreArena={}",

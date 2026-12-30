@@ -15,3 +15,6 @@ path = "src/bin/stub.rs"
 
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

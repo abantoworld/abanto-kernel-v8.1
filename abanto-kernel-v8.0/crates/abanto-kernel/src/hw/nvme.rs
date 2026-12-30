@@ -1029,7 +1029,7 @@ pub fn register_custom_block_device(
 }
 
 pub fn has_custom_block_device() -> bool {
-    unsafe { CUSTOM_BLOCK_DEVICE.is_some() }
+    unsafe { (*core::ptr::addr_of!(CUSTOM_BLOCK_DEVICE)).is_some() }
 }
 
 #[cfg(target_arch = "x86_64")]

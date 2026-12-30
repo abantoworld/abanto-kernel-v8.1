@@ -1,6 +1,81 @@
 //! AArch64 Generic Interrupt Controller (GICv2 / GICv3) & ARMv8 Generic Timer Scaffold
 
+use crate::hw::pcie::{config_read16, find_pci_capability, PciDeviceInfo};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub const LAPIC_TIMER_VECTOR: u8 = 0x20;
+pub const IRQ_VEC_NVME: u8 = 0x30;
+pub const IRQ_VEC_NIC: u8 = 0x31;
+pub const IRQ_VEC_XHCI: u8 = 0x32;
+pub const IRQ_VEC_SERIAL: u8 = 0x33;
+pub const IRQ_VEC_DOORBELL: u8 = 0x34;
+pub const IRQ_VEC_NVME_MQ_BASE: u8 = 0x35;
+pub const IRQ_VEC_NIC_RSS_BASE: u8 = 0x38;
+pub const IRQ_VEC_MSI_BASE: u8 = 0x30;
+pub const IRQ_VEC_MSI_END: u8 = 0x3F;
+pub const IPI_TLB_SHOOTDOWN_VECTOR: u8 = 0xF0;
+pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
+
+const PCI_CAP_ID_MSIX: u8 = 0x11;
+
+#[inline(always)]
+pub const fn nvme_vector_for_queue(q_idx: usize) -> u8 {
+    if q_idx == 0 {
+        IRQ_VEC_NVME
+    } else if q_idx <= 3 {
+        IRQ_VEC_NVME_MQ_BASE + ((q_idx - 1) as u8)
+    } else {
+        IRQ_VEC_NVME
+    }
+}
+
+#[inline(always)]
+pub const fn nic_vector_for_queue(q_idx: usize) -> u8 {
+    if q_idx == 0 {
+        IRQ_VEC_NIC
+    } else if q_idx <= 3 {
+        IRQ_VEC_NIC_RSS_BASE + ((q_idx - 1) as u8)
+    } else {
+        IRQ_VEC_NIC
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum IrqRouteMode {
+    Msix = 1,
+    Msi = 2,
+    LegacyIoapic = 3,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct PciIrqRoute {
+    pub mode: IrqRouteMode,
+    pub vector: u8,
+    pub target_core: u32,
+    pub lapic_id: u32,
+    pub legacy_irq: u8,
+    pub cap_offset: u8,
+}
+
+static HW_IRQ_SEQ: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+#[inline(always)]
+pub fn record_hw_irq(vector: u8) {
+    if (IRQ_VEC_MSI_BASE..=IRQ_VEC_MSI_END).contains(&vector) {
+        let idx = (vector - IRQ_VEC_MSI_BASE) as usize;
+        HW_IRQ_SEQ[idx].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[inline(always)]
+pub fn hw_irq_seq(vector: u8) -> u64 {
+    if (IRQ_VEC_MSI_BASE..=IRQ_VEC_MSI_END).contains(&vector) {
+        let idx = (vector - IRQ_VEC_MSI_BASE) as usize;
+        HW_IRQ_SEQ[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
 
 /// Default QEMU `virt` machine GICv2/v3 MMIO bases (override via DTB/ACPI MADT GICC/GICD/GICR).
 pub const QEMU_VIRT_GICD_PHYS: u64 = 0x0800_0000;
@@ -297,4 +372,45 @@ pub fn timer_mode_name() -> &'static str {
     } else {
         "No-Timer"
     }
+}
+
+#[inline(always)]
+pub fn apic_is_initialized() -> bool {
+    gic_is_initialized()
+}
+
+#[inline(always)]
+pub fn x2apic_active() -> bool {
+    false
+}
+
+#[inline(always)]
+pub fn tsc_deadline_active() -> bool {
+    generic_timer_active()
+}
+
+/// Returns the number of hardware MSI-X table entries exposed by `dev`, or `0` if absent.
+pub fn msix_table_size(dev: &PciDeviceInfo) -> u16 {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    let Some(cap) = find_pci_capability(dev, PCI_CAP_ID_MSIX) else {
+        return 0;
+    };
+    let ctrl = config_read16(ecam, dev.bus, dev.device, dev.function, (cap as u16) + 2);
+    (ctrl & 0x07FF).saturating_add(1)
+}
+
+/// Routes a PCIe MSI-X entry on AArch64 when a GIC ITS/GICv2m doorbell is available.
+/// Without an ITS translation doorbell configured, safely returns `None` so callers
+/// do not program an invalid x86 LAPIC physical doorbell address (`0xFEE0_0000`).
+pub fn route_pci_msix_entry(
+    _dev: &PciDeviceInfo,
+    _entry_idx: u16,
+    _vector: u8,
+    _target_core: u32,
+) -> Option<PciIrqRoute> {
+    None
 }

@@ -155,26 +155,22 @@ fn lock_release() {
 
 #[inline(always)]
 unsafe fn irq_save_disable() -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
-        let rf: u64;
-        core::arch::asm!("pushfq; pop {}; cli", out(reg) rf, options(nomem, preserves_flags));
-        rf
+        crate::hal::save_irq_disable()
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     0
 }
 
 #[inline(always)]
-unsafe fn irq_restore(saved_rflags: u64) {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
-    if (saved_rflags & 0x200) != 0 {
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-        }
+unsafe fn irq_restore(saved_state: u64) {
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
+    unsafe {
+        crate::hal::restore_irq_state(saved_state);
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
-    let _ = saved_rflags;
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
+    let _ = saved_state;
 }
 
 /// Enables lock-free per-core magazine routing once `IA32_GS_BASE` points to BSP `CpuLocal`.
