@@ -3634,7 +3634,7 @@ fn default_uir_profile(kind: PkgKind) -> (u16, u32) {
             1,
             UIR_CAP_SYSCALL | UIR_CAP_MMIO | UIR_CAP_DMA | UIR_CAP_IRQ | UIR_CAP_IO_PROXY,
         ),
-        PkgKind::Cli | PkgKind::App => (2, UIR_CAP_SYSCALL),
+        PkgKind::AppGui | PkgKind::Cli => (2, UIR_CAP_SYSCALL),
     }
 }
 
@@ -3794,7 +3794,7 @@ fn pack_universal_module(
             hdr[20..24].copy_from_slice(&(uir_bytes.len() as u32).to_le_bytes());
             hdr[24..32].copy_from_slice(&checksum.to_le_bytes());
         }
-        PkgKind::Cli | PkgKind::App => {
+        PkgKind::AppGui | PkgKind::Cli => {
             hdr[0..4].copy_from_slice(&MAGIC_AEP8);
             hdr[4..6].copy_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
             hdr[6..8].copy_from_slice(&id.to_le_bytes());
@@ -3845,7 +3845,7 @@ fn cmd_pack_universal(args: &[String]) {
                 "aos" | "os" => Some(PkgKind::Os),
                 "aui" | "gui" => Some(PkgKind::Gui),
                 "adm" | "drv" | "driver" => Some(PkgKind::Drv),
-                "aep" | "app" | "cli" => Some(PkgKind::App),
+                "aep" | "app" | "cli" => Some(PkgKind::Cli),
                 _ => die(&format!("Unsupported --kind '{v}' (expected aos, aui, adm, or aep)")),
             };
         } else if let Some(v) = a.strip_prefix("--kind=") {
@@ -3853,7 +3853,7 @@ fn cmd_pack_universal(args: &[String]) {
                 "aos" | "os" => Some(PkgKind::Os),
                 "aui" | "gui" => Some(PkgKind::Gui),
                 "adm" | "drv" | "driver" => Some(PkgKind::Drv),
-                "aep" | "app" | "cli" => Some(PkgKind::App),
+                "aep" | "app" | "cli" => Some(PkgKind::Cli),
                 _ => die(&format!("Unsupported --kind '{v}' (expected aos, aui, adm, or aep)")),
             };
         } else if a == "--in" || a == "-i" {

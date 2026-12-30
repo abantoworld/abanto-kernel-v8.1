@@ -240,7 +240,7 @@ extern "C" fn bridge_grant_share(peer_domain: u64, va: u64, byte_len: u64, perms
     if byte_len == 0 || va == 0 {
         return -4;
     }
-    let mut req = GrantCreateRequest::new(va, byte_len, peer_domain, perms | GRANT_PERM_READ);
+    let mut req = GrantCreateRequest::new(va, byte_len, peer_domain, perms | GRANT_PERM_READ, 0);
     sys_grant_create(&mut req)
 }
 
