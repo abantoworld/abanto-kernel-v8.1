@@ -25,6 +25,7 @@ use abanto_abi::gdi::{
     ADM_ID_ASUTRA_GPU,
 };
 use abanto_abi::input_ring::{AsutraInputEvent, AsutraInputRing};
+use abanto_abi::module_format::AbantoFatModuleHeader;
 use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, detect_package_kind, AbantoLargeImageDescriptor, AbantoUri,
     AbantoWxTrailer, AdmCatalogEntry, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleHeader,
@@ -496,6 +497,7 @@ pub fn registry_generation() -> u64 {
 }
 
 pub fn validate_package_binary(raw_bytes: &[u8]) -> Result<u8, &'static str> {
+    let raw_bytes = AbantoFatModuleHeader::resolve_slice(raw_bytes)?;
     let host_arch = crate::hal::current_arch_id();
     match detect_package_kind(raw_bytes) {
         PKG_KIND_ADM => {
@@ -538,6 +540,7 @@ pub fn register_staged_adm_file(
     let parsed_uri = AbantoUri::parse(path).map_err(|_| "InvalidUriScheme")?;
     let mut norm_buf = [0u8; 96];
     let path = parsed_uri.format_into(&mut norm_buf);
+    let raw_bytes = AbantoFatModuleHeader::resolve_slice(raw_bytes)?;
     let kind = detect_package_kind(raw_bytes);
     let (magic, module_id, version, driver_rev, pci_vid, pci_did, checksum) = match kind {
         PKG_KIND_ADM => {
@@ -1578,6 +1581,7 @@ pub fn prepare_install_from_phys(
 ) -> Result<PreparedSandbox, &'static str> {
     let hhdm = hhdm_offset();
     let raw_slice = unsafe { core::slice::from_raw_parts((hhdm + raw_phys) as *const u8, raw_len) };
+    let raw_slice = AbantoFatModuleHeader::resolve_slice(raw_slice)?;
     let kind = detect_package_kind(raw_slice);
 
     let derived_name = if name_in.is_empty() {

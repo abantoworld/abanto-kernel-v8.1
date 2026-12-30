@@ -12,6 +12,7 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use abanto_abi::handoff::{AbantoHandoff, ABANTO_HANDOFF_MAGIC, ABANTO_HANDOFF_VERSION};
 use abanto_abi::module_format::{
     AbantoFatHeader, AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
 };
@@ -20,8 +21,6 @@ use core::panic::PanicInfo;
 
 const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
 const EFI_PAGE_SIZE: usize = 4096;
-const ABANTO_HANDOFF_MAGIC: u64 = 0x4142_414E_544F_484F; // "ABANTOHO"
-const ABANTO_HANDOFF_VERSION: u32 = 1;
 const ABANTO_ARCH_X86_64: u16 = 1;
 const ABANTO_ARCH_AARCH64: u16 = 2;
 
@@ -215,7 +214,18 @@ struct EfiFileProtocol {
     close: extern "efiapi" fn(*mut EfiFileProtocol) -> usize,
     delete: usize,
     read: extern "efiapi" fn(*mut EfiFileProtocol, *mut usize, *mut u8) -> usize,
+    write: usize,
+    get_position: usize,
+    set_position: usize,
+    get_info: extern "efiapi" fn(*mut EfiFileProtocol, *const EfiGuid, *mut usize, *mut u8) -> usize,
 }
+
+const EFI_FILE_INFO_GUID: EfiGuid = EfiGuid {
+    data1: 0x0957_6E92,
+    data2: 0x6D3F,
+    data3: 0x11D2,
+    data4: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
 
 #[repr(C)]
 struct EfiGopModeInfo {
@@ -302,28 +312,6 @@ struct LimineRsdpResp {
 struct LimineDtbResp {
     revision: u64,
     dtb_ptr: *const u8,
-}
-
-/// Architecture-neutral boot handoff block populated by both `BOOTX64.EFI` and `BOOTAA64.EFI`.
-/// Passed directly in `x0` on AArch64 EL1 entry while also keeping `.limine_requests` populated.
-#[repr(C)]
-struct AbantoHandoff {
-    magic: u64,
-    version: u32,
-    target_arch: u16,
-    _pad: u16,
-    hhdm_base: u64,
-    kernel_phys_base: u64,
-    kernel_virt_base: u64,
-    rsdp_phys: u64,
-    dtb_phys: u64,
-    fb_base_phys: u64,
-    fb_width: u32,
-    fb_height: u32,
-    fb_pitch: u32,
-    fb_bpp: u32,
-    memmap_resp_va: u64,
-    module_resp_va: u64,
 }
 
 #[repr(C)]
@@ -430,10 +418,41 @@ fn read_esp_file(
         return None;
     }
 
-    // Allocate up to 8 MiB per custom ABANTO module (.akb / .aos / .aui)
-    const MAX_PAGES: usize = 2048;
+    // Query exact file size via EFI_FILE_INFO so small modules don't waste RAM while
+    // large polyglot FATK kernels up to 64 MiB (16384 pages) never truncate.
+    const MAX_PAGES: usize = 16384;
+    let mut info_buf = [0u8; 512];
+    let mut info_sz = info_buf.len();
+    let info_st = unsafe {
+        ((*file).get_info)(file, &EFI_FILE_INFO_GUID, &mut info_sz, info_buf.as_mut_ptr())
+    };
+    let alloc_pages = if info_st == 0 && info_sz >= 16 {
+        let file_size = u64::from_le_bytes([
+            info_buf[8],
+            info_buf[9],
+            info_buf[10],
+            info_buf[11],
+            info_buf[12],
+            info_buf[13],
+            info_buf[14],
+            info_buf[15],
+        ]);
+        if file_size == 0 {
+            MAX_PAGES
+        } else {
+            let needed = ((file_size as usize).saturating_add(EFI_PAGE_SIZE - 1)) / EFI_PAGE_SIZE;
+            if needed > MAX_PAGES {
+                unsafe { ((*file).close)(file) };
+                return None;
+            }
+            needed.max(1)
+        }
+    } else {
+        MAX_PAGES
+    };
+
     let mut buf_phys = 0u64;
-    let alloc_st = unsafe { ((*bs).allocate_pages)(0, 2, MAX_PAGES, &mut buf_phys) };
+    let alloc_st = unsafe { ((*bs).allocate_pages)(0, 2, alloc_pages, &mut buf_phys) };
     if alloc_st != 0 {
         unsafe { ((*file).close)(file) };
         return None;
@@ -441,7 +460,7 @@ fn read_esp_file(
 
     let mut total = 0usize;
     loop {
-        let rem = (MAX_PAGES * EFI_PAGE_SIZE).saturating_sub(total);
+        let rem = (alloc_pages * EFI_PAGE_SIZE).saturating_sub(total);
         if rem == 0 {
             break;
         }

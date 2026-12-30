@@ -9,7 +9,7 @@ use crate::mm::frame::{alloc_frame, align_up_4k, hhdm_offset};
 use crate::mm::paging::{AddressSpace, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE};
 use abanto_abi::handoff::ProcessRole;
 use abanto_abi::module_format::{
-    AbantoModuleHeader, MODULE_TYPE_GUI, MODULE_TYPE_OS,
+    AbantoFatModuleHeader, AbantoModuleHeader, MODULE_TYPE_GUI, MODULE_TYPE_OS,
 };
 use abanto_abi::PAGE_SIZE_4K;
 
@@ -30,6 +30,7 @@ pub fn load_abanto_module_isolated(
     raw_bytes: &[u8],
     stack_base_vaddr: u64,
 ) -> Result<LoadedAbantoBinary, &'static str> {
+    let raw_bytes = AbantoFatModuleHeader::resolve_slice(raw_bytes)?;
     let (hdr, payload) = AbantoModuleHeader::parse(raw_bytes)?;
 
     let role = match hdr.module_type {

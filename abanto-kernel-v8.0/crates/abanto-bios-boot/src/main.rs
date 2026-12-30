@@ -11,7 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use abanto_abi::module_format::{
-    AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
+    AbantoFatHeader, AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
 };
 use core::arch::global_asm;
 use core::mem::size_of;
@@ -1243,7 +1243,18 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
             manifest.kernel_bytes as usize,
         )
     };
-    let (khdr, kpayload) = match AbantoModuleHeader::parse(raw_kernel) {
+    let resolved_kernel = match AbantoFatHeader::resolve_slice(raw_kernel) {
+        Ok(slice) => slice,
+        Err(msg) => {
+            serial_str("[ABANTO-BIOS] REJECTED FATK abanto-kernel.akb: ");
+            serial_str(msg);
+            serial_str("\n");
+            loop {
+                unsafe { core::arch::asm!("cli; hlt") };
+            }
+        }
+    };
+    let (khdr, kpayload) = match AbantoModuleHeader::parse(resolved_kernel) {
         Ok((h, p)) if h.module_type == MODULE_TYPE_KERNEL => (h, p),
         Ok(_) => {
             serial_str("[ABANTO-BIOS] REJECTED abanto-kernel.akb: wrong module_type\n");

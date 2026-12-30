@@ -2,21 +2,33 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Default QEMU `virt` machine GICv2 MMIO bases (override via DTB/ACPI MADT GICC/GICD).
+/// Default QEMU `virt` machine GICv2/v3 MMIO bases (override via DTB/ACPI MADT GICC/GICD/GICR).
 pub const QEMU_VIRT_GICD_PHYS: u64 = 0x0800_0000;
 pub const QEMU_VIRT_GICC_PHYS: u64 = 0x0801_0000;
+pub const QEMU_VIRT_GICR_PHYS: u64 = 0x080A_0000;
 
 /// PPI IRQ number for the ARMv8 non-secure virtual timer (`CNTV`).
 pub const GIC_PPI_VIRTUAL_TIMER: u32 = 27;
 
 static GIC_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static GICD_BASE: AtomicU64 = AtomicU64::new(0);
+static GICR_BASE: AtomicU64 = AtomicU64::new(0);
 static GICC_BASE: AtomicU64 = AtomicU64::new(0);
 static GENERIC_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn configure_mmio_bases(gicd_virt: u64, gicc_virt: u64) {
     GICD_BASE.store(gicd_virt, Ordering::Release);
     GICC_BASE.store(gicc_virt, Ordering::Release);
+}
+
+pub fn configure_mmio_bases_v3(gicd_virt: u64, gicr_virt: u64, gicc_virt: u64) {
+    GICD_BASE.store(gicd_virt, Ordering::Release);
+    GICR_BASE.store(gicr_virt, Ordering::Release);
+    GICC_BASE.store(gicc_virt, Ordering::Release);
+}
+
+pub fn gicr_mmio_base() -> u64 {
+    GICR_BASE.load(Ordering::Acquire)
 }
 
 /// Initializes the BSP GIC distributor and CPU interface.

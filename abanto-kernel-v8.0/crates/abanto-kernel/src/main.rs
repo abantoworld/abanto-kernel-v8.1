@@ -23,10 +23,15 @@ pub mod hw;
 pub mod mm;
 pub mod proc;
 
-use abanto_abi::handoff::HardwareInventoryHeader;
+use abanto_abi::handoff::{AbantoHandoff, HardwareInventoryHeader};
+#[cfg(target_arch = "aarch64")]
+use crate::hal::{ConsoleHal, InterruptHal, MmuHal};
 use boot::limine::{
-    BASE_REVISION, FRAMEBUFFER_REQUEST, HHDM_REQUEST, MEMMAP_REQUEST, MODULE_REQUEST, RSDP_REQUEST,
+    Framebuffer, MemoryMapResponse, ModuleResponse, BASE_REVISION, FRAMEBUFFER_REQUEST,
+    HHDM_REQUEST, MEMMAP_REQUEST, MODULE_REQUEST,
 };
+#[cfg(target_arch = "x86_64")]
+use boot::limine::RSDP_REQUEST;
 use core::panic::PanicInfo;
 
 #[panic_handler]
@@ -35,6 +40,7 @@ fn panic(info: &PanicInfo) -> ! {
     arch::cpu::halt_forever();
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     arch::serial::init_com1();
@@ -57,6 +63,118 @@ pub extern "C" fn _start() -> ! {
         arch::cpu::halt_forever();
     };
 
+    let rsdp_ptr = RSDP_REQUEST.get_response().map(|r| r.address);
+    let fb = FRAMEBUFFER_REQUEST.get_response().and_then(|resp| resp.primary());
+    let mod_resp = MODULE_REQUEST.get_response();
+
+    kernel_common_main(hhdm_offset, memmap, fb, mod_resp, rsdp_ptr, 0)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub extern "C" fn _start(handoff_ptr: *const AbantoHandoff) -> ! {
+    let handoff_opt = if !handoff_ptr.is_null() {
+        let h = unsafe { &*handoff_ptr };
+        if h.is_valid() {
+            Some(h)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let hhdm_offset = handoff_opt
+        .map(|h| h.hhdm_base)
+        .filter(|&v| v != 0)
+        .or_else(|| HHDM_REQUEST.get_response().map(|r| r.offset))
+        .unwrap_or(0xFFFF_8000_0000_0000);
+
+    let dtb_phys = handoff_opt.map(|h| h.dtb_phys).unwrap_or(0);
+    let rsdp_phys = handoff_opt.map(|h| h.rsdp_phys).unwrap_or(0);
+
+    // Dynamically discover PL011 UART & GICv2/v3 MMIO bases via FDT/DTB or ACPI MADT/SPCR.
+    let plat = arch::aarch64::dtb::discover_platform(dtb_phys, rsdp_phys, hhdm_offset);
+    arch::aarch64::pl011::set_mmio_base(hhdm_offset.wrapping_add(plat.pl011_phys));
+    if plat.gicr_phys != 0 {
+        arch::aarch64::gic::configure_mmio_bases_v3(
+            hhdm_offset.wrapping_add(plat.gicd_phys),
+            hhdm_offset.wrapping_add(plat.gicr_phys),
+            if plat.gicc_phys != 0 {
+                hhdm_offset.wrapping_add(plat.gicc_phys)
+            } else {
+                0
+            },
+        );
+    } else {
+        arch::aarch64::gic::configure_mmio_bases(
+            hhdm_offset.wrapping_add(plat.gicd_phys),
+            hhdm_offset.wrapping_add(plat.gicc_phys),
+        );
+    }
+
+    // Initialize pure HAL Console, CPU/MMU, and Interrupt controllers before common init.
+    <arch::aarch64::Aarch64Hal as ConsoleHal>::init();
+    kprintln!("============================================================");
+    kprintln!("  ABANTO-KERNEL v8.0 (abanto-kernel.akb · aarch64 UEFI)");
+    kprintln!("============================================================");
+    kprintln!(
+        "[DTB/ACPI] Source={:?} PL011={:#x} GICD={:#x} GICR={:#x} GICC={:#x} GICv{}",
+        plat.source,
+        plat.pl011_phys,
+        plat.gicd_phys,
+        plat.gicr_phys,
+        plat.gicc_phys,
+        plat.gic_version
+    );
+
+    let _root_ttbr = <arch::aarch64::Aarch64Hal as MmuHal>::read_root_table();
+    let bsp_hw_id = <arch::aarch64::Aarch64Hal as InterruptHal>::init_bsp_controller();
+    <arch::aarch64::Aarch64Hal as InterruptHal>::enable_on_core();
+    kprintln!(
+        "[GIC] Controller={} Timer={} BSP_CPU={}",
+        <arch::aarch64::Aarch64Hal as InterruptHal>::controller_mode_name(),
+        <arch::aarch64::Aarch64Hal as InterruptHal>::timer_mode_name(),
+        bsp_hw_id
+    );
+
+    let memmap_opt = handoff_opt
+        .map(|h| h.memmap_resp_va)
+        .filter(|&va| va != 0)
+        .map(|va| unsafe { &*(va as *const MemoryMapResponse) })
+        .or_else(|| MEMMAP_REQUEST.get_response());
+
+    let Some(memmap) = memmap_opt else {
+        kprintln!("[BOOT] Missing UEFI memory map in AbantoHandoff.");
+        arch::cpu::halt_forever();
+    };
+
+    let mod_resp = handoff_opt
+        .map(|h| h.module_resp_va)
+        .filter(|&va| va != 0)
+        .map(|va| unsafe { &*(va as *const ModuleResponse) })
+        .or_else(|| MODULE_REQUEST.get_response());
+
+    let rsdp_ptr = if rsdp_phys != 0 {
+        Some((hhdm_offset.wrapping_add(rsdp_phys)) as *const u8)
+    } else {
+        None
+    };
+
+    let fb = FRAMEBUFFER_REQUEST.get_response().and_then(|resp| resp.primary());
+    let _ = BASE_REVISION.is_supported();
+
+    kernel_common_main(hhdm_offset, memmap, fb, mod_resp, rsdp_ptr, dtb_phys)
+}
+
+fn kernel_common_main(
+    hhdm_offset: u64,
+    memmap: &MemoryMapResponse,
+    primary_fb: Option<&Framebuffer>,
+    mod_resp: Option<&ModuleResponse>,
+    rsdp_ptr: Option<*const u8>,
+    _dtb_phys: u64,
+) -> ! {
     mm::frame::init_from_memmap(memmap, hhdm_offset);
     kprintln!(
         "[MEM] Usable RAM: {} MiB ({} free 4K frames)",
@@ -64,38 +182,59 @@ pub extern "C" fn _start() -> ! {
         mm::frame::free_frame_count()
     );
 
-    arch::cpu::init_gdt_tss_idt_and_syscall();
-    mm::frame::enable_per_core_arenas();
-    let xsave_caps = arch::cpu::init_xsave_hardware();
-    kprintln!("[CPU] BSP GDT, TSS, IDT, and SYSCALL/SYSRET MSRs active.");
-    kprintln!(
-        "[CPU] XSAVE={:?} XCR0={:#x} MaxDomains={}",
-        xsave_caps.mode,
-        xsave_caps.xcr0_mask,
-        proc::domain::MAX_DOMAINS
-    );
+    #[cfg(target_arch = "x86_64")]
+    let mm_caps = {
+        arch::cpu::init_gdt_tss_idt_and_syscall();
+        mm::frame::enable_per_core_arenas();
+        let xsave_caps = arch::cpu::init_xsave_hardware();
+        kprintln!("[CPU] BSP GDT, TSS, IDT, and SYSCALL/SYSRET MSRs active.");
+        kprintln!(
+            "[CPU] XSAVE={:?} XCR0={:#x} MaxDomains={}",
+            xsave_caps.mode,
+            xsave_caps.xcr0_mask,
+            proc::domain::MAX_DOMAINS
+        );
 
-    let mm_caps = mm::paging::init_pcid_and_huge_pages();
-    kprintln!(
-        "[MM] PCID={} INVPCID={} HugePages2M={}",
-        mm_caps.pcid_active,
-        mm_caps.invpcid_active,
-        mm_caps.huge_pages_2m
-    );
+        let caps = mm::paging::init_pcid_and_huge_pages();
+        kprintln!(
+            "[MM] PCID={} INVPCID={} HugePages2M={}",
+            caps.pcid_active,
+            caps.invpcid_active,
+            caps.huge_pages_2m
+        );
 
-    let tee_caps = proc::enclave_init_hardware();
-    kprintln!(
-        "[TEE] Hardware Enclave: SEV={} SEV-ES={} SEV-SNP={} c-bit={} | Intel TME/TDX={} | CHERI spatial bounds active",
-        tee_caps.amd_sev_supported,
-        tee_caps.amd_sev_es_supported,
-        tee_caps.amd_sev_snp_supported,
-        tee_caps.c_bit_position,
-        tee_caps.intel_tme_tdx_supported
-    );
+        let tee_caps = proc::enclave_init_hardware();
+        kprintln!(
+            "[TEE] Hardware Enclave: SEV={} SEV-ES={} SEV-SNP={} c-bit={} | Intel TME/TDX={} | CHERI spatial bounds active",
+            tee_caps.amd_sev_supported,
+            tee_caps.amd_sev_es_supported,
+            tee_caps.amd_sev_snp_supported,
+            tee_caps.c_bit_position,
+            tee_caps.intel_tme_tdx_supported
+        );
+        caps
+    };
 
-    let acpi_info = RSDP_REQUEST
-        .get_response()
-        .and_then(|r| hw::acpi::discover_acpi(r.address));
+    #[cfg(not(target_arch = "x86_64"))]
+    let mm_caps = {
+        mm::frame::enable_per_core_arenas();
+        kprintln!(
+            "[CPU] EL1 HAL active (cntvct={:#x}, MaxDomains={})",
+            <arch::aarch64::Aarch64Hal as crate::hal::CpuHal>::read_timestamp(),
+            proc::domain::MAX_DOMAINS
+        );
+        mm::paging::PagingHardwareCaps {
+            pcid_supported: false,
+            pcid_active: false,
+            invpcid_supported: false,
+            invpcid_active: false,
+            huge_pages_2m: false,
+            page_1g_supported: false,
+            page_1g_active: false,
+        }
+    };
+
+    let acpi_info = rsdp_ptr.and_then(|ptr| hw::acpi::discover_acpi(ptr));
     if let Some(ref acpi) = acpi_info {
         kprintln!(
             "[ACPI] RSDP rev={} phys={:#x}, MCFG ECAM regions={} SRAT={}",
@@ -105,10 +244,11 @@ pub extern "C" fn _start() -> ! {
             acpi.has_srat
         );
     } else {
-        kprintln!("[ACPI] No RSDP found; falling back to legacy PCI Type-1 scan.");
+        kprintln!("[ACPI] No RSDP found; continuing with platform/ECAM fallback.");
     }
 
     let numa_nodes = mm::frame::init_numa_from_acpi(acpi_info.as_ref());
+    #[cfg(target_arch = "x86_64")]
     arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
     kprintln!(
         "[MM] NUMA_nodes={} Page1GB={} PerCoreArena={}",
@@ -157,23 +297,20 @@ pub extern "C" fn _start() -> ! {
         gop_bpp: 0,
     };
 
-    let gpu_ring = FRAMEBUFFER_REQUEST
-        .get_response()
-        .and_then(|resp| resp.primary())
-        .and_then(|fb| {
-            hw_header.gop_width = fb.width as u32;
-            hw_header.gop_height = fb.height as u32;
-            hw_header.gop_pitch = fb.pitch as u32;
-            hw_header.gop_bpp = fb.bpp as u32;
-            kprintln!(
-                "[GPU/GOP] Scanout {}x{} pitch={} bpp={}",
-                fb.width,
-                fb.height,
-                fb.pitch,
-                fb.bpp
-            );
-            hw::gpu::init_gpu_backend(fb)
-        });
+    let gpu_ring = primary_fb.and_then(|fb| {
+        hw_header.gop_width = fb.width as u32;
+        hw_header.gop_height = fb.height as u32;
+        hw_header.gop_pitch = fb.pitch as u32;
+        hw_header.gop_bpp = fb.bpp as u32;
+        kprintln!(
+            "[GPU/GOP] Scanout {}x{} pitch={} bpp={}",
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.bpp
+        );
+        hw::gpu::init_gpu_backend(fb)
+    });
 
     let input_ring_phys = hw::xhci::init_input_ring(
         hw_header.gop_width.max(640),
@@ -338,28 +475,42 @@ pub extern "C" fn _start() -> ! {
         );
     }
 
-    // Calibrate & start BSP Local APIC ~2 ms periodic preemption timer before waking APs
-    let lapic_2ms_ticks = arch::apic::init_bsp_apic();
-    kprintln!(
-        "[APIC] Mode={} x2APIC={} (vec={:#x}, IPI={:#x}, 2ms={} ticks)",
-        arch::apic::apic_mode_name(),
-        arch::apic::x2apic_active(),
-        arch::apic::LAPIC_TIMER_VECTOR,
-        arch::apic::IPI_TLB_SHOOTDOWN_VECTOR,
-        lapic_2ms_ticks
-    );
-    kprintln!(
-        "[PULSE] ChronoPulse={} ARAT={} TSC-Deadline={} MWAIT={}",
-        arch::apic::chronopulse_mode_name(),
-        arch::apic::arat_active(),
-        arch::apic::tsc_deadline_active(),
-        arch::cpu::mwait_active()
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Calibrate & start BSP Local APIC ~2 ms periodic preemption timer before waking APs
+        let lapic_2ms_ticks = arch::apic::init_bsp_apic();
+        kprintln!(
+            "[APIC] Mode={} x2APIC={} (vec={:#x}, IPI={:#x}, 2ms={} ticks)",
+            arch::apic::apic_mode_name(),
+            arch::apic::x2apic_active(),
+            arch::apic::LAPIC_TIMER_VECTOR,
+            arch::apic::IPI_TLB_SHOOTDOWN_VECTOR,
+            lapic_2ms_ticks
+        );
+        kprintln!(
+            "[PULSE] ChronoPulse={} ARAT={} TSC-Deadline={} MWAIT={}",
+            arch::apic::chronopulse_mode_name(),
+            arch::apic::arat_active(),
+            arch::apic::tsc_deadline_active(),
+            arch::cpu::mwait_active()
+        );
 
-    // Wake all SMP AP cores after APIC, NIC & memory structures are initialized
-    hw_header.online_cpu_count = arch::smp::init_smp_cores();
-    arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
-    kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
+        // Wake all SMP AP cores after APIC, NIC & memory structures are initialized
+        hw_header.online_cpu_count = arch::smp::init_smp_cores();
+        arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
+        kprintln!("[SMP] Online CPU cores: {}", hw_header.online_cpu_count);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        hw_header.online_cpu_count = arch::aarch64::smp::online_cpu_count().max(1);
+        kprintln!(
+            "[GIC/SMP] Controller={} Timer={} Online CPU cores: {}",
+            arch::aarch64::gic::controller_mode_name(),
+            arch::aarch64::gic::timer_mode_name(),
+            hw_header.online_cpu_count
+        );
+    }
 
     let nvme_q_count = hw::nvme::init_per_core_queues(hw_header.online_cpu_count);
     let nic_q_count = hw::nic::init_rss_queues(hw_header.online_cpu_count);
@@ -390,47 +541,22 @@ pub extern "C" fn _start() -> ! {
         hw_manifest.flags
     );
 
-    // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores
-    if let Some(idx) = nvme_pci_idx {
-        if hw::nvme::nvme_msix_active() {
-            kprintln!(
-                "[IRQ/MSI-X] NVMe per-queue MSI-X active ({} queues, base vec={:#x})",
-                nvme_q_count,
-                arch::apic::IRQ_VEC_NVME
-            );
-        } else if let Some(route) =
-            arch::apic::route_pci_device_irq(&pci.devices[idx], arch::apic::IRQ_VEC_NVME, 0)
-        {
-            hw::nvme::arm_nvme_irq(route.vector);
-            kprintln!(
-                "[IRQ/MSI-X] NVMe bound mode={:?} vec={:#x} core={} lapic={} irq={}",
-                route.mode,
-                route.vector,
-                route.target_core,
-                route.lapic_id,
-                route.legacy_irq
-            );
-        }
-    }
-    if let Some(idx) = nic_pci_idx {
-        if hw::nic::nic_rss_msix_active() {
-            hw::nic::arm_nic_irq();
-            kprintln!(
-                "[IRQ/MSI-X] NIC per-core RSS MSI-X active ({} queues, mq_hw={}, base vec={:#x})",
-                nic_q_count,
-                hw::nic::nic_is_multiqueue_hw(),
-                arch::apic::IRQ_VEC_NIC
-            );
-        } else {
-            let nic_core = u32::from(hw_header.online_cpu_count > 1);
-            if let Some(route) = arch::apic::route_pci_device_irq(
-                &pci.devices[idx],
-                arch::apic::IRQ_VEC_NIC,
-                nic_core,
-            ) {
-                hw::nic::arm_nic_irq();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Route PCIe MSI-X / MSI (or IOAPIC fallback) directly to online target LAPIC cores
+        if let Some(idx) = nvme_pci_idx {
+            if hw::nvme::nvme_msix_active() {
                 kprintln!(
-                    "[IRQ/MSI-X] NIC bound mode={:?} vec={:#x} core={} lapic={} irq={}",
+                    "[IRQ/MSI-X] NVMe per-queue MSI-X active ({} queues, base vec={:#x})",
+                    nvme_q_count,
+                    arch::apic::IRQ_VEC_NVME
+                );
+            } else if let Some(route) =
+                arch::apic::route_pci_device_irq(&pci.devices[idx], arch::apic::IRQ_VEC_NVME, 0)
+            {
+                hw::nvme::arm_nvme_irq(route.vector);
+                kprintln!(
+                    "[IRQ/MSI-X] NVMe bound mode={:?} vec={:#x} core={} lapic={} irq={}",
                     route.mode,
                     route.vector,
                     route.target_core,
@@ -439,15 +565,51 @@ pub extern "C" fn _start() -> ! {
                 );
             }
         }
+        if let Some(idx) = nic_pci_idx {
+            if hw::nic::nic_rss_msix_active() {
+                hw::nic::arm_nic_irq();
+                kprintln!(
+                    "[IRQ/MSI-X] NIC per-core RSS MSI-X active ({} queues, mq_hw={}, base vec={:#x})",
+                    nic_q_count,
+                    hw::nic::nic_is_multiqueue_hw(),
+                    arch::apic::IRQ_VEC_NIC
+                );
+            } else {
+                let nic_core = u32::from(hw_header.online_cpu_count > 1);
+                if let Some(route) = arch::apic::route_pci_device_irq(
+                    &pci.devices[idx],
+                    arch::apic::IRQ_VEC_NIC,
+                    nic_core,
+                ) {
+                    hw::nic::arm_nic_irq();
+                    kprintln!(
+                        "[IRQ/MSI-X] NIC bound mode={:?} vec={:#x} core={} lapic={} irq={}",
+                        route.mode,
+                        route.vector,
+                        route.target_core,
+                        route.lapic_id,
+                        route.legacy_irq
+                    );
+                }
+            }
+        }
+        let bsp_lapic = arch::apic::current_lapic_id();
+        let _ = arch::apic::program_ioapic_route(4, arch::apic::IRQ_VEC_SERIAL, bsp_lapic, false);
+        arch::serial::arm_serial_irq();
+        kprintln!(
+            "[IRQ/MSI-X] COM1 Serial -> vec={:#x} | Lock-Free Doorbell -> vec={:#x}",
+            arch::apic::IRQ_VEC_SERIAL,
+            arch::apic::IRQ_VEC_DOORBELL
+        );
     }
-    let bsp_lapic = arch::apic::current_lapic_id();
-    let _ = arch::apic::program_ioapic_route(4, arch::apic::IRQ_VEC_SERIAL, bsp_lapic, false);
-    arch::serial::arm_serial_irq();
-    kprintln!(
-        "[IRQ/MSI-X] COM1 Serial -> vec={:#x} | Lock-Free Doorbell -> vec={:#x}",
-        arch::apic::IRQ_VEC_SERIAL,
-        arch::apic::IRQ_VEC_DOORBELL
-    );
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (nvme_pci_idx, nic_pci_idx);
+        arch::aarch64::pl011::arm_irq();
+        <arch::aarch64::Aarch64Hal as InterruptHal>::arm_timer_ms(2);
+        kprintln!("[IRQ/GIC] PL011 RX IRQ & ARMv8 CNTV 2ms timer armed.");
+    }
 
     proc::adm_mgr::register_pci_inventory(&pci);
     proc::adm_mgr::register_gpu_ring(gpu_ring);
@@ -473,7 +635,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    if let Some(mod_resp) = MODULE_REQUEST.get_response() {
+    if let Some(mod_resp) = mod_resp {
         for (idx, module) in mod_resp.modules().iter().enumerate() {
             let cmdline = module.cmdline_bytes();
             if cmdline.windows(16).any(|w| w == b"role=adm-catalog")
@@ -544,11 +706,20 @@ pub fn build_hardware_manifest(
     if iommu.translation_active || iommu.cheri_bounds_active {
         flags |= HardwareCapabilityManifest::FLAG_IOMMU_ACTIVE;
     }
-    if arch::apic::x2apic_active() {
-        flags |= HardwareCapabilityManifest::FLAG_X2APIC_ACTIVE;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if arch::apic::x2apic_active() {
+            flags |= HardwareCapabilityManifest::FLAG_X2APIC_ACTIVE;
+        }
+        if arch::apic::tsc_deadline_active() {
+            flags |= HardwareCapabilityManifest::FLAG_CHRONOPULSE_ACTIVE;
+        }
     }
-    if arch::apic::tsc_deadline_active() {
-        flags |= HardwareCapabilityManifest::FLAG_CHRONOPULSE_ACTIVE;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if arch::aarch64::gic::generic_timer_active() {
+            flags |= HardwareCapabilityManifest::FLAG_CHRONOPULSE_ACTIVE;
+        }
     }
     if mm_caps.page_1g_active {
         flags |= HardwareCapabilityManifest::FLAG_PAGE_1G_ACTIVE;

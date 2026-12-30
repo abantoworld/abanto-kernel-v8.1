@@ -20,6 +20,7 @@ const MAGIC_AEP8: [u8; 4] = *b"AEP8";
 const MAGIC_AOS8: [u8; 4] = *b"AOS8";
 const MAGIC_AUI8: [u8; 4] = *b"AUI8";
 const MAGIC_FATK: [u8; 4] = *b"FATK";
+const MAGIC_FATM: [u8; 4] = *b"FATM";
 const ABANTO_FAT_VERSION: u32 = 1;
 const ABANTO_FAT_HEADER_SIZE: usize = 64;
 const MODULE_TYPE_OS: u16 = 2;
@@ -557,6 +558,7 @@ fn main() {
         "new" => cmd_new(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "pack-fat-kernel" => cmd_pack_fat_kernel(&args[1..]),
+        "pack-fat-module" => cmd_pack_fat_module(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -575,6 +577,7 @@ fn print_usage() {
            abanto-forge new <name> --lang <rust|c|zig> --kind <os|gui|cli|app|drv>\n\
            abanto-forge build <project_dir> [--arch <x86_64|aarch64>] [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]\n\
            abanto-forge pack-fat-kernel --x86-kernel <path> --arm64-kernel <path> --out <abanto-kernel.akb>\n\
+           abanto-forge pack-fat-module --x86-mod <path> --arm64-mod <path> --out <module.aos|.aui|.adm|.aep>\n\
            abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui>\n\
          \n\
          Environment:\n\
@@ -3388,8 +3391,84 @@ fn pack_system_module_v8(
 }
 
 // ============================================================================
-// Polyglot Fat Kernel Packing (`abanto-forge pack-fat-kernel`)
+// Polyglot Fat Packing (`pack-fat-kernel` / `pack-fat-module`)
 // ============================================================================
+
+fn pack_fat_container(
+    magic: [u8; 4],
+    label: &str,
+    x86_file: &Path,
+    arm64_file: &Path,
+    out_file: &Path,
+) {
+    let x86_bytes = fs::read(x86_file)
+        .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", x86_file.display())));
+    let arm64_bytes = fs::read(arm64_file)
+        .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", arm64_file.display())));
+
+    if x86_bytes.is_empty() {
+        die(&format!("x86_64 {label} '{}' is empty", x86_file.display()));
+    }
+    if arm64_bytes.is_empty() {
+        die(&format!("aarch64 {label} '{}' is empty", arm64_file.display()));
+    }
+    if x86_bytes.len() >= 4 && x86_bytes[0..4] == magic {
+        die(&format!(
+            "x86_64 {label} '{}' is already a polyglot container",
+            x86_file.display()
+        ));
+    }
+    if arm64_bytes.len() >= 4 && arm64_bytes[0..4] == magic {
+        die(&format!(
+            "aarch64 {label} '{}' is already a polyglot container",
+            arm64_file.display()
+        ));
+    }
+
+    let x86_offset = ABANTO_FAT_HEADER_SIZE;
+    let x86_size = x86_bytes.len();
+    let x86_checksum = fnv1a_64(&x86_bytes);
+
+    let arm64_offset = x86_offset
+        .checked_add(x86_size)
+        .and_then(|v| v.checked_add(7))
+        .map(|v| v & !7)
+        .unwrap_or_else(|| die("Polyglot payload offset overflow"));
+    let pad_len = arm64_offset - (x86_offset + x86_size);
+    let arm64_size = arm64_bytes.len();
+    let arm64_checksum = fnv1a_64(&arm64_bytes);
+
+    let mut hdr = [0u8; ABANTO_FAT_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&magic);
+    hdr[4..8].copy_from_slice(&ABANTO_FAT_VERSION.to_le_bytes());
+    hdr[8..16].copy_from_slice(&(x86_offset as u64).to_le_bytes());
+    hdr[16..24].copy_from_slice(&(x86_size as u64).to_le_bytes());
+    hdr[24..32].copy_from_slice(&x86_checksum.to_le_bytes());
+    hdr[32..40].copy_from_slice(&(arm64_offset as u64).to_le_bytes());
+    hdr[40..48].copy_from_slice(&(arm64_size as u64).to_le_bytes());
+    hdr[48..56].copy_from_slice(&arm64_checksum.to_le_bytes());
+    // bytes 56..64 remain zeroed (reserved: [u8; 8])
+
+    let total_len = arm64_offset
+        .checked_add(arm64_size)
+        .unwrap_or_else(|| die("Polyglot total size overflow"));
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&x86_bytes);
+    if pad_len > 0 {
+        out.resize(arm64_offset, 0);
+    }
+    out.extend_from_slice(&arm64_bytes);
+
+    fs::write(out_file, &out)
+        .unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_file.display())));
+    let tag = core::str::from_utf8(&magic).unwrap_or("FAT?");
+    println!(
+        "[abanto-forge] Packed {tag} polyglot {label}: {} | x86_64=@{x86_offset:#x}({x86_size}B,fnv64={x86_checksum:#018x}) aarch64=@{arm64_offset:#x}({arm64_size}B,fnv64={arm64_checksum:#018x}) total={}B",
+        out_file.display(),
+        out.len()
+    );
+}
 
 fn cmd_pack_fat_kernel(args: &[String]) {
     let mut x86_path: Option<PathBuf> = None;
@@ -3431,65 +3510,96 @@ fn cmd_pack_fat_kernel(args: &[String]) {
     });
     let out_file = out_path.unwrap_or_else(|| PathBuf::from("abanto-kernel.akb"));
 
-    let x86_bytes = fs::read(&x86_file)
-        .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", x86_file.display())));
-    let arm64_bytes = fs::read(&arm64_file)
-        .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", arm64_file.display())));
+    pack_fat_container(MAGIC_FATK, "kernel", &x86_file, &arm64_file, &out_file);
+}
 
-    if x86_bytes.is_empty() {
-        die(&format!("x86_64 kernel '{}' is empty", x86_file.display()));
+fn cmd_pack_fat_module(args: &[String]) {
+    let mut x86_path: Option<PathBuf> = None;
+    let mut arm64_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--x86-mod" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --x86-mod"));
+            x86_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--x86-mod=") {
+            x86_path = Some(PathBuf::from(v));
+        } else if a == "--arm64-mod" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --arm64-mod"));
+            arm64_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--arm64-mod=") {
+            arm64_path = Some(PathBuf::from(v));
+        } else if a == "--out" || a == "-o" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --out"));
+            out_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else {
+            die(&format!("Unknown argument for 'pack-fat-module': {a}"));
+        }
+        i += 1;
     }
-    if arm64_bytes.is_empty() {
-        die(&format!("aarch64 kernel '{}' is empty", arm64_file.display()));
+
+    let x86_file = x86_path.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-fat-module --x86-mod <path> --arm64-mod <path> --out <module.aos|.aui|.adm|.aep>")
+    });
+    let arm64_file = arm64_path.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-fat-module --x86-mod <path> --arm64-mod <path> --out <module.aos|.aui|.adm|.aep>")
+    });
+    let out_file = out_path.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-fat-module --x86-mod <path> --arm64-mod <path> --out <module.aos|.aui|.adm|.aep>")
+    });
+
+    pack_fat_container(MAGIC_FATM, "module", &x86_file, &arm64_file, &out_file);
+}
+
+fn verify_fat_container(tag: &str, kind_label: &str, path: &Path, data: &[u8]) {
+    if data.len() < ABANTO_FAT_HEADER_SIZE {
+        die(&format!("{tag} binary smaller than 64-byte polyglot header"));
     }
-    if x86_bytes.len() >= 4 && x86_bytes[0..4] == MAGIC_FATK {
-        die(&format!("x86_64 kernel '{}' is already a FATK polyglot binary", x86_file.display()));
+    let fat_ver = read_u32_le(data, 4);
+    if fat_ver != ABANTO_FAT_VERSION {
+        die(&format!("Unsupported {tag} header version {fat_ver} (expected {ABANTO_FAT_VERSION})"));
     }
-    if arm64_bytes.len() >= 4 && arm64_bytes[0..4] == MAGIC_FATK {
-        die(&format!("aarch64 kernel '{}' is already a FATK polyglot binary", arm64_file.display()));
+    for (label, off_pos, sz_pos, sum_pos) in [
+        ("x86_64", 8usize, 16usize, 24usize),
+        ("aarch64", 32usize, 40usize, 48usize),
+    ] {
+        let off_u64 = read_u64_le(data, off_pos);
+        let sz_u64 = read_u64_le(data, sz_pos);
+        let expected_sum = read_u64_le(data, sum_pos);
+        if sz_u64 == 0 {
+            die(&format!("{tag} {label} slice is empty"));
+        }
+        if off_u64 < ABANTO_FAT_HEADER_SIZE as u64 {
+            die(&format!("{tag} {label} slice overlaps 64-byte header"));
+        }
+        let off = usize::try_from(off_u64).unwrap_or_else(|_| die(&format!("{tag} {label} offset overflow")));
+        let sz = usize::try_from(sz_u64).unwrap_or_else(|_| die(&format!("{tag} {label} size overflow")));
+        let end = off.checked_add(sz).unwrap_or_else(|| die(&format!("{tag} {label} range overflow")));
+        if end > data.len() {
+            die(&format!("{tag} {label} slice extends past EOF (end={end}, file={})", data.len()));
+        }
+        let actual_sum = fnv1a_64(&data[off..end]);
+        if actual_sum != expected_sum {
+            die(&format!(
+                "{tag} {label} FNV-1a checksum mismatch (header={expected_sum:#018x}, actual={actual_sum:#018x})"
+            ));
+        }
     }
-
-    let x86_offset = ABANTO_FAT_HEADER_SIZE;
-    let x86_size = x86_bytes.len();
-    let x86_checksum = fnv1a_64(&x86_bytes);
-
-    let arm64_offset = x86_offset
-        .checked_add(x86_size)
-        .and_then(|v| v.checked_add(7))
-        .map(|v| v & !7)
-        .unwrap_or_else(|| die("FATK payload offset overflow"));
-    let pad_len = arm64_offset - (x86_offset + x86_size);
-    let arm64_size = arm64_bytes.len();
-    let arm64_checksum = fnv1a_64(&arm64_bytes);
-
-    let mut hdr = [0u8; ABANTO_FAT_HEADER_SIZE];
-    hdr[0..4].copy_from_slice(&MAGIC_FATK);
-    hdr[4..8].copy_from_slice(&ABANTO_FAT_VERSION.to_le_bytes());
-    hdr[8..16].copy_from_slice(&(x86_offset as u64).to_le_bytes());
-    hdr[16..24].copy_from_slice(&(x86_size as u64).to_le_bytes());
-    hdr[24..32].copy_from_slice(&x86_checksum.to_le_bytes());
-    hdr[32..40].copy_from_slice(&(arm64_offset as u64).to_le_bytes());
-    hdr[40..48].copy_from_slice(&(arm64_size as u64).to_le_bytes());
-    hdr[48..56].copy_from_slice(&arm64_checksum.to_le_bytes());
-    // bytes 56..64 remain zeroed (reserved: [u8; 8])
-
-    let total_len = arm64_offset
-        .checked_add(arm64_size)
-        .unwrap_or_else(|| die("FATK total size overflow"));
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(&x86_bytes);
-    if pad_len > 0 {
-        out.resize(arm64_offset, 0);
-    }
-    out.extend_from_slice(&arm64_bytes);
-
-    fs::write(&out_file, &out)
-        .unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_file.display())));
+    let x86_off = read_u64_le(data, 8);
+    let x86_sz = read_u64_le(data, 16);
+    let arm_off = read_u64_le(data, 32);
+    let arm_sz = read_u64_le(data, 40);
     println!(
-        "[abanto-forge] Packed FATK polyglot kernel: {} | x86_64=@{x86_offset:#x}({x86_size}B,fnv64={x86_checksum:#018x}) aarch64=@{arm64_offset:#x}({arm64_size}B,fnv64={arm64_checksum:#018x}) total={}B",
-        out_file.display(),
-        out.len()
+        "[abanto-forge] OK {tag} polyglot {kind_label}: {} | x86_64=@{x86_off:#x}({x86_sz}B) aarch64=@{arm_off:#x}({arm_sz}B) total={}B",
+        path.display(),
+        data.len()
     );
 }
 
@@ -3509,48 +3619,11 @@ fn cmd_verify(args: &[String]) {
 
     let magic: [u8; 4] = [data[0], data[1], data[2], data[3]];
     if magic == MAGIC_FATK {
-        if data.len() < ABANTO_FAT_HEADER_SIZE {
-            die("FATK binary smaller than 64-byte AbantoFatHeader");
-        }
-        let fat_ver = read_u32_le(&data, 4);
-        if fat_ver != ABANTO_FAT_VERSION {
-            die(&format!("Unsupported FATK header version {fat_ver} (expected {ABANTO_FAT_VERSION})"));
-        }
-        for (label, off_pos, sz_pos, sum_pos) in [
-            ("x86_64", 8usize, 16usize, 24usize),
-            ("aarch64", 32usize, 40usize, 48usize),
-        ] {
-            let off_u64 = read_u64_le(&data, off_pos);
-            let sz_u64 = read_u64_le(&data, sz_pos);
-            let expected_sum = read_u64_le(&data, sum_pos);
-            if sz_u64 == 0 {
-                die(&format!("FATK {label} slice is empty"));
-            }
-            if off_u64 < ABANTO_FAT_HEADER_SIZE as u64 {
-                die(&format!("FATK {label} slice overlaps 64-byte header"));
-            }
-            let off = usize::try_from(off_u64).unwrap_or_else(|_| die(&format!("FATK {label} offset overflow")));
-            let sz = usize::try_from(sz_u64).unwrap_or_else(|_| die(&format!("FATK {label} size overflow")));
-            let end = off.checked_add(sz).unwrap_or_else(|| die(&format!("FATK {label} range overflow")));
-            if end > data.len() {
-                die(&format!("FATK {label} slice extends past EOF (end={end}, file={})", data.len()));
-            }
-            let actual_sum = fnv1a_64(&data[off..end]);
-            if actual_sum != expected_sum {
-                die(&format!(
-                    "FATK {label} FNV-1a checksum mismatch (header={expected_sum:#018x}, actual={actual_sum:#018x})"
-                ));
-            }
-        }
-        let x86_off = read_u64_le(&data, 8);
-        let x86_sz = read_u64_le(&data, 16);
-        let arm_off = read_u64_le(&data, 32);
-        let arm_sz = read_u64_le(&data, 40);
-        println!(
-            "[abanto-forge] OK FATK polyglot kernel: {} | x86_64=@{x86_off:#x}({x86_sz}B) aarch64=@{arm_off:#x}({arm_sz}B) total={}B",
-            path.display(),
-            data.len()
-        );
+        verify_fat_container("FATK", "kernel", path, &data);
+        return;
+    }
+    if magic == MAGIC_FATM {
+        verify_fat_container("FATM", "module", path, &data);
         return;
     }
 

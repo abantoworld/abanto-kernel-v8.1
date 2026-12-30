@@ -11,7 +11,7 @@
 //!   and volatile-zeroized after handoff via `wipe_adm_domain_pages()`.
 
 use crate::afs_v30::MAX_VFS_IO_BYTES;
-use abanto_abi::module_format::fnv1a_64;
+use abanto_abi::module_format::{fnv1a_64, AbantoFatModuleHeader};
 use abanto_abi::module_lifecycle::{
     AbantoWxTrailer, ABANTO_ARCH_AARCH64, ABANTO_ARCH_LEGACY_X64, ABANTO_ARCH_X86_64, ADM_MAGIC,
     ADM_VERSION,
@@ -90,6 +90,7 @@ pub enum AdmLoadError {
     TamperDetected(AdmPqcError),
     DomainBufferTooSmall,
     UnsupportedArch(u16),
+    InvalidFatContainer(&'static str),
 }
 
 impl AdmLoadError {
@@ -119,6 +120,7 @@ impl AdmLoadError {
             Self::TamperDetected(_) => "ADM8 v2 PQC envelope validation failed",
             Self::DomainBufferTooSmall => "ADM8 payload exceeds isolated Ring-3 domain pages",
             Self::UnsupportedArch(_) => "ADM8 driver target_arch does not match host CPU architecture",
+            Self::InvalidFatContainer(msg) => msg,
         }
     }
 }
@@ -126,6 +128,8 @@ impl AdmLoadError {
 /// Validates an `.adm` package strictly without writing anything to VFS or disk.
 /// Rejects both unsigned legacy `ADM8` v1 binaries and any tampered `ADM8` v2 binary.
 pub fn validate_adm_package(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
+    let raw = AbantoFatModuleHeader::resolve_slice(raw)
+        .map_err(AdmLoadError::InvalidFatContainer)?;
     if !is_adm_pqc_signed(raw) {
         return Err(AdmLoadError::UnsignedDriver);
     }
@@ -159,6 +163,10 @@ pub fn load_and_verify_adm_into_domain(
     raw: &[u8],
     domain_pages: &mut [u8],
 ) -> Result<LoadedAdmInfo, AdmLoadError> {
+    let raw = AbantoFatModuleHeader::resolve_slice(raw).map_err(|msg| {
+        zeroize_bytes(domain_pages);
+        AdmLoadError::InvalidFatContainer(msg)
+    })?;
     if !is_adm_pqc_signed(raw) {
         zeroize_bytes(domain_pages);
         return Err(AdmLoadError::UnsignedDriver);

@@ -5,6 +5,41 @@ use crate::{ABANTO_ABI_MAGIC, ABANTO_ABI_MAJOR, ABANTO_ABI_MINOR};
 
 pub const MAX_HANDOFF_CAPS: usize = 16;
 
+/// Magic signature (`"ABANTOHO"`) identifying the architecture-neutral firmware handoff block
+/// populated by `BOOTX64.EFI` and `BOOTAA64.EFI` and passed directly to `abanto-kernel.akb`.
+pub const ABANTO_HANDOFF_MAGIC: u64 = 0x4142_414E_544F_484F;
+pub const ABANTO_HANDOFF_VERSION: u32 = 1;
+
+/// Architecture-neutral boot handoff block populated by UEFI bootloaders and passed in
+/// `rdi` (`x86_64`) or `x0` (`aarch64`) when entering `abanto-kernel.akb`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AbantoHandoff {
+    pub magic: u64,
+    pub version: u32,
+    pub target_arch: u16,
+    pub _pad: u16,
+    pub hhdm_base: u64,
+    pub kernel_phys_base: u64,
+    pub kernel_virt_base: u64,
+    pub rsdp_phys: u64,
+    pub dtb_phys: u64,
+    pub fb_base_phys: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_pitch: u32,
+    pub fb_bpp: u32,
+    pub memmap_resp_va: u64,
+    pub module_resp_va: u64,
+}
+
+impl AbantoHandoff {
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        self.magic == ABANTO_HANDOFF_MAGIC && self.version == ABANTO_HANDOFF_VERSION
+    }
+}
+
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ProcessRole {

@@ -10,7 +10,7 @@
 //! - Legacy unencrypted `AEP8` v1 packages remain supported via FNV-1a verification.
 
 use crate::afs_v30::{FsClient, MAX_VFS_IO_BYTES};
-use abanto_abi::module_format::fnv1a_64;
+use abanto_abi::module_format::{fnv1a_64, AbantoFatModuleHeader};
 use abanto_abi::module_lifecycle::{
     AbantoLargeImageDescriptor, AbantoUri, AbantoWxTrailer, AepAppHeader, ABANTO_ARCH_AARCH64,
     ABANTO_ARCH_LEGACY_X64, ABANTO_ARCH_X86_64, ABANTO_LARGE_TRAILER_MAGIC,
@@ -316,6 +316,8 @@ pub fn stream_aep_from_vfs(
 /// Used during `apm install` and `apm update` so only authentic, still-encrypted
 /// `.aep` binaries are accepted into `abanto://apps/`.
 pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
+    let raw = AbantoFatModuleHeader::resolve_slice(raw)
+        .map_err(|_| AepLoadError::InvalidHeader)?;
     if is_aep_pqc_encrypted(raw) {
         let (hdr, env) = verify_aep_pqc_seal(raw).map_err(AepLoadError::TamperDetected)?;
         let (text_pages, rodata_pages) = decode_wx_from_env_flags(env.envelope_flags);
@@ -380,6 +382,10 @@ pub fn load_and_decrypt_aep_into_domain(
     raw: &[u8],
     domain_pages: &mut [u8],
 ) -> Result<LoadedAepInfo, AepLoadError> {
+    let raw = AbantoFatModuleHeader::resolve_slice(raw).map_err(|_| {
+        zeroize_bytes(domain_pages);
+        AepLoadError::InvalidHeader
+    })?;
     if is_aep_pqc_encrypted(raw) {
         let (hdr, pt_len) =
             decrypt_aep_pqc_in_place(raw, domain_pages).map_err(|e| {

@@ -88,3 +88,21 @@ pub fn on_irq() {
         core::ptr::write_volatile((base + UART_ICR as u64) as *mut u32, 1 << 4);
     }
 }
+
+pub struct SerialWriter;
+
+impl core::fmt::Write for SerialWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[macro_export]
+macro_rules! kprintln {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write;
+        let _ = core::writeln!($crate::arch::serial::SerialWriter, $($arg)*);
+    }};
+}

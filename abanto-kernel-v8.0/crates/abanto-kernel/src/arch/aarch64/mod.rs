@@ -5,6 +5,7 @@
 //! `TTBR0_EL1`/`TTBR1_EL1`/`MAIR_EL1`/`TCR_EL1` paging, and PSCI `CPU_ON` SMP.
 
 pub mod cpu;
+pub mod dtb;
 pub mod gic;
 pub mod paging;
 pub mod pl011;
