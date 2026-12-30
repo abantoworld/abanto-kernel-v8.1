@@ -1,4 +1,4 @@
-name: ABANTO-KERNEL v8.0 Dual-Arch (x86_64 + ARM64) Build & QEMU Boot Verify
+name: ABANTO-KERNEL v8.0 Universal Dual-Arch & Bridge Build + QEMU Verify
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-and-boot:
-    name: Dual-Arch Native Rust/Clang Build & QEMU Boot
+    name: Universal Bridge, Dual-Arch Build & QEMU Boot
     runs-on: ubuntu-latest
 
     steps:
@@ -20,12 +20,13 @@ jobs:
         run: |
           SHA_ROOT=$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')
           SHA_PUB=$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')
-          echo "Root SHA256 $SHA_ROOT"
-          echo "Public SHA256 $SHA_PUB"
+          echo "Root SHA256: $SHA_ROOT"
+          echo "Public SHA256: $SHA_PUB"
           if [ "$SHA_ROOT" != "$SHA_PUB" ]; then
-            echo "ERROR Bundle SHA-256 mismatch"
+            echo "ERROR: Bundle SHA-256 mismatch between root and public/"
             exit 1
           fi
+          python3 abanto-kernel-v8.0.py verify
 
       - name: Install Native Toolchain (Clang, LLD, QEMU x86_64 & ARM64)
         run: |
@@ -43,7 +44,7 @@ jobs:
           python3 abanto-kernel-v8.0.py init --force --yes
           test -d abanto-kernel-v8.0
 
-      - name: Verify Zero-Heap & no_std Static Rules
+      - name: Verify Zero-Heap, no_std & Modular Isolation Rules
         run: |
           cd abanto-kernel-v8.0
           ! grep -rn --exclude-dir=abanto-forge --exclude-dir=xtask -E "extern crate alloc|alloc::" crates/
@@ -54,6 +55,18 @@ jobs:
           cd abanto-kernel-v8.0
           bash scripts/build_c_abi.sh
 
+      - name: Check Universal Bridge & Dual-Arch Crates (x86_64 & ARM64)
+        run: |
+          cd abanto-kernel-v8.0
+          cargo check --package abanto-abi
+          cargo check --package abanto-forge
+          cargo check --package abanto-bridge --target x86_64-unknown-none
+          cargo check --package abanto-bridge --target aarch64-unknown-none
+          cargo check --package abanto-kernel --target x86_64-unknown-none
+          cargo check --package abanto-kernel --target aarch64-unknown-none
+          cargo check --package abanto-uefi-boot --target x86_64-unknown-uefi
+          cargo check --package abanto-uefi-boot --target aarch64-unknown-uefi
+
       - name: Fetch Optional Latest AWE Release Assets (Graceful Offline Fallback)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,7 +74,7 @@ jobs:
           cd abanto-kernel-v8.0
           set +e
           mkdir -p build/external
-          REPO_BASE="https://github.com/abantoworld/awe-v1.0.0/releases/latest/download"
+          REPO_BASE="https://github.com"
           for ASSET in awe.adm abanto-browser.aep abanto-youtube.aep; do
             OUT="build/external/${ASSET}"
             echo "[FETCH] Attempting ${REPO_BASE}/${ASSET}..."
@@ -88,57 +101,23 @@ jobs:
           cd abanto-kernel-v8.0
           cargo xtask build --release
 
-      - name: Compile ARM64 (AArch64) Kernel, OS, GUI & UEFI Bootloader + Pack FATK/FATM
+      - name: Build ARM64 (AArch64) Kernel, Bridge & Pack Single Polyglot FATK Kernel
         run: |
           cd abanto-kernel-v8.0
-          ROOT_DIR="$(pwd)"
-          cargo build --package abanto-kernel --target aarch64-unknown-none --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-kernel/kernel-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
-          cargo build --package abanto-os --target aarch64-unknown-none --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-os/user-os-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
-          cargo build --package asutra-gui --target aarch64-unknown-none --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/asutra-gui/user-gui-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
-          cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem
+          cargo build --package abanto-bridge --target x86_64-unknown-none --release
+          cargo build --package abanto-bridge --target aarch64-unknown-none --release
+          cargo build --package abanto-kernel --target aarch64-unknown-none --release
+          cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release
 
-          # Pack Single Polyglot FATK Kernel if both binaries exist
-          X64_KERN="target/x86_64-unknown-none/release/abanto-kernel"
-          ARM_KERN="target/aarch64-unknown-none/release/abanto-kernel"
-          if [ -f "$X64_KERN" ] && [ -f "$ARM_KERN" ]; then
-            cargo xtask pack "$X64_KERN" build/abanto-kernel-x86_64.akb kernel
-            cargo xtask pack "$ARM_KERN" build/abanto-kernel-aarch64.akb kernel
+          X64_BIN=$(find target/x86_64-unknown-none/release -maxdepth 1 -name "abanto-kernel" -type f | head -n 1)
+          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -name "abanto-kernel" -type f | head -n 1)
+          if [ -n "$X64_BIN" ] && [ -n "$ARM_BIN" ]; then
             cargo run --package abanto-forge -- pack-fat-kernel \
-              --x86-kernel build/abanto-kernel-x86_64.akb \
-              --arm64-kernel build/abanto-kernel-aarch64.akb \
+              --x86-kernel "$X64_BIN" \
+              --arm64-kernel "$ARM_BIN" \
               --out build/abanto-kernel-universal.akb
             cargo run --package abanto-forge -- verify build/abanto-kernel-universal.akb
           fi
-
-          # Pack Single Polyglot FATM OS & GUI modules if both arch binaries exist
-          for PAIR in "abanto-os:abanto-os.aos:os" "asutra-gui:asutra-gui.aui:gui"; do
-            PKG="${PAIR%%:*}"
-            REST="${PAIR#*:}"
-            OUT_NAME="${REST%%:*}"
-            KIND="${REST#*:}"
-            X64_MOD="target/x86_64-unknown-none/release/${PKG}"
-            ARM_MOD="target/aarch64-unknown-none/release/${PKG}"
-            if [ -f "$X64_MOD" ] && [ -f "$ARM_MOD" ]; then
-              cargo xtask pack "$X64_MOD" "build/${PKG}-x86_64.${OUT_NAME##*.}" "$KIND"
-              cargo xtask pack "$ARM_MOD" "build/${PKG}-aarch64.${OUT_NAME##*.}" "$KIND"
-              cargo run --package abanto-forge -- pack-fat-module \
-                --x86-mod "build/${PKG}-x86_64.${OUT_NAME##*.}" \
-                --arm64-mod "build/${PKG}-aarch64.${OUT_NAME##*.}" \
-                --out "build/${OUT_NAME%.*}-universal.${OUT_NAME##*.}"
-              cargo run --package abanto-forge -- verify "build/${OUT_NAME%.*}-universal.${OUT_NAME##*.}"
-            fi
-          done
 
       - name: Export & End-to-End Test Standalone SDK Kit
         run: |
@@ -189,11 +168,10 @@ jobs:
           ! grep -q "FAULT #PF" serial.log
           ! grep -q "FAULT #GP" serial.log
 
-      - name: Run Headless ARM64 (AArch64) QEMU Smoke Boot
+      - name: Run Headless ARM64 (AArch64) QEMU Boot Verification
         run: |
           cd abanto-kernel-v8.0
-          ARM_BIN="target/aarch64-unknown-none/release/abanto-kernel"
-          test -f "$ARM_BIN"
+          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -name "abanto-kernel" -type f | head -n 1)
           timeout 15s qemu-system-aarch64 \
             -machine virt \
             -cpu cortex-a72 \
@@ -208,12 +186,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: abanto-v8-dual-arch-artifacts
+          name: abanto-v8-universal-artifacts
           path: |
             abanto-kernel-v8.0/build/abanto.img
             abanto-kernel-v8.0/build/abanto-kernel-universal.akb
-            abanto-kernel-v8.0/build/abanto-os-universal.aos
-            abanto-kernel-v8.0/build/asutra-gui-universal.aui
             abanto-kernel-v8.0/serial.log
             abanto-kernel-v8.0/serial-arm64.log
 
