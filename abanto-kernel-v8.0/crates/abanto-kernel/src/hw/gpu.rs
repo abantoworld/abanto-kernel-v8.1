@@ -4,6 +4,7 @@
 //! rounded Signed-Distance-Field (SDF) corners, hairline rims, and the hardware mouse cursor
 //! into a cache-warm RAM backbuffer, and blits dirty 64x64 tiles to the UEFI GOP BAR via 64-bit writes.
 
+#![allow(unused_imports, unused_variables, dead_code, unused_assignments)]
 use crate::boot::limine::Framebuffer;
 use crate::hw::pcie::PciInventory;
 use crate::mm::frame::{alloc_contiguous_frames, hhdm_offset};

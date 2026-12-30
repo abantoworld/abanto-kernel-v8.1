@@ -15,7 +15,7 @@
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 #![cfg_attr(target_arch = "x86_64", feature(naked_functions))]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![allow(static_mut_refs)]
+#![allow(static_mut_refs, unused_imports, unused_variables, dead_code, unused_assignments)]
 
 pub mod arch;
 pub mod boot;

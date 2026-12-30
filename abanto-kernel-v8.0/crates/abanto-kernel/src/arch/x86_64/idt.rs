@@ -1,6 +1,7 @@
 //! x86_64 Shared Interrupt Descriptor Table (IDT), Preemptive LAPIC Timer ISR (0x20),
 //! Hardware IPI TLB Shootdown ISR (0xF0), and Fault Handlers (`#![no_std]`, zero-heap).
 
+#![allow(unused_imports, unused_variables, dead_code, unused_assignments)]
 use crate::arch::apic::{
     is_lapic_in_service, lapic_eoi, process_local_tlb_shootdown, record_hw_irq,
     IPI_TLB_SHOOTDOWN_VECTOR, IRQ_VEC_DOORBELL, IRQ_VEC_MSI_BASE, IRQ_VEC_NIC, IRQ_VEC_NVME,

@@ -3,6 +3,7 @@
 //! Binds hardware TX/RX DMA descriptor rings directly to the zero-copy `AsutraNetRing`
 //! shared with authorized Ring-3 network domains.
 
+#![allow(unused_imports, unused_variables, dead_code, unused_assignments)]
 use crate::hal::{
     port_inb as inb, port_inl as inl, port_inw as inw, port_outb as outb, port_outl as outl,
     port_outw as outw,

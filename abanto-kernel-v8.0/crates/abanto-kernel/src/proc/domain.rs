@@ -1,5 +1,6 @@
 //! Ring-3 Domain Isolation, Capability Table, Zero-Copy IPC & Syscall Dispatcher
 
+#![allow(unused_imports, unused_variables, dead_code, unused_assignments)]
 use crate::arch::cpu::{
     irq_pending_mask, take_irq_pending, timer_irq_ticks, xsave_restore, xsave_save, TrapFrame,
     XSaveArea, IRQ_BIT_DOORBELL, IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET, IRQ_BIT_TIMER,

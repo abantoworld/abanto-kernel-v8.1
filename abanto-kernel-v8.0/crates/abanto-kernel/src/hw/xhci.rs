@@ -240,6 +240,7 @@ impl XhciController {
         // 1. BIOS-to-OS Ownership Handoff via xECP USBLEGSUP
         ctrl.perform_bios_handoff(hcc1);
 
+        let hhdm = hhdm_offset();
         unsafe {
             // 2. Halt controller (USBCMD.RS = 0)
             let cmd = ctrl.op_read32(0x00) & !1;

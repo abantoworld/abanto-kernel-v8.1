@@ -515,6 +515,7 @@ impl NvmeController {
             }
         }
 
+        let hhdm = hhdm_offset();
         // 1. Identify Controller (CNS = 1)
         let id_frame = alloc_frame().ok_or("No frame for Identify")?;
         let mut id_cmd = NvmeSqEntry::ZERO;

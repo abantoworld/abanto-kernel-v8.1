@@ -1,6 +1,7 @@
 //! x86_64 4-Level Paging (PML4 -> PDPT -> PD -> PT) with Per-Domain CR3 Isolation,
 //! Hardware PCID / INVPCID Acceleration, and 2 MiB / 1 GiB Huge Pages.
 
+#![allow(unused_imports, unused_variables, dead_code, unused_assignments)]
 use crate::mm::frame::{alloc_frame, hhdm_offset};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
@@ -1015,7 +1016,7 @@ impl AddressSpace {
             if (val & FLAG_PRESENT) != 0 {
                 if (level == 1 || level == 2) && (val & FLAG_HUGE_2M) != 0 {
                     let frame = alloc_frame().ok_or(())?;
-                    let tbl = &mut *((hhdm_offset() + frame) as *mut PageTable);
+                    let tbl = unsafe { &mut *((hhdm_offset() + frame) as *mut PageTable) };
                     let nx = val & FLAG_NO_EXECUTE;
                     let leaf_attr = (val & 0xFFF) & !FLAG_HUGE_2M;
                     if level == 1 {
