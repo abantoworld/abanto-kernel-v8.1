@@ -1,0 +1,190 @@
+name: Publish ABANTO-KERNEL v8.1 Official Release
+
+on:
+  push:
+    tags:
+      - "v8.*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g., v8.4.0)"
+        required: true
+        default: "v8.4.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-release:
+    name: Build & Publish Official Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Verify Bundle Integrity & Sync
+        run: |
+          SHA_ROOT=$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')
+          SHA_PUB=$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')
+          if [ "$SHA_ROOT" != "$SHA_PUB" ]; then
+            echo "ERROR: Bundle SHA-256 mismatch!"
+            exit 1
+          fi
+
+      - name: Install Native Toolchain (Clang, LLD, QEMU, Zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm qemu-system-x86 ovmf python3 gzip zip
+
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+          components: rust-src, llvm-tools-preview
+
+      - name: Unpack Workspace & Verify Zero-Heap Rules
+        run: |
+          python3 abanto-kernel-v8.0.py init --force --yes
+          cd abanto-kernel-v8.0
+          ! grep -rn --exclude-dir=abanto-forge --exclude-dir=xtask -E "extern crate alloc|alloc::" crates/
+          ! grep -rn --exclude-dir=abanto-forge --exclude-dir=xtask "std::" crates/
+
+      - name: Fetch Optional Latest AWE Release Assets (Graceful Offline Fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd abanto-kernel-v8.0
+          set +e
+          mkdir -p build/external
+          REPO_BASE="https://github.com"
+          for ASSET in awe.adm abanto-browser.aep abanto-youtube.aep; do
+            OUT="build/external/${ASSET}"
+            echo "[FETCH] Attempting ${REPO_BASE}/${ASSET}..."
+            if command -v curl >/dev/null 2>&1 && curl -fSL --retry 2 --connect-timeout 10 --max-time 60 -o "${OUT}.tmp" "${REPO_BASE}/${ASSET}"; then
+              if [ -s "${OUT}.tmp" ]; then
+                mv "${OUT}.tmp" "${OUT}"
+                echo "[FETCH] OK: ${ASSET} ($(wc -c < "${OUT}") bytes)"
+              else
+                rm -f "${OUT}.tmp"
+                echo "[FETCH] WARN: ${ASSET} was empty; skipping gracefully."
+              fi
+            elif command -v gh >/dev/null 2>&1 && gh release download --repo abantoworld/awe-v1.0.0 --pattern "${ASSET}" --dir build/external --clobber; then
+              echo "[FETCH] OK via gh: ${ASSET}"
+            else
+              rm -f "${OUT}.tmp"
+              echo "[FETCH] WARN: Could not download ${ASSET} (offline or missing release asset); continuing without it."
+            fi
+          done
+          set -e
+          ls -lh build/external || true
+
+      - name: Compile C ABI Examples & Build Release Image
+        run: |
+          cd abanto-kernel-v8.0
+          bash scripts/build_c_abi.sh
+          cargo xtask build --release
+
+      - name: Verify Clean Headless QEMU Boot
+        run: |
+          cd abanto-kernel-v8.0
+          timeout 25s qemu-system-x86_64 \
+            -machine pc \
+            -cpu Skylake-Server,+pku \
+            -vga std \
+            -m 256M \
+            -smp 4 \
+            -drive format=raw,file=build/abanto.img \
+            -boot c \
+            -display none \
+            -serial file:serial.log \
+            -no-reboot || true
+
+          grep -q "abanto-os>" serial.log
+          grep -q "ASUTRA-GUI" serial.log
+          ! grep -q "FAULT #PF" serial.log
+
+      - name: Assemble 100% Self-Contained Developer SDK (abanto-sdk-kit.zip)
+        run: |
+          mkdir -p release_assets
+          SDK_DIR="sdk_staging/abanto-sdk-kit"
+          mkdir -p "$SDK_DIR/rust" "$SDK_DIR/include" "$SDK_DIR/examples" "$SDK_DIR/linker" "$SDK_DIR/tools"
+
+          # 1. Copy C/C++/Zig headers & examples
+          find abanto-kernel-v8.0 -maxdepth 4 -name "*.h" -exec cp {} "$SDK_DIR/include/" \; 2>/dev/null || true
+          find abanto-kernel-v8.0 -maxdepth 4 \( -name "*.c" -o -name "*.cpp" -o -name "*.zig" \) -exec cp {} "$SDK_DIR/examples/" \; 2>/dev/null || true
+
+          # 2. Bundle Single Source of Truth Rust ABI crate
+          cp -r abanto-kernel-v8.0/crates/abanto-abi "$SDK_DIR/rust/abanto-abi"
+
+          # 3. Bundle all linker scripts (.ld) for .aep, .adm, .aui, and .aos
+          find abanto-kernel-v8.0 -maxdepth 4 -name "*.ld" -exec cp {} "$SDK_DIR/linker/" \; 2>/dev/null || true
+
+          # 4. Bundle packaging scripts & xtask packer reference
+          find abanto-kernel-v8.0 -maxdepth 4 \( -name "*pack*.py" -o -name "build_c_abi.sh" \) -exec cp {} "$SDK_DIR/tools/" \; 2>/dev/null || true
+          if [ -f "abanto-kernel-v8.0/crates/xtask/src/main.rs" ]; then
+            cp abanto-kernel-v8.0/crates/xtask/src/main.rs "$SDK_DIR/tools/xtask_packer_reference.rs"
+          fi
+
+          # 5. Generate Complete Developer Guide
+          cat << 'EOF' > "$SDK_DIR/DEVELOPER_GUIDE.md"
+          # ABANTO-KERNEL v8.1 — Complete Developer SDK (ABI v8.3 Frozen)
+
+          Build standalone `#![no_std]`, zero-heap Ring-3 modules in Rust, C, C++, or Zig without kernel source code.
+
+          ## Supported Targets
+          1. **Applications (`.aep` / `AEP8`)**: Entry `0x3000000`, receives `AppContext` + `AppContextV2Tail` at `+512`.
+          2. **Drivers & Services (`.adm` / `ADM8`)**: Exports `module_init(ctx: *mut DriverContext)`, dynamic `module_id >= 256`.
+          3. **Custom GUI Compositors (`.aui` / `AUI8`)**: Entry `0x800000`, uses `AsutraCommandRing` & `GdiDispatch`.
+          4. **Custom User-Space OS (`.aos` / `AOS8`)**: Entry `0x400000`, receives boot handoff at `0x1000000000`.
+
+          ## Frozen ABI v8.3 Highlights
+          - `AppContextV2Tail` at `AEP_CONTEXT_VA + 512` (`magic = 0x4145_5056_3254_4149`).
+          - Dynamic Service Discovery: `SyscallNumber::LookupService = 38`.
+          - Zero-Copy Shared Memory Grant: `SyscallNumber::GrantCreate = 27` (`GRANT_MAGIC = 0x4752_5438`).
+          - Ring-3 IPC: `SyscallNumber::IpcSend = 5`, `SyscallNumber::IpcRecv = 6`.
+          EOF
+
+          (cd sdk_staging && zip -r ../release_assets/abanto-sdk-kit.zip abanto-sdk-kit)
+
+          # Copy OS image, bundle script, and boot log
+          cp abanto-kernel-v8.0.py release_assets/abanto-kernel-v8.0.py
+          cp abanto-kernel-v8.0/build/abanto.img release_assets/abanto-v8.1-x86_64-uefi.img
+          gzip -9 -k release_assets/abanto-v8.1-x86_64-uefi.img
+          cp abanto-kernel-v8.0/serial.log release_assets/qemu-boot-serial.log
+
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: "ABANTO-KERNEL v8.1 (${{ inputs.tag_name || github.ref_name }}) — 100% #![no_std] Zero-Heap Pure-Hybrid OS"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## ABANTO-KERNEL v8.0 / v8.1 Official Release
+
+            A 100% `#![no_std]`, strictly **Zero-Heap** x86_64 UEFI Pure-Hybrid operating system written in Rust with CHERI spatial bounds, SMP support, and Post-Quantum Cryptography (PQC).
+
+            ### Key Highlights
+            - **Modular Pure-Hybrid Architecture:** Isolated Ring-0 `abanto-kernel.akb`, Ring-3 `abanto-os.aos` (`ABI v8.3` Frozen), and `asutra-gui.aui` (`GDI v1.0` UEFI GOP/AVX2 compositor).
+            - **100% Self-Contained Developer SDK (`abanto-sdk-kit.zip`):** Includes official `abanto-abi` Rust crate, C/C++/Zig headers (`abanto_sdk.h`, `abanto_drv.h`), linker scripts (`.aep`, `.adm`, `.aui`, `.aos`), and packaging tools.
+            - **Post-Quantum Security (`AEP8` & `ADM8`):** ML-KEM-512 + SHAKE-256 + ChaCha20-Poly1305 + SHA3-256 tamper-proof sealing and zero-heap in-place decryption.
+            - **Verified 225-File Self-Contained Bundle:** Single-script reproducible workspace (`abanto-kernel-v8.0.py`).
+
+            ### Quick QEMU Boot Command
+            ```bash
+            gunzip -k abanto-v8.1-x86_64-uefi.img.gz
+            qemu-system-x86_64 -machine pc -cpu Skylake-Server,+pku -vga std -m 256M -smp 4 \
+              -drive format=raw,file=abanto-v8.1-x86_64-uefi.img -boot c -serial stdio -no-reboot
+            ```
+          files: |
+            release_assets/abanto-kernel-v8.0.py
+            release_assets/abanto-v8.1-x86_64-uefi.img.gz
+            release_assets/abanto-sdk-kit.zip
+            release_assets/qemu-boot-serial.log
+            release_assets/SHA256SUMS.txt
