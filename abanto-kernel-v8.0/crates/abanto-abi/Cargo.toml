@@ -10,3 +10,6 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -9,8 +9,11 @@
 //! 6. Execute translated entry point with sandboxed linear memory + [`AbantoBridgeApi`].
 
 use crate::api::{default_bridge_api, install_default_bridge_api};
+#[cfg(target_arch = "aarch64")]
 use crate::emit_aarch64::emit_aarch64;
-use crate::emit_x86_64::{emit_x86_64, EmitError};
+#[cfg(target_arch = "x86_64")]
+use crate::emit_x86_64::emit_x86_64;
+use crate::emit_x86_64::EmitError;
 use crate::uir::{parse_uir, UirModule, UirParseError};
 use crate::verifier::{verify_uir, VerifyError};
 use abanto_abi::bridge::{

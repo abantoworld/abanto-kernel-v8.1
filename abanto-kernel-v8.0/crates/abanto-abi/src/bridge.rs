@@ -17,7 +17,7 @@ pub const ABANTO_BRIDGE_VERSION: u32 = 1;
 
 /// Canonical lower-half Ring-3 / EL0 virtual address where `abanto-kernel` maps the
 /// host-native `abanto-bridge` runtime loader stub for universal (`0xFFFF`) modules.
-pub const ABANTO_BRIDGE_BASE_VA: u64 = 0x0000_0070_0000_0000;
+pub const ABANTO_BRIDGE_BASE_VA: u64 = 0x0000_0000_0700_0000;
 
 /// Maximum virtual size mapped for the host-native `abanto-bridge` runtime stub (256 KiB).
 pub const ABANTO_BRIDGE_MAX_BYTES: usize = 256 * 1024;

@@ -727,7 +727,10 @@ pub fn sys_exit(code: u64) -> ! {
     unsafe {
         let _ = syscall3(SyscallNumber::ExitDomain, code, 0, 0);
         loop {
+            #[cfg(target_arch = "x86_64")]
             core::arch::asm!("pause", options(nomem, nostack));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("wfe", options(nomem, nostack));
         }
     }
     #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]

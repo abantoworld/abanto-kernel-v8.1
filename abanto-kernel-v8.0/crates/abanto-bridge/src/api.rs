@@ -9,12 +9,15 @@ use abanto_abi::bridge::{
     register_bridge_api, AbantoBridgeApi, ABANTO_BRIDGE_MAGIC, ABANTO_BRIDGE_VERSION,
 };
 use abanto_abi::grant::{GrantCreateRequest, GRANT_PERM_READ};
-use abanto_abi::module_lifecycle::{
-    ABANTO_ARCH_AARCH64, ABANTO_ARCH_UNIVERSAL, ABANTO_ARCH_X86_64,
-};
-use abanto_abi::syscall::{
-    sys_grant_create, sys_mmap, sys_munmap, syscall4_raw, SyscallNumber,
-};
+#[cfg(target_arch = "aarch64")]
+use abanto_abi::module_lifecycle::ABANTO_ARCH_AARCH64;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use abanto_abi::module_lifecycle::ABANTO_ARCH_UNIVERSAL;
+#[cfg(target_arch = "x86_64")]
+use abanto_abi::module_lifecycle::ABANTO_ARCH_X86_64;
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
+use abanto_abi::syscall::syscall4_raw;
+use abanto_abi::syscall::{sys_grant_create, sys_mmap, sys_munmap, SyscallNumber};
 
 #[inline]
 const fn host_arch_id() -> u16 {

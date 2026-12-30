@@ -1,6 +1,6 @@
 OUTPUT_FORMAT(elf64-littleaarch64)
 OUTPUT_ARCH(aarch64)
-ENTRY(_bridge_entry)
+ENTRY(_start)
 
 PHDRS
 {
@@ -11,10 +11,11 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x0000007000000000;
+    . = 0x0000000007000000;
 
     .text ALIGN(0x1000) : {
-        *(.text._bridge_entry)
+        KEEP(*(.text._start))
+        KEEP(*(.text._bridge_entry))
         *(.text .text.*)
     } :text
 
