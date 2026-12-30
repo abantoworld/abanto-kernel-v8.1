@@ -134,6 +134,20 @@ build_kernel() {
         pack "${ROOT_DIR}/target/${TARGET}/release/abanto-kernel" "${ESP_DIR}/boot/abanto-kernel.akb" kernel
 }
 
+build_bridge_stub() {
+    log "Building abanto-bridge-stub (x86_64) -> abanto-bridge-stub.bin..."
+    cargo build \
+        --manifest-path "${ROOT_DIR}/Cargo.toml" \
+        -p abanto-bridge \
+        --bin abanto-bridge-stub \
+        --target "${TARGET}" \
+        --release \
+        -Z build-std=core,compiler_builtins \
+        -Z build-std-features=compiler-builtins-mem \
+        --config "target.${TARGET}.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-bridge/bridge.ld\", \"-C\", \"relocation-model=static\"]"
+    cp "${ROOT_DIR}/target/${TARGET}/release/abanto-bridge-stub" "${ESP_DIR}/boot/abanto-bridge-stub.bin"
+}
+
 build_uefi_loader() {
     log "Building abanto-uefi-boot -> BOOTX64.EFI (AKB8 UEFI loader)..."
     cargo build \
@@ -188,6 +202,20 @@ build_kernel_arm64() {
         pack "${ROOT_DIR}/target/${TARGET_ARM64}/release/abanto-kernel" "${DIST_DIR}/abanto-kernel-aarch64.akb" kernel
 }
 
+build_bridge_stub_arm64() {
+    log "Building abanto-bridge-stub (aarch64) -> abanto-bridge-stub-aarch64.bin..."
+    cargo build \
+        --manifest-path "${ROOT_DIR}/Cargo.toml" \
+        -p abanto-bridge \
+        --bin abanto-bridge-stub \
+        --target "${TARGET_ARM64}" \
+        --release \
+        -Z build-std=core,compiler_builtins \
+        -Z build-std-features=compiler-builtins-mem \
+        --config "target.${TARGET_ARM64}.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-bridge/bridge-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
+    cp "${ROOT_DIR}/target/${TARGET_ARM64}/release/abanto-bridge-stub" "${DIST_DIR}/abanto-bridge-stub-aarch64.bin"
+}
+
 build_uefi_loader_arm64() {
     log "Building abanto-uefi-boot (aarch64) -> BOOTAA64.EFI (AKB8/FATK UEFI loader)..."
     cargo build \
@@ -222,6 +250,13 @@ pack_polyglot_fat_binaries() {
             --arm64-mod "${DIST_DIR}/asutra-gui-aarch64.aui" \
             --out "${ESP_DIR}/boot/asutra-gui.aui"
         cargo run --manifest-path "${ROOT_DIR}/Cargo.toml" -p abanto-forge -- verify "${ESP_DIR}/boot/asutra-gui.aui"
+    fi
+    if [ -f "${DIST_DIR}/abanto-bridge-stub-x86_64.bin" ] && [ -f "${DIST_DIR}/abanto-bridge-stub-aarch64.bin" ]; then
+        cargo run --manifest-path "${ROOT_DIR}/Cargo.toml" -p abanto-forge -- pack-fat-module \
+            --x86-mod "${DIST_DIR}/abanto-bridge-stub-x86_64.bin" \
+            --arm64-mod "${DIST_DIR}/abanto-bridge-stub-aarch64.bin" \
+            --out "${ESP_DIR}/boot/abanto-bridge-stub.bin"
+        cargo run --manifest-path "${ROOT_DIR}/Cargo.toml" -p abanto-forge -- verify "${ESP_DIR}/boot/abanto-bridge-stub.bin"
     fi
 }
 
@@ -340,17 +375,20 @@ if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "all" ]; then
     [ "$BUILD_OS" -eq 1 ] && build_os && cp "${ESP_DIR}/boot/abanto-os.aos" "${DIST_DIR}/abanto-os-x86_64.aos"
     [ "$BUILD_GUI" -eq 1 ] && build_gui && cp "${ESP_DIR}/boot/asutra-gui.aui" "${DIST_DIR}/asutra-gui-x86_64.aui"
     [ "$BUILD_KERNEL" -eq 1 ] && build_kernel && cp "${ESP_DIR}/boot/abanto-kernel.akb" "${DIST_DIR}/abanto-kernel-x86_64.akb"
+    build_bridge_stub && cp "${ESP_DIR}/boot/abanto-bridge-stub.bin" "${DIST_DIR}/abanto-bridge-stub-x86_64.bin"
 fi
 
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "all" ]; then
     [ "$BUILD_OS" -eq 1 ] && build_os_arm64
     [ "$BUILD_GUI" -eq 1 ] && build_gui_arm64
     [ "$BUILD_KERNEL" -eq 1 ] && build_kernel_arm64
+    build_bridge_stub_arm64
     build_uefi_loader_arm64
     if [ "$ARCH" = "aarch64" ]; then
         [ -f "${DIST_DIR}/abanto-os-aarch64.aos" ] && cp "${DIST_DIR}/abanto-os-aarch64.aos" "${ESP_DIR}/boot/abanto-os.aos"
         [ -f "${DIST_DIR}/asutra-gui-aarch64.aui" ] && cp "${DIST_DIR}/asutra-gui-aarch64.aui" "${ESP_DIR}/boot/asutra-gui.aui"
         [ -f "${DIST_DIR}/abanto-kernel-aarch64.akb" ] && cp "${DIST_DIR}/abanto-kernel-aarch64.akb" "${ESP_DIR}/boot/abanto-kernel.akb"
+        [ -f "${DIST_DIR}/abanto-bridge-stub-aarch64.bin" ] && cp "${DIST_DIR}/abanto-bridge-stub-aarch64.bin" "${ESP_DIR}/boot/abanto-bridge-stub.bin"
     fi
 fi
 
@@ -362,6 +400,7 @@ fi
 [ -f "${ESP_DIR}/boot/abanto-os.aos" ] || build_os
 [ -f "${ESP_DIR}/boot/asutra-gui.aui" ] || build_gui
 [ -f "${ESP_DIR}/boot/abanto-kernel.akb" ] || build_kernel
+[ -f "${ESP_DIR}/boot/abanto-bridge-stub.bin" ] || build_bridge_stub
 if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "all" ]; then
     [ -f "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI" ] || build_uefi_loader
 fi
@@ -406,6 +445,7 @@ else
     mcopy -i "${PART_IMG}" "${ESP_DIR}/limine.conf" ::/limine.conf
     mcopy -i "${PART_IMG}" "${ESP_DIR}/boot/limine.conf" ::/boot/limine.conf
     mcopy -i "${PART_IMG}" "${ESP_DIR}/boot/abanto-kernel.akb" ::/boot/abanto-kernel.akb
+    [ -f "${ESP_DIR}/boot/abanto-bridge-stub.bin" ] && mcopy -i "${PART_IMG}" "${ESP_DIR}/boot/abanto-bridge-stub.bin" ::/boot/abanto-bridge-stub.bin
     mcopy -i "${PART_IMG}" "${ESP_DIR}/boot/abanto-os.aos" ::/boot/abanto-os.aos
     mcopy -i "${PART_IMG}" "${ESP_DIR}/boot/asutra-gui.aui" ::/boot/asutra-gui.aui
     mcopy -i "${PART_IMG}" "${ESP_DIR}/samples/audio.adm" ::/samples/audio.adm

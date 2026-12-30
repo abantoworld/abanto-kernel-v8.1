@@ -315,7 +315,7 @@ fn ensure_mmio_mapped_pages(phys: u64, pages: usize) -> Option<u64> {
         return None;
     }
     let hhdm = hhdm_offset();
-    let kspace = AddressSpace::kernel_active();
+    let kspace = AddressSpace::kernel_for_vaddr(hhdm);
     for p in 0..pages {
         let p_addr = phys.saturating_add((p * PAGE_SIZE_4K) as u64);
         let v_addr = hhdm.saturating_add(p_addr);

@@ -159,6 +159,22 @@ pub fn config_write32(ecam_base: Option<u64>, bus: u8, dev: u8, func: u8, offset
     }
 }
 
+fn ensure_ecam_bus_mapped(base_phys: u64, bus: u8) {
+    let hhdm = hhdm_offset();
+    let kspace = crate::mm::paging::AddressSpace::kernel_for_vaddr(hhdm);
+    let bus_phys = base_phys.saturating_add(((bus as u64) & 0xFF) << 20);
+    let bus_va = hhdm.saturating_add(bus_phys);
+    if kspace.translate(bus_va).is_some() {
+        return;
+    }
+    let flags_4k = crate::mm::paging::FLAG_PRESENT
+        | crate::mm::paging::FLAG_WRITABLE
+        | crate::mm::paging::FLAG_CACHE_DISABLE
+        | crate::mm::paging::FLAG_NO_EXECUTE;
+    let flags_2m = flags_4k | crate::mm::paging::FLAG_HUGE_2M;
+    let _ = kspace.map_region_2m_or_4k(bus_va, bus_phys, 1024 * 1024, flags_4k, flags_2m);
+}
+
 pub fn scan_pcie_bus(acpi: Option<&AcpiDiscovery>) -> PciInventory {
     let mut inv = PciInventory::new();
 
@@ -171,6 +187,12 @@ pub fn scan_pcie_bus(acpi: Option<&AcpiDiscovery>) -> PciInventory {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    if let Some(dtb_ecam) = crate::arch::aarch64::dtb::discovered_pcie_ecam() {
+        scan_ecam_region(&dtb_ecam, &mut inv);
+        return inv;
+    }
+
     for bus in 0u8..=31 {
         scan_bus(None, 0, bus, &mut inv);
     }
@@ -180,6 +202,7 @@ pub fn scan_pcie_bus(acpi: Option<&AcpiDiscovery>) -> PciInventory {
 fn scan_ecam_region(region: &EcamRegion, inv: &mut PciInventory) {
     let max_bus = region.end_bus.min(region.start_bus.saturating_add(31));
     for bus in region.start_bus..=max_bus {
+        ensure_ecam_bus_mapped(region.base_phys, bus);
         scan_bus(Some(region.base_phys), region.segment, bus, inv);
     }
 }

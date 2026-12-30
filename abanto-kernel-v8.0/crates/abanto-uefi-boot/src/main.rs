@@ -766,6 +766,11 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     }
     let os_mod = read_esp_file(bs, root, utf16_lit(b"\\boot\\abanto-os.aos", &mut pbuf));
     let gui_mod = read_esp_file(bs, root, utf16_lit(b"\\boot\\asutra-gui.aui", &mut pbuf));
+    let bridge_stub_mod = read_esp_file(
+        bs,
+        root,
+        utf16_lit(b"\\boot\\abanto-bridge-stub.bin", &mut pbuf),
+    );
     let adm_v1_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\audio.adm", &mut pbuf));
     let adm_v2_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\audio_v2.adm", &mut pbuf));
     let aep_vid_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\videoplayer.aep", &mut pbuf));
@@ -1004,6 +1009,28 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     // Modules
     let mod_arr = pool.alloc_pages(1) as *mut *const LimineFile;
     let mut mod_cnt = 0usize;
+    if let Some((brg_p, brg_sz)) = bridge_stub_mod {
+        let p = pool.alloc_cstr(b"/boot/abanto-bridge-stub.bin");
+        let c = pool.alloc_cstr(b"role=abanto-bridge tier=2");
+        let f = pool.alloc_val(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + brg_p) as *const u8,
+            size: brg_sz,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
     if let Some((os_p, os_sz)) = os_mod {
         let p = pool.alloc_cstr(b"/boot/abanto-os.aos");
         let c = pool.alloc_cstr(b"role=abanto-os tier=3,5 ext=aos");

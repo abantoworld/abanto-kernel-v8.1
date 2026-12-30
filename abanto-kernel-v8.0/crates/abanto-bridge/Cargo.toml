@@ -9,5 +9,9 @@ authors.workspace = true
 name = "abanto_bridge"
 path = "src/lib.rs"
 
+[[bin]]
+name = "abanto-bridge-stub"
+path = "src/bin/stub.rs"
+
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }

@@ -93,8 +93,9 @@ pub extern "C" fn _start(handoff_ptr: *const AbantoHandoff) -> ! {
     let dtb_phys = handoff_opt.map(|h| h.dtb_phys).unwrap_or(0);
     let rsdp_phys = handoff_opt.map(|h| h.rsdp_phys).unwrap_or(0);
 
-    // Dynamically discover PL011 UART & GICv2/v3 MMIO bases via FDT/DTB or ACPI MADT/SPCR.
+    // Dynamically discover UART (PL011 / NS16550A), GICv2/v3, and PCIe ECAM via FDT/DTB or ACPI.
     let plat = arch::aarch64::dtb::discover_platform(dtb_phys, rsdp_phys, hhdm_offset);
+    arch::aarch64::pl011::set_uart_mode(plat.uart_is_ns16550, plat.uart_reg_shift);
     arch::aarch64::pl011::set_mmio_base(hhdm_offset.wrapping_add(plat.pl011_phys));
     if plat.gicr_phys != 0 {
         arch::aarch64::gic::configure_mmio_bases_v3(
@@ -119,13 +120,16 @@ pub extern "C" fn _start(handoff_ptr: *const AbantoHandoff) -> ! {
     kprintln!("  ABANTO-KERNEL v8.0 (abanto-kernel.akb · aarch64 UEFI)");
     kprintln!("============================================================");
     kprintln!(
-        "[DTB/ACPI] Source={:?} PL011={:#x} GICD={:#x} GICR={:#x} GICC={:#x} GICv{}",
+        "[DTB/ACPI] Source={:?} UART={}({:#x}, shift={}) GICD={:#x} GICR={:#x} GICC={:#x} GICv{} ECAM={:#x}",
         plat.source,
+        arch::aarch64::pl011::uart_mode_name(),
         plat.pl011_phys,
+        plat.uart_reg_shift,
         plat.gicd_phys,
         plat.gicr_phys,
         plat.gicc_phys,
-        plat.gic_version
+        plat.gic_version,
+        plat.pcie_ecam_phys
     );
 
     // Install 2048-byte aligned VBAR_EL1 exception vectors before enabling GIC/timer IRQs.
@@ -639,8 +643,38 @@ fn kernel_common_main(
     }
 
     if let Some(mod_resp) = mod_resp {
+        for module in mod_resp.modules() {
+            let cmdline = module.cmdline_bytes();
+            if cmdline.windows(18).any(|w| w == b"role=abanto-bridge") {
+                let raw = module.bytes();
+                let resolved =
+                    abanto_abi::module_format::AbantoFatModuleHeader::resolve_slice(raw)
+                        .unwrap_or(raw);
+                let stub_slice = if let Ok((_, payload)) =
+                    abanto_abi::module_format::AbantoModuleHeader::parse(resolved)
+                {
+                    payload
+                } else {
+                    resolved
+                };
+                unsafe {
+                    proc::abanto_bin::register_bridge_stub_image(
+                        stub_slice.as_ptr(),
+                        stub_slice.len(),
+                    );
+                }
+                kprintln!(
+                    "[BRIDGE] Registered host-native abanto-bridge stub ({}B)",
+                    stub_slice.len()
+                );
+            }
+        }
+
         for (idx, module) in mod_resp.modules().iter().enumerate() {
             let cmdline = module.cmdline_bytes();
+            if cmdline.windows(18).any(|w| w == b"role=abanto-bridge") {
+                continue;
+            }
             if cmdline.windows(16).any(|w| w == b"role=adm-catalog")
                 || cmdline.windows(16).any(|w| w == b"role=aep-catalog")
             {

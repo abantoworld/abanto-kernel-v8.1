@@ -10,6 +10,8 @@ pub const MAIR_VALUE: u64 = (0xFF << 0) | (0x04 << 8) | (0x44 << 16);
 
 pub const DESC_VALID: u64 = 1 << 0;
 pub const DESC_PAGE: u64 = 1 << 1;
+/// Level-0/1/2 table descriptor (`[1:0] = 0b11`) pointing to a next-level translation table.
+pub const DESC_TABLE: u64 = DESC_VALID | DESC_PAGE;
 pub const DESC_ATTR_NORMAL: u64 = 0 << 2;
 pub const DESC_ATTR_DEVICE: u64 = 1 << 2;
 pub const DESC_ATTR_NC: u64 = 2 << 2;
@@ -21,9 +23,11 @@ pub const DESC_SH_INNER: u64 = 0b11 << 8;
 pub const DESC_AF: u64 = 1 << 10;
 pub const DESC_PXN: u64 = 1 << 53;
 pub const DESC_UXN: u64 = 1 << 54;
+/// Software-defined bit [55] in ARMv8-A PTE/block descriptors marking borrowed grants/MMIO.
+pub const DESC_SW_BORROWED: u64 = 1 << 55;
 pub const TTBR_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
-/// Translates architecture-independent [`PageFlags`] into an AArch64 4 KiB page descriptor.
+/// Translates architecture-independent [`PageFlags`] into an AArch64 4 KiB page or 2M/1G block descriptor.
 pub fn translate_page_flags(flags: PageFlags) -> u64 {
     if !flags.contains(PageFlags::PRESENT) {
         return 0;
@@ -55,6 +59,9 @@ pub fn translate_page_flags(flags: PageFlags) -> u64 {
     } else {
         desc |= DESC_UXN;
     }
+    if flags.contains(PageFlags::BORROWED) {
+        desc |= DESC_SW_BORROWED;
+    }
     desc
 }
 
@@ -64,6 +71,16 @@ pub fn read_ttbr0() -> u64 {
     #[cfg(all(target_arch = "aarch64", not(kani)))]
     unsafe {
         core::arch::asm!("mrs {}, ttbr0_el1", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val & TTBR_ADDR_MASK
+}
+
+#[inline(always)]
+pub fn read_ttbr1() -> u64 {
+    let mut val: u64 = 0;
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    unsafe {
+        core::arch::asm!("mrs {}, ttbr1_el1", out(reg) val, options(nomem, nostack, preserves_flags));
     }
     val & TTBR_ADDR_MASK
 }

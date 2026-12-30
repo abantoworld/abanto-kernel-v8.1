@@ -174,7 +174,15 @@ pub fn invpcid_is_active() -> bool {
 
 #[inline(always)]
 pub fn page_1g_is_active() -> bool {
-    PAGE_1G_ENABLED.load(Ordering::Acquire)
+    #[cfg(target_arch = "aarch64")]
+    {
+        // ARMv8-A 4 KiB translation granule natively supports 1 GiB Level-1 blocks.
+        true
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        PAGE_1G_ENABLED.load(Ordering::Acquire)
+    }
 }
 
 /// Mirrors BSP's `CR4.PCIDE` and `IA32_PAT` Write-Combining state onto an AP core
@@ -444,6 +452,111 @@ pub fn flush_tlb_all() {
     }
 }
 
+/// Converts portable `FLAG_*` bitmasks passed by kernel callers into HAL [`PageFlags`].
+#[inline(always)]
+pub fn raw_flags_to_page_flags(flags: u64, force_2m: bool, force_1g: bool) -> crate::hal::PageFlags {
+    use crate::hal::PageFlags;
+    let mut pf = PageFlags::EMPTY;
+    if (flags & FLAG_PRESENT) != 0 {
+        pf = pf.union(PageFlags::PRESENT).union(PageFlags::READ);
+    }
+    if (flags & FLAG_WRITABLE) != 0 {
+        pf = pf.union(PageFlags::WRITE);
+    }
+    if (flags & FLAG_USER) != 0 {
+        pf = pf.union(PageFlags::USER);
+    }
+    if (flags & FLAG_NO_EXECUTE) == 0 {
+        pf = pf.union(PageFlags::EXEC);
+    }
+    if (flags & FLAG_CACHE_DISABLE) != 0 {
+        pf = pf.union(PageFlags::DEVICE);
+    }
+    if (flags & FLAG_WRITE_THROUGH) != 0 {
+        pf = pf.union(PageFlags::WRITE_THROUGH);
+    }
+    if force_1g {
+        pf = pf.union(PageFlags::HUGE_1G);
+        if (flags & FLAG_PAT_1G) != 0 {
+            pf = pf.union(PageFlags::WRITE_COMBINING);
+        }
+    } else if force_2m {
+        pf = pf.union(PageFlags::HUGE_2M);
+        if (flags & FLAG_PAT_2M) != 0 {
+            pf = pf.union(PageFlags::WRITE_COMBINING);
+        }
+    } else if (flags & FLAG_WRITE_COMBINING) != 0 {
+        pf = pf.union(PageFlags::WRITE_COMBINING);
+    }
+    if (flags & FLAG_BORROWED) != 0 {
+        pf = pf.union(PageFlags::BORROWED);
+    }
+    pf
+}
+
+/// Encodes architecture-independent `FLAG_*` bits into the active architecture's native
+/// PTE or block descriptor flags via [`crate::hal::MmuHal::translate_flags`].
+#[inline(always)]
+pub fn encode_leaf_flags(flags: u64, force_2m: bool, force_1g: bool) -> u64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let pf = raw_flags_to_page_flags(flags, force_2m, force_1g);
+        <crate::hal::ActiveHal as crate::hal::MmuHal>::translate_flags(pf)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let mut out = flags | FLAG_PRESENT;
+        if force_2m {
+            out |= FLAG_HUGE_2M;
+        }
+        if force_1g {
+            out |= FLAG_HUGE_1G;
+        }
+        out
+    }
+}
+
+#[inline(always)]
+fn entry_is_present(entry: u64) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (entry & crate::arch::aarch64::paging::DESC_VALID) != 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (entry & FLAG_PRESENT) != 0
+    }
+}
+
+#[inline(always)]
+fn entry_is_block(entry: u64) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Level 1 (1 GiB) and Level 2 (2 MiB) block descriptors have bits [1:0] == 0b01.
+        (entry & 0b11) == crate::arch::aarch64::paging::DESC_VALID
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (entry & FLAG_HUGE_2M) != 0
+    }
+}
+
+#[inline(always)]
+fn entry_should_free_leaf(entry: u64) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let is_valid = (entry & crate::arch::aarch64::paging::DESC_VALID) != 0;
+        let attr_idx = (entry >> 2) & 0x7;
+        let is_device = attr_idx == 1;
+        let is_borrowed = (entry & crate::arch::aarch64::paging::DESC_SW_BORROWED) != 0;
+        is_valid && !is_device && !is_borrowed
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (entry & FLAG_PRESENT) != 0 && (entry & (FLAG_CACHE_DISABLE | FLAG_BORROWED)) == 0
+    }
+}
+
 impl AddressSpace {
     pub fn kernel_active() -> Self {
         Self {
@@ -452,14 +565,55 @@ impl AddressSpace {
         }
     }
 
-    /// Creates a new Ring-3 isolated PML4 cloning only the kernel's upper-half mappings (256..512),
-    /// assigned a deterministic 12-bit PCID (`1..=4095`).
+    /// Selects the active kernel root translation table for `virt`:
+    /// on AArch64, higher-half addresses (`>= 0xFFFF_0000_0000_0000`) use `TTBR1_EL1`
+    /// while lower-half addresses use `TTBR0_EL1`; on `x86_64`, `CR3` covers both halves.
+    pub fn kernel_for_vaddr(virt: u64) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if virt >= 0xFFFF_0000_0000_0000 {
+                return Self {
+                    pml4_phys: crate::arch::aarch64::paging::read_ttbr1(),
+                    pcid: 0,
+                };
+            }
+        }
+        let _ = virt;
+        Self::kernel_active()
+    }
+
+    #[inline(always)]
+    fn is_active_root(&self) -> bool {
+        if self.pml4_phys == read_cr3() {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if self.pml4_phys == crate::arch::aarch64::paging::read_ttbr1() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Creates a new unprivileged isolated address space (`CR3` on x86_64 copying upper-half
+    /// kernel mappings `256..512`; `TTBR0_EL1` on AArch64 cleanly zeroed across `0..512` since
+    /// the kernel & HHDM reside permanently in `TTBR1_EL1`), tagged with an ASID/PCID.
     pub fn new_user_isolated() -> Option<Self> {
         let new_pml4_phys = alloc_frame()?;
-        let active_pml4_phys = read_cr3();
         let hhdm = hhdm_offset();
 
+        #[cfg(target_arch = "aarch64")]
         unsafe {
+            let dst = &mut *((hhdm + new_pml4_phys) as *mut PageTable);
+            for i in 0..512 {
+                dst.entries[i] = 0;
+            }
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let active_pml4_phys = read_cr3();
             let src = &*((hhdm + active_pml4_phys) as *const PageTable);
             let dst = &mut *((hhdm + new_pml4_phys) as *mut PageTable);
             for i in 0..256 {
@@ -469,13 +623,14 @@ impl AddressSpace {
                 dst.entries[i] = src.entries[i];
             }
         }
+
         Some(Self {
             pml4_phys: new_pml4_phys,
             pcid: alloc_pcid(),
         })
     }
 
-    /// Maps a 4 KiB virtual page to `phys` with specified x86_64 paging flags.
+    /// Maps a 4 KiB virtual page to `phys` with architecture-translated paging flags.
     pub fn map_4k(&self, virt: u64, phys: u64, flags: u64) -> Result<(), ()> {
         let hhdm = hhdm_offset();
         let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
@@ -488,6 +643,7 @@ impl AddressSpace {
         } else {
             FLAG_PRESENT | FLAG_WRITABLE
         };
+        let leaf_flags = encode_leaf_flags(flags | FLAG_PRESENT, false, false);
 
         unsafe {
             let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
@@ -502,9 +658,9 @@ impl AddressSpace {
             } else {
                 phys & ADDR_MASK
             };
-            pt.entries[pt_idx] = leaf_phys | flags | FLAG_PRESENT;
+            pt.entries[pt_idx] = leaf_phys | leaf_flags;
         }
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -512,7 +668,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Maps a 2 MiB huge page (`PDE_PS = 1 << 7`) after validating strict 2 MiB alignment.
+    /// Maps a 2 MiB huge page / ARM64 L2 block after validating strict 2 MiB alignment.
     pub fn map_2m(&self, virt: u64, phys: u64, flags: u64) -> Result<(), ()> {
         if !is_2m_aligned(virt) || !is_2m_aligned(phys) {
             return Err(());
@@ -528,34 +684,24 @@ impl AddressSpace {
             FLAG_PRESENT | FLAG_WRITABLE
         };
 
-        // Ensure bit 7 is always `FLAG_HUGE_2M` (`PDE_PS`). Remap 4K `FLAG_PAT` if caller passed it.
-        let mut eff_flags = flags | FLAG_HUGE_2M | FLAG_PRESENT;
-        if (flags & FLAG_CACHE_DISABLE) == 0 && (flags & FLAG_USER) != 0 {
-            let protected = crate::proc::enclave_protect_phys_page(phys & HUGE_2M_MASK);
-            unsafe {
-                let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
-                let pdpt_phys =
-                    Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
-                let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
-                let pd_phys =
-                    Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags)?;
-                let pd = &mut *((hhdm + pd_phys) as *mut PageTable);
-                pd.entries[pd_idx] = (protected & HUGE_2M_MASK) | eff_flags;
-            }
+        let leaf_flags = encode_leaf_flags(flags | FLAG_PRESENT, true, false);
+        let leaf_phys = if (flags & FLAG_CACHE_DISABLE) == 0 && (flags & FLAG_USER) != 0 {
+            crate::proc::enclave_protect_phys_page(phys & HUGE_2M_MASK)
         } else {
-            eff_flags |= FLAG_PRESENT;
-            unsafe {
-                let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
-                let pdpt_phys =
-                    Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
-                let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
-                let pd_phys =
-                    Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags)?;
-                let pd = &mut *((hhdm + pd_phys) as *mut PageTable);
-                pd.entries[pd_idx] = (phys & HUGE_2M_MASK) | eff_flags;
-            }
+            phys & HUGE_2M_MASK
+        };
+
+        unsafe {
+            let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
+            let pdpt_phys =
+                Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
+            let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
+            let pd_phys =
+                Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags)?;
+            let pd = &mut *((hhdm + pd_phys) as *mut PageTable);
+            pd.entries[pd_idx] = (leaf_phys & HUGE_2M_MASK) | leaf_flags;
         }
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -563,7 +709,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Maps a 1 GiB huge page (`PDPT_PS = 1 << 7`) after verifying CPUID `Page1GB` support
+    /// Maps a 1 GiB huge page / ARM64 L1 block after verifying hardware support
     /// and strict 1 GiB virtual/physical alignment.
     pub fn map_1g(&self, virt: u64, phys: u64, flags: u64) -> Result<(), ()> {
         if !page_1g_is_active() || !is_1g_aligned(virt) || !is_1g_aligned(phys) {
@@ -579,7 +725,7 @@ impl AddressSpace {
             FLAG_PRESENT | FLAG_WRITABLE
         };
 
-        let eff_flags = flags | FLAG_HUGE_1G | FLAG_PRESENT;
+        let leaf_flags = encode_leaf_flags(flags | FLAG_PRESENT, false, true);
         let leaf_phys = if (flags & FLAG_CACHE_DISABLE) == 0 && (flags & FLAG_USER) != 0 {
             crate::proc::enclave_protect_phys_page(phys & HUGE_1G_MASK)
         } else {
@@ -590,9 +736,9 @@ impl AddressSpace {
             let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
             let pdpt_phys = Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
             let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
-            pdpt.entries[pdpt_idx] = (leaf_phys & HUGE_1G_MASK) | eff_flags;
+            pdpt.entries[pdpt_idx] = (leaf_phys & HUGE_1G_MASK) | leaf_flags;
         }
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -612,29 +758,29 @@ impl AddressSpace {
         let old_phys = unsafe {
             let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
             let e4 = pml4.entries[pml4_idx];
-            if (e4 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e4) {
                 return None;
             }
             let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
+            if !entry_is_present(e3) || entry_is_block(e3) {
                 return None;
             }
             let pd = &*((hhdm + (e3 & ADDR_MASK)) as *const PageTable);
             let e2 = pd.entries[pd_idx];
-            if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE_2M) != 0 {
+            if !entry_is_present(e2) || entry_is_block(e2) {
                 return None;
             }
             let pt = &mut *((hhdm + (e2 & ADDR_MASK)) as *mut PageTable);
             let e1 = pt.entries[pt_idx];
-            if (e1 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e1) {
                 return None;
             }
             pt.entries[pt_idx] = 0;
             let sev_mask = crate::proc::enclave_sev_mask();
             (e1 & ADDR_MASK) & !sev_mask
         };
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -653,33 +799,35 @@ impl AddressSpace {
         let pd_idx = ((virt >> 21) & 0x1FF) as usize;
         let pt_idx = ((virt >> 12) & 0x1FF) as usize;
 
+        let leaf_flags = encode_leaf_flags(new_flags | FLAG_PRESENT, false, false);
+
         let phys = unsafe {
             let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
             let e4 = pml4.entries[pml4_idx];
-            if (e4 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e4) {
                 return None;
             }
             let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
+            if !entry_is_present(e3) || entry_is_block(e3) {
                 return None;
             }
             let pd = &*((hhdm + (e3 & ADDR_MASK)) as *const PageTable);
             let e2 = pd.entries[pd_idx];
-            if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE_2M) != 0 {
+            if !entry_is_present(e2) || entry_is_block(e2) {
                 return None;
             }
             let pt = &mut *((hhdm + (e2 & ADDR_MASK)) as *mut PageTable);
             let e1 = pt.entries[pt_idx];
-            if (e1 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e1) {
                 return None;
             }
             let frame_bits = e1 & ADDR_MASK;
-            pt.entries[pt_idx] = frame_bits | (new_flags & !ADDR_MASK) | FLAG_PRESENT;
+            pt.entries[pt_idx] = frame_bits | leaf_flags;
             let sev_mask = crate::proc::enclave_sev_mask();
             frame_bits & !sev_mask
         };
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -701,24 +849,24 @@ impl AddressSpace {
         let old_phys = unsafe {
             let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
             let e4 = pml4.entries[pml4_idx];
-            if (e4 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e4) {
                 return None;
             }
             let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
+            if !entry_is_present(e3) || entry_is_block(e3) {
                 return None;
             }
             let pd = &mut *((hhdm + (e3 & ADDR_MASK)) as *mut PageTable);
             let e2 = pd.entries[pd_idx];
-            if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE_2M) == 0 {
+            if !entry_is_present(e2) || !entry_is_block(e2) {
                 return None;
             }
             pd.entries[pd_idx] = 0;
             let sev_mask = crate::proc::enclave_sev_mask();
             (e2 & HUGE_2M_MASK) & !sev_mask
         };
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -739,19 +887,19 @@ impl AddressSpace {
         let old_phys = unsafe {
             let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
             let e4 = pml4.entries[pml4_idx];
-            if (e4 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e4) {
                 return None;
             }
             let pdpt = &mut *((hhdm + (e4 & ADDR_MASK)) as *mut PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) == 0 {
+            if !entry_is_present(e3) || !entry_is_block(e3) {
                 return None;
             }
             pdpt.entries[pdpt_idx] = 0;
             let sev_mask = crate::proc::enclave_sev_mask();
             (e3 & HUGE_1G_MASK) & !sev_mask
         };
-        if self.pml4_phys == read_cr3() {
+        if self.is_active_root() {
             invlpg(virt);
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
@@ -827,15 +975,28 @@ impl AddressSpace {
     }
 
     unsafe fn ensure_next_table(entry: &mut u64, flags: u64) -> Result<u64, ()> {
-        if (*entry & FLAG_PRESENT) != 0 {
-            if (flags & FLAG_USER) != 0 {
-                *entry |= FLAG_USER | FLAG_WRITABLE;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = flags;
+            if (*entry & crate::arch::aarch64::paging::DESC_VALID) != 0 {
+                return Ok(*entry & ADDR_MASK);
             }
-            return Ok(*entry & ADDR_MASK);
+            let frame = alloc_frame().ok_or(())?;
+            *entry = (frame & ADDR_MASK) | crate::arch::aarch64::paging::DESC_TABLE;
+            return Ok(frame);
         }
-        let frame = alloc_frame().ok_or(())?;
-        *entry = (frame & ADDR_MASK) | flags | FLAG_PRESENT;
-        Ok(frame)
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if (*entry & FLAG_PRESENT) != 0 {
+                if (flags & FLAG_USER) != 0 {
+                    *entry |= FLAG_USER | FLAG_WRITABLE;
+                }
+                return Ok(*entry & ADDR_MASK);
+            }
+            let frame = alloc_frame().ok_or(())?;
+            *entry = (frame & ADDR_MASK) | flags | FLAG_PRESENT;
+            Ok(frame)
+        }
     }
 
     /// Translates a virtual address inside this address space to its mapped physical address.
@@ -849,30 +1010,30 @@ impl AddressSpace {
         unsafe {
             let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
             let e4 = pml4.entries[pml4_idx];
-            if (e4 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e4) {
                 return None;
             }
             let pdpt = &*((hhdm + (e4 & ADDR_MASK)) as *const PageTable);
             let e3 = pdpt.entries[pdpt_idx];
-            if (e3 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e3) {
                 return None;
             }
-            if (e3 & FLAG_HUGE_1G) != 0 {
+            if entry_is_block(e3) {
                 let sev_mask = crate::proc::enclave_sev_mask();
                 return Some(((e3 & HUGE_1G_MASK) & !sev_mask) | (virt & HUGE_1G_OFFSET_MASK));
             }
             let pd = &*((hhdm + (e3 & ADDR_MASK)) as *const PageTable);
             let e2 = pd.entries[pd_idx];
-            if (e2 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e2) {
                 return None;
             }
-            if (e2 & FLAG_HUGE_2M) != 0 {
+            if entry_is_block(e2) {
                 let sev_mask = crate::proc::enclave_sev_mask();
                 return Some(((e2 & HUGE_2M_MASK) & !sev_mask) | (virt & HUGE_2M_OFFSET_MASK));
             }
             let pt = &*((hhdm + (e2 & ADDR_MASK)) as *const PageTable);
             let e1 = pt.entries[pt_idx];
-            if (e1 & FLAG_PRESENT) == 0 {
+            if !entry_is_present(e1) {
                 return None;
             }
             let sev_mask = crate::proc::enclave_sev_mask();
@@ -881,40 +1042,39 @@ impl AddressSpace {
     }
 
     /// Reclaims all non-MMIO, non-borrowed physical leaf frames, intermediate page tables,
-    /// and the PML4 frame itself for the lower canonical half (PML4 entries `0..256`).
+    /// and the user root table frame itself (`0..256` on x86_64; `0..512` in TTBR0 on AArch64).
     pub fn free_user_address_space(&self) {
         if self.pml4_phys == 0 {
             return;
         }
         let hhdm = hhdm_offset();
+        let top_limit = if cfg!(target_arch = "aarch64") { 512 } else { 256 };
         unsafe {
             let pml4 = &*((hhdm + self.pml4_phys) as *const PageTable);
-            for i4 in 0..256 {
+            for i4 in 0..top_limit {
                 let e4 = pml4.entries[i4];
-                if (e4 & FLAG_PRESENT) == 0 {
+                if !entry_is_present(e4) {
                     continue;
                 }
                 let pdpt_phys = e4 & ADDR_MASK;
                 let pdpt = &*((hhdm + pdpt_phys) as *const PageTable);
                 for i3 in 0..512 {
                     let e3 = pdpt.entries[i3];
-                    if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE_1G) != 0 {
+                    if !entry_is_present(e3) || entry_is_block(e3) {
                         continue;
                     }
                     let pd_phys = e3 & ADDR_MASK;
                     let pd = &*((hhdm + pd_phys) as *const PageTable);
                     for i2 in 0..512 {
                         let e2 = pd.entries[i2];
-                        if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE_2M) != 0 {
+                        if !entry_is_present(e2) || entry_is_block(e2) {
                             continue;
                         }
                         let pt_phys = e2 & ADDR_MASK;
                         let pt = &*((hhdm + pt_phys) as *const PageTable);
                         for i1 in 0..512 {
                             let e1 = pt.entries[i1];
-                            if (e1 & FLAG_PRESENT) != 0
-                                && (e1 & (FLAG_CACHE_DISABLE | FLAG_BORROWED)) == 0
-                            {
+                            if entry_should_free_leaf(e1) {
                                 let sev_mask = crate::proc::enclave_sev_mask();
                                 crate::mm::frame::free_frame((e1 & ADDR_MASK) & !sev_mask);
                             }
@@ -940,7 +1100,7 @@ pub fn map_gop_framebuffer_2m(fb_virt: u64, fb_phys: u64, fb_bytes: u64) -> Huge
     if fb_bytes == 0 || !is_2m_aligned(fb_virt) || !is_2m_aligned(fb_phys) {
         return HugeMapStats::default();
     }
-    let kspace = AddressSpace::kernel_active();
+    let kspace = AddressSpace::kernel_for_vaddr(fb_virt);
     let wc_4k = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | write_combining_flags();
     let wc_2m = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_HUGE_2M | write_combining_flags_2m();
     kspace
@@ -955,7 +1115,7 @@ pub fn map_hhdm_region_2m(phys_start: u64, byte_len: u64) -> HugeMapStats {
     }
     let hhdm = hhdm_offset();
     let virt_start = hhdm.saturating_add(phys_start);
-    let kspace = AddressSpace::kernel_active();
+    let kspace = AddressSpace::kernel_for_vaddr(virt_start);
     let flags_4k = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE;
     let flags_2m = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_HUGE_2M;
     kspace
@@ -971,7 +1131,7 @@ pub fn map_hhdm_region_1g(phys_start: u64, byte_len: u64) -> HugeMapStats {
     }
     let hhdm = hhdm_offset();
     let virt_start = hhdm.saturating_add(phys_start);
-    let kspace = AddressSpace::kernel_active();
+    let kspace = AddressSpace::kernel_for_vaddr(virt_start);
     let flags_4k = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE;
     let flags_2m = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_HUGE_2M;
     let flags_1g = FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_HUGE_1G;

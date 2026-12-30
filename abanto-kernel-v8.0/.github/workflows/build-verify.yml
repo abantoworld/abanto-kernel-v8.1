@@ -158,6 +158,14 @@ jobs:
         run: |
           set -euo pipefail
           ROOT_DIR="$(pwd)"
+          cargo build --package abanto-bridge --bin abanto-bridge-stub --target x86_64-unknown-none --release \
+            -Z build-std=core,compiler_builtins \
+            -Z build-std-features=compiler-builtins-mem \
+            --config "target.x86_64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-bridge/bridge.ld\", \"-C\", \"relocation-model=static\"]"
+          cargo build --package abanto-bridge --bin abanto-bridge-stub --target aarch64-unknown-none --release \
+            -Z build-std=core,compiler_builtins \
+            -Z build-std-features=compiler-builtins-mem \
+            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-bridge/bridge-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
           cargo build --package abanto-kernel --target aarch64-unknown-none --release \
             -Z build-std=core,compiler_builtins \
             -Z build-std-features=compiler-builtins-mem \
@@ -173,6 +181,16 @@ jobs:
           cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release \
             -Z build-std=core,compiler_builtins \
             -Z build-std-features=compiler-builtins-mem
+
+          X64_BRIDGE="target/x86_64-unknown-none/release/abanto-bridge-stub"
+          ARM_BRIDGE="target/aarch64-unknown-none/release/abanto-bridge-stub"
+          if [ -f "${X64_BRIDGE}" ] && [ -f "${ARM_BRIDGE}" ]; then
+            cargo run --package abanto-forge -- pack-fat-module \
+              --x86-mod "${X64_BRIDGE}" \
+              --arm64-mod "${ARM_BRIDGE}" \
+              --out build/abanto-bridge-stub.bin
+            cargo run --package abanto-forge -- verify build/abanto-bridge-stub.bin
+          fi
 
           X64_KERN="target/x86_64-unknown-none/release/abanto-kernel"
           ARM_KERN="target/aarch64-unknown-none/release/abanto-kernel"

@@ -10,6 +10,8 @@
 
 use super::gic::{QEMU_VIRT_GICC_PHYS, QEMU_VIRT_GICD_PHYS, QEMU_VIRT_GICR_PHYS};
 use super::pl011::QEMU_VIRT_PL011_PHYS;
+use crate::hw::acpi::EcamRegion;
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 pub const FDT_MAGIC: u32 = 0xD00D_FEED;
 
@@ -22,6 +24,10 @@ const FDT_END: u32 = 0x0000_0009;
 const MAX_DTB_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NODE_DEPTH: usize = 16;
 
+static DTB_ECAM_PHYS: AtomicU64 = AtomicU64::new(0);
+static DTB_ECAM_START_BUS: AtomicU8 = AtomicU8::new(0);
+static DTB_ECAM_END_BUS: AtomicU8 = AtomicU8::new(0);
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DiscoverySource {
     Dtb,
@@ -33,10 +39,16 @@ pub enum DiscoverySource {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Arm64PlatformBases {
     pub pl011_phys: u64,
+    pub uart_is_ns16550: bool,
+    pub uart_reg_shift: u8,
     pub gicd_phys: u64,
     pub gicr_phys: u64,
     pub gicc_phys: u64,
     pub gic_version: u8,
+    pub pcie_ecam_phys: u64,
+    pub pcie_ecam_size: u64,
+    pub pcie_start_bus: u8,
+    pub pcie_end_bus: u8,
     pub source: DiscoverySource,
 }
 
@@ -44,21 +56,45 @@ impl Arm64PlatformBases {
     pub const fn empty() -> Self {
         Self {
             pl011_phys: 0,
+            uart_is_ns16550: false,
+            uart_reg_shift: 0,
             gicd_phys: 0,
             gicr_phys: 0,
             gicc_phys: 0,
             gic_version: 0,
+            pcie_ecam_phys: 0,
+            pcie_ecam_size: 0,
+            pcie_start_bus: 0,
+            pcie_end_bus: 0,
             source: DiscoverySource::QemuVirtFallback,
         }
     }
+}
+
+/// Returns a dynamically discovered DTB `pci-host-ecam-generic` region, if present.
+pub fn discovered_pcie_ecam() -> Option<EcamRegion> {
+    let base_phys = DTB_ECAM_PHYS.load(Ordering::Acquire);
+    if base_phys == 0 {
+        return None;
+    }
+    let start_bus = DTB_ECAM_START_BUS.load(Ordering::Acquire);
+    let end_bus = DTB_ECAM_END_BUS.load(Ordering::Acquire).max(start_bus);
+    Some(EcamRegion {
+        base_phys,
+        segment: 0,
+        start_bus,
+        end_bus,
+    })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum NodeKind {
     Other,
     Pl011,
+    Ns16550Mmio,
     GicV2,
     GicV3,
+    PciHostEcam,
 }
 
 #[derive(Copy, Clone)]
@@ -67,8 +103,12 @@ struct NodeFrame {
     size_cells: u32,
     kind: NodeKind,
     reg_base0: u64,
+    reg_size0: u64,
     reg_base1: u64,
     reg_count: u8,
+    reg_shift: u8,
+    bus_start: u8,
+    bus_end: u8,
 }
 
 impl NodeFrame {
@@ -78,8 +118,12 @@ impl NodeFrame {
             size_cells: 2,
             kind: NodeKind::Other,
             reg_base0: 0,
+            reg_size0: 0,
             reg_base1: 0,
             reg_count: 0,
+            reg_shift: 0,
+            bus_start: 0,
+            bus_end: 31,
         }
     }
 }
@@ -156,18 +200,22 @@ fn read_cells(prop_val: &[u8], off: usize, cells: u32) -> Option<u64> {
     }
 }
 
-fn parse_reg_bases(prop_val: &[u8], addr_cells: u32, size_cells: u32) -> (u64, u64, u8) {
+fn parse_reg_bases_and_size(prop_val: &[u8], addr_cells: u32, size_cells: u32) -> (u64, u64, u64, u8) {
     let entry_cells = addr_cells.saturating_add(size_cells);
     let entry_bytes = match (entry_cells as usize).checked_mul(4) {
         Some(n) if n > 0 => n,
-        _ => return (0, 0, 0),
+        _ => return (0, 0, 0, 0),
     };
     let mut base0 = 0u64;
+    let mut size0 = 0u64;
     let mut base1 = 0u64;
     let mut count = 0u8;
     if prop_val.len() >= entry_bytes {
         if let Some(a0) = read_cells(prop_val, 0, addr_cells) {
             base0 = a0;
+            if let Some(sz_off) = (addr_cells as usize).checked_mul(4) {
+                size0 = read_cells(prop_val, sz_off, size_cells).unwrap_or(0);
+            }
             count = 1;
         }
     }
@@ -179,7 +227,7 @@ fn parse_reg_bases(prop_val: &[u8], addr_cells: u32, size_cells: u32) -> (u64, u
             }
         }
     }
-    (base0, base1, count)
+    (base0, size0, base1, count)
 }
 
 fn apply_node_to_bases(frame: &NodeFrame, out: &mut Arm64PlatformBases) {
@@ -187,6 +235,15 @@ fn apply_node_to_bases(frame: &NodeFrame, out: &mut Arm64PlatformBases) {
         NodeKind::Pl011 => {
             if out.pl011_phys == 0 && frame.reg_count >= 1 && frame.reg_base0 != 0 {
                 out.pl011_phys = frame.reg_base0;
+                out.uart_is_ns16550 = false;
+                out.uart_reg_shift = 0;
+            }
+        }
+        NodeKind::Ns16550Mmio => {
+            if out.pl011_phys == 0 && frame.reg_count >= 1 && frame.reg_base0 != 0 {
+                out.pl011_phys = frame.reg_base0;
+                out.uart_is_ns16550 = true;
+                out.uart_reg_shift = frame.reg_shift;
             }
         }
         NodeKind::GicV2 => {
@@ -209,6 +266,22 @@ fn apply_node_to_bases(frame: &NodeFrame, out: &mut Arm64PlatformBases) {
             }
             if frame.reg_base0 != 0 {
                 out.gic_version = 3;
+            }
+        }
+        NodeKind::PciHostEcam => {
+            if out.pcie_ecam_phys == 0 && frame.reg_count >= 1 && frame.reg_base0 != 0 {
+                out.pcie_ecam_phys = frame.reg_base0;
+                out.pcie_ecam_size = frame.reg_size0;
+                out.pcie_start_bus = frame.bus_start;
+                let max_end_from_size = if frame.reg_size0 >= (1 << 20) {
+                    let buses = (frame.reg_size0 >> 20).min(256) as u16;
+                    frame
+                        .bus_start
+                        .saturating_add(buses.saturating_sub(1) as u8)
+                } else {
+                    frame.bus_end
+                };
+                out.pcie_end_bus = frame.bus_end.min(max_end_from_size).max(frame.bus_start);
             }
         }
         NodeKind::Other => {}
@@ -267,8 +340,12 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                         size_cells: parent_sc,
                         kind: NodeKind::Other,
                         reg_base0: 0,
+                        reg_size0: 0,
                         reg_base1: 0,
                         reg_count: 0,
+                        reg_shift: 0,
+                        bus_start: 0,
+                        bus_end: 31,
                     };
                 }
                 depth += 1;
@@ -320,18 +397,37 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                 } else if prop_name == b"compatible" {
                     if compat_list_contains(val, b"arm,pl011") {
                         cur.kind = NodeKind::Pl011;
+                    } else if compat_list_contains(val, b"ns16550a")
+                        || compat_list_contains(val, b"ns16550")
+                        || compat_list_contains(val, b"snps,dw-apb-uart")
+                    {
+                        cur.kind = NodeKind::Ns16550Mmio;
                     } else if compat_list_contains(val, b"arm,gic-v3") {
                         cur.kind = NodeKind::GicV3;
                     } else if compat_list_contains(val, b"arm,cortex-a15-gic")
                         || compat_list_contains(val, b"arm,gic-400")
                     {
                         cur.kind = NodeKind::GicV2;
+                    } else if compat_list_contains(val, b"pci-host-ecam-generic") {
+                        cur.kind = NodeKind::PciHostEcam;
                     }
                 } else if prop_name == b"reg" {
-                    let (b0, b1, cnt) = parse_reg_bases(val, parent_ac, parent_sc);
+                    let (b0, s0, b1, cnt) = parse_reg_bases_and_size(val, parent_ac, parent_sc);
                     cur.reg_base0 = b0;
+                    cur.reg_size0 = s0;
                     cur.reg_base1 = b1;
                     cur.reg_count = cnt;
+                } else if prop_name == b"reg-shift" && val.len() >= 4 {
+                    if let Some(sh) = read_be_u32(val, 0) {
+                        cur.reg_shift = (sh as u8).min(4);
+                    }
+                } else if prop_name == b"bus-range" && val.len() >= 8 {
+                    if let (Some(bs), Some(be)) = (read_be_u32(val, 0), read_be_u32(val, 4)) {
+                        let start = bs.min(255) as u8;
+                        let end = be.min(255) as u8;
+                        cur.bus_start = start;
+                        cur.bus_end = end.max(start);
+                    }
                 }
             }
             FDT_NOP => {}
@@ -340,7 +436,12 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
         }
     }
 
-    if out.pl011_phys != 0 || out.gicd_phys != 0 || out.gicr_phys != 0 || out.gicc_phys != 0 {
+    if out.pl011_phys != 0
+        || out.gicd_phys != 0
+        || out.gicr_phys != 0
+        || out.gicc_phys != 0
+        || out.pcie_ecam_phys != 0
+    {
         out.source = DiscoverySource::Dtb;
         Some(out)
     } else {
@@ -348,7 +449,7 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
     }
 }
 
-/// Parses ACPI `MADT` (`APIC`) for GICv2/v3 MMIO bases and `SPCR` for PL011 UART base
+/// Parses ACPI `MADT` (`APIC`) for GICv2/v3 MMIO bases and `SPCR` for PL011/16550 UART base
 /// starting from an RSDP physical address mapped through `hhdm_offset`.
 pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm64PlatformBases> {
     if rsdp_phys == 0 {
@@ -452,12 +553,20 @@ pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm
                 m += rlen;
             }
         } else if sig == b"SPCR" && tbl.len() >= 52 {
-            // SPCR Base Address GAS starts at offset 40 (address_space_id=0 => System Memory MMIO).
+            // SPCR InterfaceType at byte 36 (0/1/5/18 = 16550 MMIO, 3/13/14 = PL011/SBSA).
+            let iface_type = tbl[36];
             let addr_space = tbl[40];
+            let access_size = tbl[43];
             if addr_space == 0 {
                 if let Some(uart_base) = read_le_u64(tbl, 44) {
                     if out.pl011_phys == 0 && uart_base != 0 {
                         out.pl011_phys = uart_base;
+                        out.uart_is_ns16550 = matches!(iface_type, 0 | 1 | 5 | 18);
+                        out.uart_reg_shift = if out.uart_is_ns16550 && access_size == 3 {
+                            2
+                        } else {
+                            0
+                        };
                     }
                 }
             }
@@ -473,8 +582,8 @@ pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm
     }
 }
 
-/// Discovers ARM64 PL011 and GICv2/v3 MMIO bases dynamically from DTB first,
-/// filling any missing fields from ACPI `MADT`/`SPCR`, and falling back to
+/// Discovers ARM64 UART, GICv2/v3, and `pci-host-ecam-generic` MMIO bases dynamically from
+/// DTB first, filling any missing fields from ACPI `MADT`/`SPCR`, and falling back to
 /// QEMU `virt` addresses only when neither firmware table provides a base.
 pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm64PlatformBases {
     let dtb_va = if dtb_phys != 0 {
@@ -497,6 +606,8 @@ pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm
         got_acpi = true;
         if out.pl011_phys == 0 {
             out.pl011_phys = a.pl011_phys;
+            out.uart_is_ns16550 = a.uart_is_ns16550;
+            out.uart_reg_shift = a.uart_reg_shift;
         }
         if out.gicd_phys == 0 {
             out.gicd_phys = a.gicd_phys;
@@ -522,6 +633,8 @@ pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm
     // Safe fallback to QEMU `virt` machine bases only if firmware tables omitted them.
     if out.pl011_phys == 0 {
         out.pl011_phys = QEMU_VIRT_PL011_PHYS;
+        out.uart_is_ns16550 = false;
+        out.uart_reg_shift = 0;
     }
     if out.gicd_phys == 0 {
         out.gicd_phys = QEMU_VIRT_GICD_PHYS;
@@ -531,6 +644,12 @@ pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm
     }
     if out.gicc_phys == 0 && out.gic_version != 3 {
         out.gicc_phys = QEMU_VIRT_GICC_PHYS;
+    }
+
+    if out.pcie_ecam_phys != 0 {
+        DTB_ECAM_START_BUS.store(out.pcie_start_bus, Ordering::Release);
+        DTB_ECAM_END_BUS.store(out.pcie_end_bus, Ordering::Release);
+        DTB_ECAM_PHYS.store(out.pcie_ecam_phys, Ordering::Release);
     }
     out
 }
