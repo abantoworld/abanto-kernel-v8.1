@@ -58,7 +58,7 @@ jobs:
           targets: x86_64-unknown-none, x86_64-unknown-uefi, aarch64-unknown-none, aarch64-unknown-uefi
           components: rust-src, llvm-tools-preview
 
-      - name: Extract workspace bundle and enforce zero alloc / std:: usage
+      - name: "Extract workspace bundle and enforce zero alloc / std:: usage"
         shell: bash
         run: |
           set -euo pipefail
