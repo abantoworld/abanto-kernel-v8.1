@@ -31,6 +31,7 @@ pub const ADM_MODULE_BASE_VA: u64 = 0x0000_0000_0200_0000;
 pub const ADM_RETURN_STUB_VA: u64 = 0x0000_0077_0000_0000;
 pub const ADM_CONTEXT_VA: u64 = 0x0000_0018_0000_0000;
 pub const ADM_MMIO_VA: u64 = 0x0000_0050_0000_0000;
+pub const ADM_PCI_CFG_VA: u64 = 0x0000_0051_0000_0000;
 pub const ADM_DMA_VA: u64 = 0x0000_0060_0000_0000;
 pub const ADM_VFS_REQ_VA: u64 = 0x0000_0062_0000_0000;
 pub const ADM_VFS_DATA_VA: u64 = 0x0000_0064_0000_0000;
@@ -1283,6 +1284,7 @@ pub struct DriverContext {
     pub gdi_cap: CapabilityToken,
     pub dynamic_bound_mask: u32,
     pub _v83_pad: u32,
+    pub pci_ecam_va: u64,
 }
 
 impl DriverContext {
@@ -1342,6 +1344,7 @@ impl DriverContext {
         gdi_cap: CapabilityToken::EMPTY,
         dynamic_bound_mask: 0,
         _v83_pad: 0,
+        pci_ecam_va: 0,
     };
 
     /// Registers a storage block device's sector read and write callbacks with the kernel.

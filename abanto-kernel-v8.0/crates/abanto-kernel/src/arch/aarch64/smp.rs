@@ -395,7 +395,85 @@ pub fn is_scheduler_ready() -> bool {
     SCHEDULER_READY.load(Ordering::Acquire)
 }
 
-/// Secondary core EL1 entry point invoked by PSCI `CPU_ON`.
+const AP_STACK_SIZE: usize = 16384;
+
+#[repr(C, align(16))]
+struct ApStack([u8; AP_STACK_SIZE]);
+
+static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; AP_STACK_SIZE]) }; MAX_CPUS];
+
+#[cfg(all(target_arch = "aarch64", not(kani)))]
+core::arch::global_asm!(
+    ".section .data",
+    ".balign 64",
+    ".global abanto_ap_boot_args",
+    "abanto_ap_boot_args:",
+    "    .quad 0", // +0:  ttbr0_el1
+    "    .quad 0", // +8:  ttbr1_el1
+    "    .quad 0", // +16: mair_el1
+    "    .quad 0", // +24: tcr_el1
+    "    .quad 0", // +32: entry_va
+    "    .quad 0", // +40: ap_stacks_va_base
+    ".section .text",
+    ".balign 16",
+    ".global arm64_ap_trampoline",
+    "arm64_ap_trampoline:",
+    "    msr daifset, #0xf",
+    "    mrs x9, CurrentEL",
+    "    and x9, x9, #0xC",
+    "    cmp x9, #8",
+    "    b.ne 1f",
+    "    mov x10, #(1 << 31)",
+    "    msr hcr_el2, x10",
+    "    mov x10, #3",
+    "    msr cnthctl_el2, x10",
+    "    msr cntvoff_el2, xzr",
+    "    mov x10, #0x3c5",
+    "    msr spsr_el2, x10",
+    "    adr x10, 1f",
+    "    msr elr_el2, x10",
+    "    eret",
+    "1:",
+    "    msr spsel, #1",
+    "    adrp x9, abanto_ap_boot_args",
+    "    add x9, x9, :lo12:abanto_ap_boot_args",
+    "    ldr x10, [x9, #0]",
+    "    ldr x11, [x9, #8]",
+    "    ldr x12, [x9, #16]",
+    "    ldr x13, [x9, #24]",
+    "    ldr x14, [x9, #32]",
+    "    ldr x15, [x9, #40]",
+    "    msr mair_el1, x12",
+    "    msr tcr_el1, x13",
+    "    msr ttbr0_el1, x10",
+    "    msr ttbr1_el1, x11",
+    "    dsb ish",
+    "    tlbi vmalle1",
+    "    dsb ish",
+    "    isb",
+    "    mrs x16, sctlr_el1",
+    "    orr x16, x16, #(1 << 0)",
+    "    orr x16, x16, #(1 << 2)",
+    "    orr x16, x16, #(1 << 12)",
+    "    bic x16, x16, #(1 << 19)",
+    "    msr sctlr_el1, x16",
+    "    isb",
+    "    and x17, x0, #63",
+    "    add x17, x17, #1",
+    "    lsl x17, x17, #14",
+    "    add x15, x15, x17",
+    "    and x15, x15, #~0xf",
+    "    mov sp, x15",
+    "    br x14",
+);
+
+#[cfg(all(target_arch = "aarch64", not(kani)))]
+extern "C" {
+    static mut abanto_ap_boot_args: [u64; 6];
+    fn arm64_ap_trampoline();
+}
+
+/// Secondary core EL1 entry point invoked by the physical MMU-setup trampoline after PSCI `CPU_ON`.
 #[no_mangle]
 pub extern "C" fn arm64_secondary_el1_entry(context_id: u64) -> ! {
     let idx = (context_id as usize).min(MAX_CPUS - 1);
@@ -476,24 +554,95 @@ pub unsafe fn psci_cpu_on_hvc(target_mpidr: u64, entry_phys: u64, context_id: u6
 }
 
 /// Brings up secondary AArch64 cores using PSCI `CPU_ON` up to `target_cores`.
-/// `entry_phys` should be the physical address of `arm64_secondary_el1_entry` (0 skips wake).
+/// When `entry_phys == 0`, publishes BSP `MAIR/TCR/TTBR0/TTBR1` and resolves the physical address
+/// of `arm64_ap_trampoline` automatically so APs safely configure their MMU before jumping to EL1.
 pub fn init_smp_cores(target_cores: u32, entry_phys: u64, method: PsciMethod) -> u32 {
     let max_n = target_cores.max(1).min(MAX_CPUS as u32);
     TOTAL_CPUS.store(max_n as usize, Ordering::Release);
-    if entry_phys == 0 || max_n <= 1 {
+    if max_n <= 1 {
         TOTAL_CPUS.store(online_cpu_count() as usize, Ordering::Release);
         return online_cpu_count();
     }
+
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    let resolved_entry_phys = if entry_phys != 0 {
+        entry_phys
+    } else {
+        let mut mair = 0u64;
+        let mut tcr = 0u64;
+        let mut mpidr_raw = 0u64;
+        unsafe {
+            core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack));
+            core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
+            core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr_raw, options(nomem, nostack));
+        }
+        let _ = mpidr_raw;
+        let ttbr0 = super::paging::read_ttbr0();
+        let ttbr1 = super::paging::read_ttbr1();
+        let entry_va = arm64_secondary_el1_entry as usize as u64;
+        let stacks_va = core::ptr::addr_of!(AP_STACKS) as u64;
+        unsafe {
+            let args_ptr = core::ptr::addr_of_mut!(abanto_ap_boot_args);
+            (*args_ptr)[0] = ttbr0;
+            (*args_ptr)[1] = ttbr1;
+            (*args_ptr)[2] = mair;
+            (*args_ptr)[3] = tcr;
+            (*args_ptr)[4] = entry_va;
+            (*args_ptr)[5] = stacks_va;
+            core::arch::asm!(
+                "dc cvac, {0}",
+                "dsb sy",
+                in(reg) args_ptr,
+                options(nostack)
+            );
+        }
+        let tramp_va = arm64_ap_trampoline as usize as u64;
+        let Some(paddr) = crate::mm::paging::AddressSpace::kernel_for_vaddr(tramp_va).translate(tramp_va) else {
+            return online_cpu_count();
+        };
+        paddr
+    };
+    #[cfg(not(all(target_arch = "aarch64", not(kani))))]
+    let resolved_entry_phys = entry_phys;
+
+    if resolved_entry_phys == 0 {
+        return online_cpu_count();
+    }
+
+    let bsp_mpidr_aff: u64 = {
+        #[cfg(all(target_arch = "aarch64", not(kani)))]
+        unsafe {
+            let mut m: u64;
+            core::arch::asm!("mrs {}, mpidr_el1", out(reg) m, options(nomem, nostack));
+            m & 0x00FF_00FF_FFFF
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(kani))))]
+        0
+    };
     let bsp_id = current_cpu_id();
+    let alt_method = match method {
+        PsciMethod::Hvc => PsciMethod::Smc,
+        PsciMethod::Smc => PsciMethod::Hvc,
+    };
+
     for core_id in 0..max_n {
-        if core_id == bsp_id {
+        let target_mpidr = super::dtb::discovered_cpu_mpidr(core_id);
+        let mpidr_eff = if target_mpidr == 0 && core_id > 0 {
+            core_id as u64
+        } else {
+            target_mpidr
+        };
+        if (mpidr_eff & 0x00FF_00FF_FFFF) == bsp_mpidr_aff || core_id == bsp_id {
             continue;
         }
-        let rc = unsafe { psci_cpu_on(core_id as u64, entry_phys, core_id as u64, method) };
+        let before = online_cpu_count();
+        let mut rc = unsafe { psci_cpu_on(mpidr_eff, resolved_entry_phys, core_id as u64, method) };
+        if rc < 0 {
+            rc = unsafe { psci_cpu_on(mpidr_eff, resolved_entry_phys, core_id as u64, alt_method) };
+        }
         if rc == 0 {
-            let before = online_cpu_count();
             let mut spins = 0u32;
-            while online_cpu_count() == before && spins < 200_000 {
+            while online_cpu_count() == before && spins < 500_000 {
                 core::hint::spin_loop();
                 spins += 1;
             }

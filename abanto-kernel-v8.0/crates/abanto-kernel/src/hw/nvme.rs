@@ -438,8 +438,7 @@ impl NvmeController {
         }
         enable_pci_bus_master_mmio(dev);
 
-        let hhdm = hhdm_offset();
-        let mmio_virt = hhdm + dev.bar0;
+        let mmio_virt = crate::mm::paging::ensure_hhdm_mmio_mapped(dev.bar0, 64 * 1024)?;
         let admin_sq_phys = alloc_frame().ok_or("No frame for NVMe ASQ")?;
         let admin_cq_phys = alloc_frame().ok_or("No frame for NVMe ACQ")?;
 

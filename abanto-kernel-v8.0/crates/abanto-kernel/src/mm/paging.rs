@@ -647,11 +647,14 @@ impl AddressSpace {
 
         unsafe {
             let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
-            let pdpt_phys = Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
+            let pdpt_phys =
+                Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags, 0)?;
             let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
-            let pd_phys = Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags)?;
+            let pd_phys =
+                Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags, 1)?;
             let pd = &mut *((hhdm + pd_phys) as *mut PageTable);
-            let pt_phys = Self::ensure_next_table(&mut pd.entries[pd_idx], intermediate_flags)?;
+            let pt_phys =
+                Self::ensure_next_table(&mut pd.entries[pd_idx], intermediate_flags, 2)?;
             let pt = &mut *((hhdm + pt_phys) as *mut PageTable);
             let leaf_phys = if (flags & FLAG_USER) != 0 && (flags & FLAG_CACHE_DISABLE) == 0 {
                 crate::proc::enclave_protect_phys_page(phys & ADDR_MASK)
@@ -694,10 +697,10 @@ impl AddressSpace {
         unsafe {
             let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
             let pdpt_phys =
-                Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
+                Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags, 0)?;
             let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
             let pd_phys =
-                Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags)?;
+                Self::ensure_next_table(&mut pdpt.entries[pdpt_idx], intermediate_flags, 1)?;
             let pd = &mut *((hhdm + pd_phys) as *mut PageTable);
             pd.entries[pd_idx] = (leaf_phys & HUGE_2M_MASK) | leaf_flags;
         }
@@ -734,7 +737,8 @@ impl AddressSpace {
 
         unsafe {
             let pml4 = &mut *((hhdm + self.pml4_phys) as *mut PageTable);
-            let pdpt_phys = Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags)?;
+            let pdpt_phys =
+                Self::ensure_next_table(&mut pml4.entries[pml4_idx], intermediate_flags, 0)?;
             let pdpt = &mut *((hhdm + pdpt_phys) as *mut PageTable);
             pdpt.entries[pdpt_idx] = (leaf_phys & HUGE_1G_MASK) | leaf_flags;
         }
@@ -974,12 +978,32 @@ impl AddressSpace {
         Ok(stats)
     }
 
-    unsafe fn ensure_next_table(entry: &mut u64, flags: u64) -> Result<u64, ()> {
+    unsafe fn ensure_next_table(entry: &mut u64, flags: u64, level: u8) -> Result<u64, ()> {
         #[cfg(target_arch = "aarch64")]
         {
             let _ = flags;
-            if (*entry & crate::arch::aarch64::paging::DESC_VALID) != 0 {
-                return Ok(*entry & ADDR_MASK);
+            let val = *entry;
+            if (val & crate::arch::aarch64::paging::DESC_VALID) != 0 {
+                if (level == 1 || level == 2) && entry_is_block(val) {
+                    let frame = alloc_frame().ok_or(())?;
+                    let tbl = &mut *((hhdm_offset() + frame) as *mut PageTable);
+                    let attr = val & !ADDR_MASK;
+                    if level == 1 {
+                        let base = val & HUGE_1G_MASK;
+                        for i in 0..512 {
+                            tbl.entries[i] = (base + (i as u64) * HUGE_PAGE_2M) | attr;
+                        }
+                    } else {
+                        let base = val & HUGE_2M_MASK;
+                        let page_attr = attr | crate::arch::aarch64::paging::DESC_PAGE;
+                        for i in 0..512 {
+                            tbl.entries[i] = (base + (i as u64) * 4096) | page_attr;
+                        }
+                    }
+                    *entry = (frame & ADDR_MASK) | crate::arch::aarch64::paging::DESC_TABLE;
+                    return Ok(frame);
+                }
+                return Ok(val & ADDR_MASK);
             }
             let frame = alloc_frame().ok_or(())?;
             *entry = (frame & ADDR_MASK) | crate::arch::aarch64::paging::DESC_TABLE;
@@ -987,7 +1011,33 @@ impl AddressSpace {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            if (*entry & FLAG_PRESENT) != 0 {
+            let val = *entry;
+            if (val & FLAG_PRESENT) != 0 {
+                if (level == 1 || level == 2) && (val & FLAG_HUGE_2M) != 0 {
+                    let frame = alloc_frame().ok_or(())?;
+                    let tbl = &mut *((hhdm_offset() + frame) as *mut PageTable);
+                    let nx = val & FLAG_NO_EXECUTE;
+                    let leaf_attr = (val & 0xFFF) & !FLAG_HUGE_2M;
+                    if level == 1 {
+                        let base = val & HUGE_1G_MASK;
+                        for i in 0..512 {
+                            tbl.entries[i] =
+                                (base + (i as u64) * HUGE_PAGE_2M) | leaf_attr | nx | FLAG_HUGE_2M;
+                        }
+                    } else {
+                        let base = val & HUGE_2M_MASK;
+                        for i in 0..512 {
+                            tbl.entries[i] = (base + (i as u64) * 4096) | leaf_attr | nx;
+                        }
+                    }
+                    let tbl_flags = if (flags & FLAG_USER) != 0 {
+                        FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER
+                    } else {
+                        FLAG_PRESENT | FLAG_WRITABLE
+                    };
+                    *entry = (frame & ADDR_MASK) | tbl_flags;
+                    return Ok(frame);
+                }
                 if (flags & FLAG_USER) != 0 {
                     *entry |= FLAG_USER | FLAG_WRITABLE;
                 }
@@ -1178,6 +1228,34 @@ pub fn map_dma_pool_1g_or_2m(
         base | FLAG_HUGE_2M,
         base | FLAG_HUGE_1G,
     )
+}
+
+/// Ensures `[phys, phys + byte_len)` is mapped in the kernel HHDM with Device/uncacheable
+/// RW+NX attributes (handling high PCIe MMIO BARs above the boot-mapped range dynamically).
+pub fn ensure_hhdm_mmio_mapped(phys: u64, byte_len: u64) -> Result<u64, &'static str> {
+    if phys == 0 || byte_len == 0 {
+        return Err("Invalid MMIO BAR range");
+    }
+    let hhdm = hhdm_offset();
+    let start_pa = phys & !0xFFF;
+    let end_pa = phys
+        .saturating_add(byte_len.max(4096))
+        .saturating_add(0xFFF)
+        & !0xFFF;
+    let virt_base = hhdm.saturating_add(start_pa);
+    let kspace = AddressSpace::kernel_for_vaddr(virt_base);
+    let mmio_flags = FLAG_PRESENT | FLAG_WRITABLE | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE;
+    let mut pa = start_pa;
+    while pa < end_pa {
+        let va = hhdm.saturating_add(pa);
+        if kspace.translate(va).is_none() {
+            kspace
+                .map_4k(va, pa, mmio_flags)
+                .map_err(|_| "Failed to dynamically map MMIO BAR into HHDM")?;
+        }
+        pa += 4096;
+    }
+    Ok(hhdm.saturating_add(phys))
 }
 
 #[cfg(kani)]

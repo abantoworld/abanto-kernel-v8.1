@@ -11,7 +11,7 @@
 use super::gic::{QEMU_VIRT_GICC_PHYS, QEMU_VIRT_GICD_PHYS, QEMU_VIRT_GICR_PHYS};
 use super::pl011::QEMU_VIRT_PL011_PHYS;
 use crate::hw::acpi::EcamRegion;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub const FDT_MAGIC: u32 = 0xD00D_FEED;
 
@@ -23,10 +23,17 @@ const FDT_END: u32 = 0x0000_0009;
 
 const MAX_DTB_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NODE_DEPTH: usize = 16;
+const MAX_DTB_CPUS: usize = 64;
+const MAX_PCI_IRQ_MAP_ENTRIES: usize = 32;
 
 static DTB_ECAM_PHYS: AtomicU64 = AtomicU64::new(0);
 static DTB_ECAM_START_BUS: AtomicU8 = AtomicU8::new(0);
 static DTB_ECAM_END_BUS: AtomicU8 = AtomicU8::new(0);
+static DTB_CPU_COUNT: AtomicU32 = AtomicU32::new(1);
+static DTB_CPU_MPIDRS: [AtomicU64; MAX_DTB_CPUS] = [const { AtomicU64::new(0) }; MAX_DTB_CPUS];
+static DTB_PSCI_IS_SMC: AtomicBool = AtomicBool::new(false);
+static DTB_PCI_IRQ_MAP: [AtomicU64; MAX_PCI_IRQ_MAP_ENTRIES] =
+    [const { AtomicU64::new(0) }; MAX_PCI_IRQ_MAP_ENTRIES];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DiscoverySource {
@@ -49,6 +56,8 @@ pub struct Arm64PlatformBases {
     pub pcie_ecam_size: u64,
     pub pcie_start_bus: u8,
     pub pcie_end_bus: u8,
+    pub cpu_count: u32,
+    pub psci_is_smc: bool,
     pub source: DiscoverySource,
 }
 
@@ -66,6 +75,8 @@ impl Arm64PlatformBases {
             pcie_ecam_size: 0,
             pcie_start_bus: 0,
             pcie_end_bus: 0,
+            cpu_count: 1,
+            psci_is_smc: false,
             source: DiscoverySource::QemuVirtFallback,
         }
     }
@@ -87,6 +98,47 @@ pub fn discovered_pcie_ecam() -> Option<EcamRegion> {
     })
 }
 
+#[inline]
+pub fn discovered_cpu_count() -> u32 {
+    DTB_CPU_COUNT.load(Ordering::Acquire).max(1)
+}
+
+#[inline]
+pub fn discovered_cpu_mpidr(idx: u32) -> u64 {
+    let i = idx as usize;
+    if i < MAX_DTB_CPUS {
+        DTB_CPU_MPIDRS[i].load(Ordering::Acquire)
+    } else {
+        idx as u64
+    }
+}
+
+#[inline]
+pub fn discovered_psci_is_smc() -> bool {
+    DTB_PSCI_IS_SMC.load(Ordering::Acquire)
+}
+
+/// Resolves a PCIe (bus, dev, INTx pin 1..=4) to its GIC INTID (`spi + 32`) using DTB `interrupt-map`.
+pub fn lookup_pci_spi(bus: u8, dev: u8, pin: u8) -> Option<u32> {
+    if pin == 0 || pin > 4 {
+        return None;
+    }
+    let bdf_masked = ((bus as u32) << 8) | ((dev as u32 & 0x1F) << 3);
+    for slot in DTB_PCI_IRQ_MAP.iter() {
+        let entry = slot.load(Ordering::Acquire);
+        if (entry & 1) == 0 {
+            continue;
+        }
+        let ent_bdf = ((entry >> 8) & 0xFFFF) as u32;
+        let ent_pin = ((entry >> 24) & 0xFF) as u8;
+        let ent_mask_bdf = ((entry >> 48) & 0xFFFF) as u32;
+        if (bdf_masked & ent_mask_bdf) == (ent_bdf & ent_mask_bdf) && ent_pin == pin {
+            return Some(((entry >> 32) & 0xFFFF) as u32);
+        }
+    }
+    None
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum NodeKind {
     Other,
@@ -95,6 +147,8 @@ enum NodeKind {
     GicV2,
     GicV3,
     PciHostEcam,
+    Cpu,
+    Psci,
 }
 
 #[derive(Copy, Clone)]
@@ -109,6 +163,9 @@ struct NodeFrame {
     reg_shift: u8,
     bus_start: u8,
     bus_end: u8,
+    is_cpu_name: bool,
+    psci_smc: Option<bool>,
+    pci_irq_mask_bdf: u16,
 }
 
 impl NodeFrame {
@@ -124,6 +181,9 @@ impl NodeFrame {
             reg_shift: 0,
             bus_start: 0,
             bus_end: 31,
+            is_cpu_name: false,
+            psci_smc: None,
+            pci_irq_mask_bdf: 0x00F8, // dev[4:0] masked by default
         }
     }
 }
@@ -230,7 +290,12 @@ fn parse_reg_bases_and_size(prop_val: &[u8], addr_cells: u32, size_cells: u32) -
     (base0, size0, base1, count)
 }
 
-fn apply_node_to_bases(frame: &NodeFrame, out: &mut Arm64PlatformBases) {
+fn apply_node_to_bases(
+    frame: &NodeFrame,
+    out: &mut Arm64PlatformBases,
+    mpidrs: &mut [u64; MAX_DTB_CPUS],
+    cpu_cnt: &mut u32,
+) {
     match frame.kind {
         NodeKind::Pl011 => {
             if out.pl011_phys == 0 && frame.reg_count >= 1 && frame.reg_base0 != 0 {
@@ -284,7 +349,58 @@ fn apply_node_to_bases(frame: &NodeFrame, out: &mut Arm64PlatformBases) {
                 out.pcie_end_bus = frame.bus_end.min(max_end_from_size).max(frame.bus_start);
             }
         }
+        NodeKind::Cpu => {
+            if frame.reg_count >= 1 && (*cpu_cnt as usize) < MAX_DTB_CPUS {
+                mpidrs[*cpu_cnt as usize] = frame.reg_base0;
+                *cpu_cnt += 1;
+            }
+        }
+        NodeKind::Psci => {
+            if let Some(smc) = frame.psci_smc {
+                out.psci_is_smc = smc;
+            }
+        }
         NodeKind::Other => {}
+    }
+}
+
+fn parse_pci_interrupt_map(prop_val: &[u8], bdf_mask: u16) {
+    // Supported parent GIC cell layouts per row:
+    // - 8 cells (32B): child(3) + pin(1) + phandle(1) + gic_spi(3) [QEMU virt]
+    // - 9 cells (36B): child(3) + pin(1) + phandle(1) + gic_addr(1) + gic_spi(3)
+    // - 10 cells (40B): child(3) + pin(1) + phandle(1) + gic_addr(2) + gic_spi(3)
+    let row_bytes = if prop_val.len() % 32 == 0 {
+        32usize
+    } else if prop_val.len() % 40 == 0 {
+        40usize
+    } else if prop_val.len() % 36 == 0 {
+        36usize
+    } else {
+        return;
+    };
+    let spi_cell_off = row_bytes - 12;
+    let count = (prop_val.len() / row_bytes).min(MAX_PCI_IRQ_MAP_ENTRIES);
+    for i in 0..count {
+        let base = i * row_bytes;
+        let (Some(child_hi), Some(pin), Some(irq_type), Some(irq_num)) = (
+            read_be_u32(prop_val, base),
+            read_be_u32(prop_val, base + 12),
+            read_be_u32(prop_val, base + spi_cell_off),
+            read_be_u32(prop_val, base + spi_cell_off + 4),
+        ) else {
+            continue;
+        };
+        // GIC interrupt specifier type 0 = SPI -> INTID = irq_num + 32
+        if irq_type == 0 && (1..=4).contains(&pin) && irq_num < 988 {
+            let bdf = ((child_hi >> 8) & 0xFFFF) as u16;
+            let intid = irq_num + 32;
+            let packed = 1u64
+                | ((bdf as u64) << 8)
+                | ((pin as u64 & 0xFF) << 24)
+                | ((intid as u64) << 32)
+                | ((bdf_mask as u64) << 48);
+            DTB_PCI_IRQ_MAP[i].store(packed, Ordering::Release);
+        }
     }
 }
 
@@ -317,6 +433,8 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
     let dt_strings = &blob[off_dt_strings..strings_end];
 
     let mut out = Arm64PlatformBases::empty();
+    let mut dtb_mpidrs = [0u64; MAX_DTB_CPUS];
+    let mut dtb_cpu_cnt = 0u32;
     let mut stack = [NodeFrame::default_root(); MAX_NODE_DEPTH];
     let mut depth = 0usize;
     let mut pos = 0usize;
@@ -334,11 +452,18 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                 } else {
                     (2, 2)
                 };
+                let is_cpu_name = name == b"cpu" || name.starts_with(b"cpu@");
                 if depth < MAX_NODE_DEPTH {
                     stack[depth] = NodeFrame {
                         addr_cells: parent_ac,
                         size_cells: parent_sc,
-                        kind: NodeKind::Other,
+                        kind: if is_cpu_name {
+                            NodeKind::Cpu
+                        } else if name == b"psci" || name.starts_with(b"psci@") {
+                            NodeKind::Psci
+                        } else {
+                            NodeKind::Other
+                        },
                         reg_base0: 0,
                         reg_size0: 0,
                         reg_base1: 0,
@@ -346,6 +471,9 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                         reg_shift: 0,
                         bus_start: 0,
                         bus_end: 31,
+                        is_cpu_name,
+                        psci_smc: None,
+                        pci_irq_mask_bdf: 0x00F8,
                     };
                 }
                 depth += 1;
@@ -356,7 +484,7 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                 }
                 depth -= 1;
                 if depth < MAX_NODE_DEPTH {
-                    apply_node_to_bases(&stack[depth], &mut out);
+                    apply_node_to_bases(&stack[depth], &mut out, &mut dtb_mpidrs, &mut dtb_cpu_cnt);
                 }
             }
             FDT_PROP => {
@@ -394,6 +522,14 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                     if let Some(sc) = read_be_u32(val, 0) {
                         cur.size_cells = sc;
                     }
+                } else if prop_name == b"device_type" && compat_list_contains(val, b"cpu") {
+                    cur.kind = NodeKind::Cpu;
+                } else if prop_name == b"method" && cur.kind == NodeKind::Psci {
+                    if compat_list_contains(val, b"smc") {
+                        cur.psci_smc = Some(true);
+                    } else if compat_list_contains(val, b"hvc") {
+                        cur.psci_smc = Some(false);
+                    }
                 } else if prop_name == b"compatible" {
                     if compat_list_contains(val, b"arm,pl011") {
                         cur.kind = NodeKind::Pl011;
@@ -410,9 +546,17 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                         cur.kind = NodeKind::GicV2;
                     } else if compat_list_contains(val, b"pci-host-ecam-generic") {
                         cur.kind = NodeKind::PciHostEcam;
+                    } else if compat_list_contains(val, b"arm,psci-1.0")
+                        || compat_list_contains(val, b"arm,psci-0.2")
+                        || compat_list_contains(val, b"arm,psci")
+                    {
+                        cur.kind = NodeKind::Psci;
+                    } else if cur.is_cpu_name {
+                        cur.kind = NodeKind::Cpu;
                     }
                 } else if prop_name == b"reg" {
-                    let (b0, s0, b1, cnt) = parse_reg_bases_and_size(val, parent_ac, parent_sc);
+                    let eff_sc = if cur.kind == NodeKind::Cpu { 0 } else { parent_sc };
+                    let (b0, s0, b1, cnt) = parse_reg_bases_and_size(val, parent_ac, eff_sc);
                     cur.reg_base0 = b0;
                     cur.reg_size0 = s0;
                     cur.reg_base1 = b1;
@@ -428,6 +572,12 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
                         cur.bus_start = start;
                         cur.bus_end = end.max(start);
                     }
+                } else if prop_name == b"interrupt-map-mask" && val.len() >= 4 {
+                    if let Some(hi_mask) = read_be_u32(val, 0) {
+                        cur.pci_irq_mask_bdf = ((hi_mask >> 8) & 0xFFFF) as u16;
+                    }
+                } else if prop_name == b"interrupt-map" && cur.kind == NodeKind::PciHostEcam {
+                    parse_pci_interrupt_map(val, cur.pci_irq_mask_bdf);
                 }
             }
             FDT_NOP => {}
@@ -436,11 +586,19 @@ pub fn parse_dtb_platform(dtb_va: u64) -> Option<Arm64PlatformBases> {
         }
     }
 
+    if dtb_cpu_cnt > 0 {
+        out.cpu_count = dtb_cpu_cnt;
+        for (idx, val) in dtb_mpidrs.iter().enumerate().take(dtb_cpu_cnt as usize) {
+            DTB_CPU_MPIDRS[idx].store(*val, Ordering::Release);
+        }
+    }
+
     if out.pl011_phys != 0
         || out.gicd_phys != 0
         || out.gicr_phys != 0
         || out.gicc_phys != 0
         || out.pcie_ecam_phys != 0
+        || dtb_cpu_cnt > 0
     {
         out.source = DiscoverySource::Dtb;
         Some(out)
@@ -484,6 +642,7 @@ pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm
     let sdt = unsafe { core::slice::from_raw_parts(sdt_hdr_va as *const u8, sdt_len) };
 
     let mut out = Arm64PlatformBases::empty();
+    let mut acpi_cpu_cnt = 0u32;
     let mut off = 36usize;
     while off + entry_size <= sdt.len() {
         let tbl_phys = if entry_size == 8 {
@@ -525,6 +684,18 @@ pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm
                         if let Some(gicc) = read_le_u64(rec, 32) {
                             if out.gicc_phys == 0 && gicc != 0 {
                                 out.gicc_phys = gicc;
+                            }
+                        }
+                        if rec.len() >= 76 {
+                            let flags = read_le_u32(rec, 12).unwrap_or(1);
+                            if (flags & 1) != 0 && (acpi_cpu_cnt as usize) < MAX_DTB_CPUS {
+                                if let Some(mpidr) = read_le_u64(rec, 68) {
+                                    if DTB_CPU_COUNT.load(Ordering::Acquire) <= 1 {
+                                        DTB_CPU_MPIDRS[acpi_cpu_cnt as usize]
+                                            .store(mpidr, Ordering::Release);
+                                    }
+                                    acpi_cpu_cnt += 1;
+                                }
                             }
                         }
                     }
@@ -571,7 +742,18 @@ pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm
                 }
             }
             let _ = read_le_u16(tbl, 36);
+        } else if sig == b"FACP" && tbl.len() >= 131 {
+            // FADT ARM Boot Arch Flags at byte offset 129: bit 0 = PSCI_COMPLIANT, bit 1 = PSCI_USE_HVC.
+            if let Some(arm_flags) = read_le_u16(tbl, 129) {
+                if (arm_flags & 1) != 0 {
+                    out.psci_is_smc = (arm_flags & (1 << 1)) == 0;
+                }
+            }
         }
+    }
+
+    if acpi_cpu_cnt > 1 {
+        out.cpu_count = acpi_cpu_cnt;
     }
 
     if out.pl011_phys != 0 || out.gicd_phys != 0 || out.gicr_phys != 0 || out.gicc_phys != 0 {
@@ -582,9 +764,9 @@ pub fn parse_acpi_arm64_platform(rsdp_phys: u64, hhdm_offset: u64) -> Option<Arm
     }
 }
 
-/// Discovers ARM64 UART, GICv2/v3, and `pci-host-ecam-generic` MMIO bases dynamically from
-/// DTB first, filling any missing fields from ACPI `MADT`/`SPCR`, and falling back to
-/// QEMU `virt` addresses only when neither firmware table provides a base.
+/// Discovers ARM64 UART, GICv2/v3, CPU topology, PSCI conduit, and `pci-host-ecam-generic`
+/// MMIO bases dynamically from DTB first, filling any missing fields from ACPI `MADT`/`SPCR`,
+/// and falling back to QEMU `virt` addresses only when neither firmware table provides a base.
 pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm64PlatformBases {
     let dtb_va = if dtb_phys != 0 {
         hhdm_offset.saturating_add(dtb_phys)
@@ -621,6 +803,12 @@ pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm
         if out.gic_version == 0 {
             out.gic_version = a.gic_version;
         }
+        if out.cpu_count <= 1 && a.cpu_count > 1 {
+            out.cpu_count = a.cpu_count;
+        }
+        if !out.psci_is_smc && a.psci_is_smc {
+            out.psci_is_smc = true;
+        }
     }
 
     out.source = match (got_dtb, got_acpi) {
@@ -646,6 +834,8 @@ pub fn discover_platform(dtb_phys: u64, rsdp_phys: u64, hhdm_offset: u64) -> Arm
         out.gicc_phys = QEMU_VIRT_GICC_PHYS;
     }
 
+    DTB_CPU_COUNT.store(out.cpu_count.max(1), Ordering::Release);
+    DTB_PSCI_IS_SMC.store(out.psci_is_smc, Ordering::Release);
     if out.pcie_ecam_phys != 0 {
         DTB_ECAM_START_BUS.store(out.pcie_start_bus, Ordering::Release);
         DTB_ECAM_END_BUS.store(out.pcie_end_bus, Ordering::Release);

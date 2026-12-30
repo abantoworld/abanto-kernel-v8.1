@@ -2,62 +2,121 @@ name: ABANTO-KERNEL v8.0 Universal Dual-Arch & Bridge Build + QEMU Verify
 
 on:
   push:
-    branches: [ main, master, "v8*" ]
+    branches: [main, master, "v8*"]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-boot:
-    name: Universal Bridge, Dual-Arch Build & QEMU Boot
+  build-verify:
+    name: Universal Bridge, Dual-Arch UEFI Build & QEMU Boot (x86_64 + ARM64)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Verify Bundle Integrity & Sync
+      - name: Verify SHA-256 sync and bundle integrity
+        shell: bash
         run: |
-          SHA_ROOT=$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')
-          SHA_PUB=$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')
-          echo "Root SHA256: $SHA_ROOT"
-          echo "Public SHA256: $SHA_PUB"
-          if [ "$SHA_ROOT" != "$SHA_PUB" ]; then
-            echo "ERROR: Bundle SHA-256 mismatch between root and public/"
-            exit 1
-          fi
+          set -euo pipefail
+          HASH_ROOT="$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')"
+          HASH_PUB="$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')"
+          echo "abanto-kernel-v8.0.py:        ${HASH_ROOT}"
+          echo "public/abanto-kernel-v8.0.py: ${HASH_PUB}"
+          test "${HASH_ROOT}" = "${HASH_PUB}"
           python3 abanto-kernel-v8.0.py verify
+          python3 public/abanto-kernel-v8.0.py verify
 
-      - name: Install Native Toolchain (Clang, LLD, QEMU x86_64 & ARM64)
+      - name: Install native build, disk image, and QEMU toolchains (x86_64 & ARM64)
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm qemu-system-x86 qemu-system-arm qemu-efi-aarch64 ovmf python3 zip unzip
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            parted \
+            dosfstools \
+            mtools \
+            qemu-system-x86 \
+            qemu-system-arm \
+            qemu-efi-aarch64 \
+            ovmf \
+            python3 \
+            zip \
+            unzip
 
-      - name: Setup Rust Nightly Toolchain (x86_64 + AArch64)
+      - name: Install Rust nightly toolchain and bare-metal targets (x86_64 + AArch64)
         uses: dtolnay/rust-toolchain@nightly
         with:
           targets: x86_64-unknown-none, x86_64-unknown-uefi, aarch64-unknown-none, aarch64-unknown-uefi
           components: rust-src, llvm-tools-preview
 
-      - name: Unpack ABANTO-KERNEL v8.0 Bundle
+      - name: Extract workspace bundle and enforce zero alloc / std:: usage
+        shell: bash
         run: |
+          set -euo pipefail
           python3 abanto-kernel-v8.0.py init --force --yes
           test -d abanto-kernel-v8.0
+          python3 - <<'PY'
+          import os, re, sys
 
-      - name: Verify Zero-Heap, no_std & Modular Isolation Rules
-        run: |
-          cd abanto-kernel-v8.0
-          ! grep -rn --exclude-dir=abanto-forge --exclude-dir=xtask -E "extern crate alloc|alloc::" crates/
-          ! grep -rn --exclude-dir=abanto-forge --exclude-dir=xtask "std::" crates/
+          pat = re.compile(r"\b(?:extern\s+crate\s+alloc|use\s+alloc::|alloc::|std::)\b")
+          hits = []
+          root = os.path.join("abanto-kernel-v8.0", "crates")
+          for dp, dirs, fns in os.walk(root):
+              dirs[:] = [d for d in dirs if d not in ("abanto-forge", "xtask", "target")]
+              for fn in sorted(fns):
+                  if not fn.endswith(".rs"):
+                      continue
+                  fp = os.path.join(dp, fn)
+                  in_block = False
+                  with open(fp, "r", encoding="utf-8") as fh:
+                      for lineno, line in enumerate(fh, 1):
+                          s = line
+                          if in_block:
+                              if "*/" in s:
+                                  s = s.split("*/", 1)[1]
+                                  in_block = False
+                              else:
+                                  continue
+                          while "/*" in s:
+                              pre, rest = s.split("/*", 1)
+                              if "*/" in rest:
+                                  s = pre + rest.split("*/", 1)[1]
+                              else:
+                                  s = pre
+                                  in_block = True
+                                  break
+                          code = s.split("//", 1)[0]
+                          if pat.search(code):
+                              hits.append(f"{fp}:{lineno}: {code.strip()}")
+          if hits:
+              print("ERROR: Forbidden alloc or std:: usage detected under crates/:")
+              for h in hits:
+                  print("  " + h)
+              sys.exit(1)
+          print("OK: Zero alloc / std:: usage verified across abanto-kernel-v8.0/crates/.")
+          PY
 
-      - name: Compile Freestanding C ABI Examples
+      - name: Compile freestanding C ABI examples
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
+          set -euo pipefail
           bash scripts/build_c_abi.sh
 
-      - name: Check Universal Bridge & Dual-Arch Crates (x86_64 & ARM64)
+      - name: Check Universal Bridge, Kernel, UEFI Bootloader & Drivers (x86_64 & ARM64)
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
+          set -euo pipefail
           cargo check --package abanto-abi
           cargo check --package abanto-forge
           cargo check --package abanto-bridge --target x86_64-unknown-none -Z build-std=core,compiler_builtins
@@ -66,15 +125,18 @@ jobs:
           cargo check --package abanto-kernel --target aarch64-unknown-none -Z build-std=core,compiler_builtins
           cargo check --package abanto-uefi-boot --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins
           cargo check --package abanto-uefi-boot --target aarch64-unknown-uefi -Z build-std=core,compiler_builtins
+          cargo check --package driver-ata-ahci --target x86_64-unknown-none -Z build-std=core,compiler_builtins
+          cargo check --package driver-ata-ahci --target aarch64-unknown-none -Z build-std=core,compiler_builtins
 
-      - name: Fetch Optional Latest AWE Release Assets (Graceful Offline Fallback)
+      - name: Fetch optional latest AWE release assets (graceful offline fallback)
+        working-directory: abanto-kernel-v8.0
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
           set +e
           mkdir -p build/external
-          REPO_BASE="https://github.com"
+          REPO_BASE="https://github.com/abantoworld/awe-v1.0.0/releases/latest/download"
           for ASSET in awe.adm abanto-browser.aep abanto-youtube.aep; do
             OUT="build/external/${ASSET}"
             echo "[FETCH] Attempting ${REPO_BASE}/${ASSET}..."
@@ -96,75 +158,55 @@ jobs:
           set -e
           ls -lh build/external || true
 
-      - name: Build x86_64 Kernel, OS, GUI & PQC-Sealed Image
+      - name: Build x86_64 release disk image
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
+          set -euo pipefail
           cargo xtask build --release
+          ls -lh build/abanto.img
 
-      - name: Build ARM64 (AArch64) Kernel, Bridge & Pack Single Polyglot FATK Kernel
+      - name: Build unified dual-arch polyglot UEFI image (x86_64 + ARM64 FATK/FATM)
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
-          ROOT_DIR="$(pwd)"
-          mkdir -p build
-          cargo build --package abanto-bridge --bin abanto-bridge-stub --target x86_64-unknown-none --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --config "target.x86_64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-bridge/bridge.ld\", \"-C\", \"relocation-model=static\"]"
-          cargo build --package abanto-bridge --bin abanto-bridge-stub --target aarch64-unknown-none --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-bridge/bridge-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
-          cargo build --package abanto-kernel --target aarch64-unknown-none --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-kernel/kernel-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
-          cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem
+          set -euo pipefail
+          bash scripts/build-uefi-image.sh --arch all
+          test -s dist/abanto-v8-uefi.img
+          test -s dist/esp/EFI/BOOT/BOOTX64.EFI
+          test -s dist/esp/EFI/BOOT/BOOTAA64.EFI
+          test -s dist/esp/boot/abanto-kernel.akb
+          test -s dist/esp/boot/abanto-os.aos
+          test -s dist/esp/boot/asutra-gui.aui
+          test -s dist/esp/boot/abanto-bridge-stub.bin
+          ls -lh dist/ dist/esp/boot/ dist/esp/EFI/BOOT/
 
-          X64_BRIDGE="target/x86_64-unknown-none/release/abanto-bridge-stub"
-          ARM_BRIDGE="target/aarch64-unknown-none/release/abanto-bridge-stub"
-          if [ -f "$X64_BRIDGE" ] && [ -f "$ARM_BRIDGE" ]; then
-            cargo run --package abanto-forge -- pack-fat-module \
-              --x86-mod "$X64_BRIDGE" \
-              --arm64-mod "$ARM_BRIDGE" \
-              --out build/abanto-bridge-stub.bin
-            cargo run --package abanto-forge -- verify build/abanto-bridge-stub.bin
-          fi
-
-          X64_BIN=$(find target/x86_64-unknown-none/release -maxdepth 1 -name "abanto-kernel" -type f | head -n 1)
-          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -name "abanto-kernel" -type f | head -n 1)
-          if [ -n "$X64_BIN" ] && [ -n "$ARM_BIN" ]; then
-            cargo xtask pack "$X64_BIN" build/abanto-kernel-x86_64.akb kernel
-            cargo xtask pack "$ARM_BIN" build/abanto-kernel-aarch64.akb kernel
-            cargo run --package abanto-forge -- pack-fat-kernel \
-              --x86-kernel build/abanto-kernel-x86_64.akb \
-              --arm64-kernel build/abanto-kernel-aarch64.akb \
-              --out build/abanto-kernel-universal.akb
-            cargo run --package abanto-forge -- verify build/abanto-kernel-universal.akb
-          fi
-
-      - name: Export & End-to-End Test Standalone SDK Kit
+      - name: Export and test standalone SDK kit
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
+          set -euo pipefail
           cargo xtask export-sdk
           test -s build/abanto-sdk-kit.zip
           rm -rf /tmp/abanto-sdk-ci
           mkdir -p /tmp/abanto-sdk-ci
           unzip -q build/abanto-sdk-kit.zip -d /tmp/abanto-sdk-ci
           export ABANTO_SDK_HOME=/tmp/abanto-sdk-ci/abanto-sdk-kit
-          chmod +x "$ABANTO_SDK_HOME/bin/abanto-forge"
+          chmod +x "${ABANTO_SDK_HOME}/bin/abanto-forge"
           cd /tmp/abanto-sdk-ci
-          "$ABANTO_SDK_HOME/bin/abanto-forge" new ci_demo --lang c --kind cli
-          "$ABANTO_SDK_HOME/bin/abanto-forge" build ci_demo
-          "$ABANTO_SDK_HOME/bin/abanto-forge" verify ci_demo/build/ci_demo.aep
+          "${ABANTO_SDK_HOME}/bin/abanto-forge" new ci_demo --lang c --kind cli
+          "${ABANTO_SDK_HOME}/bin/abanto-forge" build ci_demo
+          "${ABANTO_SDK_HOME}/bin/abanto-forge" verify ci_demo/build/ci_demo.aep
 
-      - name: Run Headless x86_64 QEMU Boot & Serial Verification
+      - name: Run 25-second headless x86_64 QEMU boot and serial verification
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
+          set -euo pipefail
           mkdir -p build
           rm -f serial.log build/nvme_ci.img
           dd if=/dev/zero of=build/nvme_ci.img bs=1M count=16
+          set +e
           timeout 25s qemu-system-x86_64 \
             -machine pc \
             -cpu Skylake-Server,+pku \
@@ -182,9 +224,18 @@ jobs:
             -boot c \
             -display none \
             -serial file:serial.log \
-            -no-reboot || true
-
+            -no-reboot
+          RC=$?
+          set -e
+          if [ "${RC}" -ne 0 ] && [ "${RC}" -ne 124 ]; then
+            echo "ERROR: x86_64 QEMU exited unexpectedly with status ${RC}"
+            exit "${RC}"
+          fi
+          echo "=== serial.log ==="
+          test -s serial.log
           cat serial.log
+          echo "=== x86_64 marker verification ==="
+          grep -Eq "ABANTO|Ring-3|PQC|OK" serial.log
           grep -Eq "NVMe=1.*xHCI=1" serial.log
           grep -q "\[NVMe\] MultiQueue=4 pairs bound across 4 core(s)" serial.log
           grep -q "\[NIC\] RSSQueues=" serial.log
@@ -192,33 +243,86 @@ jobs:
           grep -q "ASUTRA-GUI" serial.log
           ! grep -q "FAULT #PF" serial.log
           ! grep -q "FAULT #GP" serial.log
+          echo "OK: x86_64 boot, NVMe MultiQueue=4, NIC RSS, and xHCI markers verified."
 
-      - name: Run Headless ARM64 (AArch64) QEMU Boot Verification
+      - name: Run 25-second headless ARM64 (AArch64) UEFI QEMU boot and serial verification
+        working-directory: abanto-kernel-v8.0
+        shell: bash
         run: |
-          cd abanto-kernel-v8.0
-          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -name "abanto-kernel" -type f | head -n 1)
-          timeout 15s qemu-system-aarch64 \
-            -machine virt \
+          set -euo pipefail
+          ARM64_FW=""
+          for CAND in \
+            /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
+            /usr/share/AAVMF/AAVMF_CODE.fd \
+            /usr/share/AAVMF/AAVMF_CODE.no-secboot.fd; do
+            if [ -f "${CAND}" ]; then
+              ARM64_FW="${CAND}"
+              break
+            fi
+          done
+          if [ -z "${ARM64_FW}" ]; then
+            echo "ERROR: ARM64 UEFI firmware (QEMU_EFI.fd / AAVMF_CODE.fd) not found"
+            exit 1
+          fi
+          echo "Using ARM64 UEFI firmware: ${ARM64_FW}"
+          test -s dist/abanto-v8-uefi.img
+          rm -f serial-arm64.log dist/nvme_arm64_ci.img
+          dd if=/dev/zero of=dist/nvme_arm64_ci.img bs=1M count=16
+          set +e
+          timeout 25s qemu-system-aarch64 \
+            -machine virt,gic-version=3 \
             -cpu cortex-a72 \
-            -m 256M \
+            -m 512M \
             -smp 4 \
-            -nographic \
+            -bios "${ARM64_FW}" \
+            -drive if=none,id=bootdisk,format=raw,file=dist/abanto-v8-uefi.img \
+            -device virtio-blk-pci,drive=bootdisk \
+            -drive if=none,id=nvm,format=raw,file=dist/nvme_arm64_ci.img \
+            -device nvme,serial=ABANTO01,drive=nvm \
+            -netdev user,id=n0 \
+            -device virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off \
+            -device qemu-xhci \
+            -device usb-kbd \
+            -device usb-mouse \
+            -display none \
             -serial file:serial-arm64.log \
-            -kernel "$ARM_BIN" || true
-          cat serial-arm64.log || true
+            -no-reboot
+          RC=$?
+          set -e
+          if [ "${RC}" -ne 0 ] && [ "${RC}" -ne 124 ]; then
+            echo "ERROR: ARM64 QEMU exited unexpectedly with status ${RC}"
+            exit "${RC}"
+          fi
+          echo "=== serial-arm64.log ==="
+          test -s serial-arm64.log
+          cat serial-arm64.log
+          echo "=== ARM64 marker verification ==="
+          grep -q "ABANTO-KERNEL v8.0 (abanto-kernel.akb" serial-arm64.log
+          grep -q "\[NVMe\] Controller online" serial-arm64.log
+          grep -q "\[xHCI\] USB 3.0 Host Controller online" serial-arm64.log
+          grep -q "\[NIC\] VirtioNetModern online" serial-arm64.log
+          grep -q "Online CPU cores: 4" serial-arm64.log
+          ! grep -q "ARM64 EL1 FAULT" serial-arm64.log
+          ! grep -q "ARM64 EL0 FAULT" serial-arm64.log
+          echo "OK: ARM64 UEFI boot, SMP 4 cores, GIC, NVMe, xHCI, and VirtioNetModern verified."
 
-      - name: Upload Build Artifacts & Boot Logs
+      - name: Upload build artifacts and serial boot logs
         if: always()
         uses: actions/upload-artifact@v5
         with:
           name: abanto-v8-universal-artifacts
           path: |
             abanto-kernel-v8.0/build/abanto.img
-            abanto-kernel-v8.0/build/abanto-kernel-universal.akb
+            abanto-kernel-v8.0/dist/abanto-v8-uefi.img
+            abanto-kernel-v8.0/dist/esp/boot/abanto-kernel.akb
+            abanto-kernel-v8.0/dist/esp/boot/abanto-os.aos
+            abanto-kernel-v8.0/dist/esp/boot/asutra-gui.aui
+            abanto-kernel-v8.0/dist/esp/boot/abanto-bridge-stub.bin
             abanto-kernel-v8.0/serial.log
             abanto-kernel-v8.0/serial-arm64.log
+          if-no-files-found: warn
 
-      - name: Upload Standalone Developer SDK Kit
+      - name: Upload standalone SDK kit artifact
         if: always()
         uses: actions/upload-artifact@v5
         with:

@@ -239,9 +239,9 @@ fn kernel_common_main(
             pcid_active: false,
             invpcid_supported: false,
             invpcid_active: false,
-            huge_pages_2m: false,
-            page_1g_supported: false,
-            page_1g_active: false,
+            huge_pages_2m: true,
+            page_1g_supported: true,
+            page_1g_active: true,
         }
     };
 
@@ -513,7 +513,15 @@ fn kernel_common_main(
 
     #[cfg(target_arch = "aarch64")]
     {
-        hw_header.online_cpu_count = arch::aarch64::smp::online_cpu_count().max(1);
+        let target_cpus = arch::aarch64::dtb::discovered_cpu_count();
+        let psci_method = if arch::aarch64::dtb::discovered_psci_is_smc() {
+            arch::aarch64::smp::PsciMethod::Smc
+        } else {
+            arch::aarch64::smp::PsciMethod::Hvc
+        };
+        hw_header.online_cpu_count =
+            arch::aarch64::smp::init_smp_cores(target_cpus, 0, psci_method);
+        arch::smp::assign_cpu_numa_nodes(acpi_info.as_ref());
         kprintln!(
             "[GIC/SMP] Controller={} Timer={} Online CPU cores: {}",
             arch::aarch64::gic::controller_mode_name(),
@@ -615,7 +623,21 @@ fn kernel_common_main(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = (nvme_pci_idx, nic_pci_idx);
+        if let Some(idx) = nvme_pci_idx {
+            if let Some(spi) = arch::aarch64::gic::route_pci_spi_irq(&pci.devices[idx], 0) {
+                arch::aarch64::gic::register_nvme_spi(spi);
+                hw::nvme::arm_nvme_irq(arch::aarch64::gic::IRQ_VEC_NVME);
+                kprintln!("[IRQ/GIC] NVMe SPI intid={} armed", spi);
+            }
+        }
+        if let Some(idx) = nic_pci_idx {
+            let nic_core = u32::from(hw_header.online_cpu_count > 1);
+            if let Some(spi) = arch::aarch64::gic::route_pci_spi_irq(&pci.devices[idx], nic_core) {
+                arch::aarch64::gic::register_nic_spi(spi);
+                hw::nic::arm_nic_irq();
+                kprintln!("[IRQ/GIC] NIC SPI intid={} core={} armed", spi, nic_core);
+            }
+        }
         arch::aarch64::pl011::arm_irq();
         <arch::aarch64::Aarch64Hal as InterruptHal>::arm_timer_ms(2);
         kprintln!("[IRQ/GIC] PL011 RX IRQ & ARMv8 CNTV 2ms timer armed.");

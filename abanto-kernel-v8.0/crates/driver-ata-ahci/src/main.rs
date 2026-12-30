@@ -11,6 +11,7 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use abanto_abi::bridge::bridge_pci_ecam_read32;
 use abanto_abi::module_lifecycle::{BlockReadLbaFn, BlockWriteLbaFn, DriverContext};
 use abanto_abi::syscall::{sys_console_write, sys_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
@@ -28,16 +29,26 @@ type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
 #[link_section = ".adm_exports"]
 static ADM_EXPORTS: [AdmFn; 2] = [module_init, module_unload];
 
+#[cfg(target_arch = "x86_64")]
 const PCI_CFG_ADDR: u16 = 0xCF8;
+#[cfg(target_arch = "x86_64")]
 const PCI_CFG_DATA: u16 = 0xCFC;
 
+#[cfg(target_arch = "x86_64")]
 const ATA_IO_BASE: u16 = 0x1F0;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_DATA: u16 = ATA_IO_BASE;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_SECCOUNT: u16 = ATA_IO_BASE + 2;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_LBA0: u16 = ATA_IO_BASE + 3;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_LBA1: u16 = ATA_IO_BASE + 4;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_LBA2: u16 = ATA_IO_BASE + 5;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_DRIVE: u16 = ATA_IO_BASE + 6;
+#[cfg(target_arch = "x86_64")]
 const ATA_REG_CMD_STATUS: u16 = ATA_IO_BASE + 7;
 
 const AHCI_GHC: usize = 0x04;
@@ -84,36 +95,43 @@ static mut STORAGE_STATE: StorageDriverState = StorageDriverState {
     pci_func: 0,
 };
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn inb(port: u16) -> u8 {
     abanto_abi::bridge::bridge_io_read8(port)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
     abanto_abi::bridge::bridge_io_write8(port, value);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn inw(port: u16) -> u16 {
     abanto_abi::bridge::bridge_io_read16(port)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn outw(port: u16, value: u16) {
     abanto_abi::bridge::bridge_io_write16(port, value);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn inl(port: u16) -> u32 {
     abanto_abi::bridge::bridge_io_read32(port)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn outl(port: u16, value: u32) {
     abanto_abi::bridge::bridge_io_write32(port, value);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn io_wait() {
     unsafe {
@@ -121,50 +139,88 @@ unsafe fn io_wait() {
     }
 }
 
-unsafe fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let addr: u32 = 0x8000_0000
-        | ((bus as u32) << 16)
-        | (((dev as u32) & 0x1F) << 11)
-        | (((func as u32) & 0x07) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CFG_ADDR, addr);
-        inl(PCI_CFG_DATA)
+unsafe fn pci_read32(ecam_va: u64, bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    if ecam_va >= 0x1000 {
+        return bridge_pci_ecam_read32(ecam_va, bus, dev, func, offset as u16);
+    }
+    let bridged = bridge_pci_ecam_read32(0, bus, dev, func, offset as u16);
+    if bridged != 0xFFFF_FFFF {
+        return bridged;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let addr: u32 = 0x8000_0000
+            | ((bus as u32) << 16)
+            | (((dev as u32) & 0x1F) << 11)
+            | (((func as u32) & 0x07) << 8)
+            | ((offset as u32) & 0xFC);
+        unsafe {
+            outl(PCI_CFG_ADDR, addr);
+            inl(PCI_CFG_DATA)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0xFFFF_FFFF
     }
 }
 
-unsafe fn detect_pci_storage_controller() -> Option<(u8, u8, u8, u8)> {
-    // Returns (bus, dev, func, subclass: 0x01=IDE/ATA, 0x06=AHCI)
-    let mut ide_fallback: Option<(u8, u8, u8, u8)> = None;
-    for bus in 0..=15u8 {
-        for dev in 0..32u8 {
-            for func in 0..8u8 {
-                let id = unsafe { pci_read32(bus, dev, func, 0x00) };
-                if (id & 0xFFFF) == 0xFFFF {
-                    if func == 0 {
-                        break;
+unsafe fn detect_pci_storage_controller(d: &DriverContext) -> Option<(u8, u8, u8, u8)> {
+    // When the kernel mapped our device's PCIe ECAM page into ADM_PCI_CFG_VA, inspect it
+    // directly via AbantoBridgeApi without touching legacy x86 0xCF8/0xCFC ports.
+    if d.pci_ecam_va >= 0x1000 {
+        let id = unsafe { pci_read32(d.pci_ecam_va, d.pci_bus, d.pci_device, d.pci_function, 0x00) };
+        if (id & 0xFFFF) != 0xFFFF {
+            let class_reg =
+                unsafe { pci_read32(d.pci_ecam_va, d.pci_bus, d.pci_device, d.pci_function, 0x08) };
+            let class_code = ((class_reg >> 24) & 0xFF) as u8;
+            let subclass = ((class_reg >> 16) & 0xFF) as u8;
+            if class_code == 0x01 && (subclass == 0x06 || subclass == 0x01) {
+                return Some((d.pci_bus, d.pci_device, d.pci_function, subclass));
+            }
+        }
+        return None;
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        return None;
+    }
+
+    // Legacy x86_64 PCI Type-1 scan (returns (bus, dev, func, subclass: 0x01=IDE, 0x06=AHCI))
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut ide_fallback: Option<(u8, u8, u8, u8)> = None;
+        for bus in 0..=15u8 {
+            for dev in 0..32u8 {
+                for func in 0..8u8 {
+                    let id = unsafe { pci_read32(0, bus, dev, func, 0x00) };
+                    if (id & 0xFFFF) == 0xFFFF {
+                        if func == 0 {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let class_reg = unsafe { pci_read32(bus, dev, func, 0x08) };
-                let class_code = ((class_reg >> 24) & 0xFF) as u8;
-                let subclass = ((class_reg >> 16) & 0xFF) as u8;
-                if class_code == 0x01 && subclass == 0x06 {
-                    return Some((bus, dev, func, subclass));
-                }
-                if class_code == 0x01 && subclass == 0x01 && ide_fallback.is_none() {
-                    ide_fallback = Some((bus, dev, func, subclass));
-                }
-                if func == 0 {
-                    let hdr = ((unsafe { pci_read32(bus, dev, func, 0x0C) } >> 16) & 0xFF) as u8;
-                    if (hdr & 0x80) == 0 {
-                        break;
+                    let class_reg = unsafe { pci_read32(0, bus, dev, func, 0x08) };
+                    let class_code = ((class_reg >> 24) & 0xFF) as u8;
+                    let subclass = ((class_reg >> 16) & 0xFF) as u8;
+                    if class_code == 0x01 && subclass == 0x06 {
+                        return Some((bus, dev, func, subclass));
+                    }
+                    if class_code == 0x01 && subclass == 0x01 && ide_fallback.is_none() {
+                        ide_fallback = Some((bus, dev, func, subclass));
+                    }
+                    if func == 0 {
+                        let hdr = ((unsafe { pci_read32(0, bus, dev, func, 0x0C) } >> 16) & 0xFF) as u8;
+                        if (hdr & 0x80) == 0 {
+                            break;
+                        }
                     }
                 }
             }
         }
+        ide_fallback
     }
-    ide_fallback
 }
 
 #[inline]
@@ -378,16 +434,28 @@ pub extern "C" fn ata_read_lba(lba: u64, count: u16, buf: *mut u8) -> i32 {
         return 0;
     }
 
-    let cnt = count as u64;
-    for i in 0..cnt {
-        let cur_lba = lba + i;
-        let cur_buf = unsafe { buf.add((i as usize) * 512) };
-        let rc = unsafe { ata_pio_read_one(cur_lba, cur_buf) };
-        if rc != 0 {
-            return rc;
-        }
+    if st.mode != DRIVER_MODE_ATA_PIO {
+        return -1;
     }
-    0
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let cnt = count as u64;
+        for i in 0..cnt {
+            let cur_lba = lba + i;
+            let cur_buf = unsafe { buf.add((i as usize) * 512) };
+            let rc = unsafe { ata_pio_read_one(cur_lba, cur_buf) };
+            if rc != 0 {
+                return rc;
+            }
+        }
+        0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = lba;
+        -1
+    }
 }
 
 pub extern "C" fn ata_write_lba(lba: u64, count: u16, buf: *const u8) -> i32 {
@@ -420,18 +488,31 @@ pub extern "C" fn ata_write_lba(lba: u64, count: u16, buf: *const u8) -> i32 {
         return 0;
     }
 
-    let cnt = count as u64;
-    for i in 0..cnt {
-        let cur_lba = lba + i;
-        let cur_buf = unsafe { buf.add((i as usize) * 512) };
-        let rc = unsafe { ata_pio_write_one(cur_lba, cur_buf) };
-        if rc != 0 {
-            return rc;
-        }
+    if st.mode != DRIVER_MODE_ATA_PIO {
+        return -1;
     }
-    0
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let cnt = count as u64;
+        for i in 0..cnt {
+            let cur_lba = lba + i;
+            let cur_buf = unsafe { buf.add((i as usize) * 512) };
+            let rc = unsafe { ata_pio_write_one(cur_lba, cur_buf) };
+            if rc != 0 {
+                return rc;
+            }
+        }
+        0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = lba;
+        -1
+    }
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe fn ata_pio_read_one(lba: u64, buf: *mut u8) -> i32 {
     unsafe {
         let mut timeout = 200_000;
@@ -473,6 +554,7 @@ unsafe fn ata_pio_read_one(lba: u64, buf: *mut u8) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe fn ata_pio_write_one(lba: u64, buf: *const u8) -> i32 {
     unsafe {
         let mut timeout = 200_000;
@@ -536,7 +618,7 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
     st.dma_va = if d.dma_cap.is_valid() { d.dma_cap.base_vaddr } else { 0 };
     st.mmio_va = if d.mmio_cap.is_valid() { d.mmio_cap.base_vaddr } else { 0 };
 
-    if let Some((bus, dev, func, subclass)) = unsafe { detect_pci_storage_controller() } {
+    if let Some((bus, dev, func, subclass)) = unsafe { detect_pci_storage_controller(d) } {
         st.pci_bus = bus;
         st.pci_dev = dev;
         st.pci_func = func;
@@ -545,6 +627,7 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     if st.mode == DRIVER_MODE_ATA_PIO {
         // Legacy ATA PIO IDENTIFY (0xEC) on Primary Master 0x1F0..0x1F7
         unsafe {
@@ -580,6 +663,18 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
                 }
             }
         }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    if st.mode != DRIVER_MODE_AHCI_DMA {
+        st.mode = 0;
+        st.total_sectors = 0;
+        d.status_flags = 0;
+        let _ = sys_console_write(
+            d.console_cap.handle,
+            b"[ADM:ata_ahci] No AHCI PCIe controller present on non-x86 host; skipping legacy 0x1F0 PIO.\n",
+        );
+        return 0;
     }
 
     let read_ptr: BlockReadLbaFn = ata_read_lba;

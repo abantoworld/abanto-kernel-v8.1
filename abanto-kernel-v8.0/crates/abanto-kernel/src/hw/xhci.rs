@@ -206,8 +206,7 @@ impl XhciController {
         }
         enable_pci_bus_master_mmio(dev);
 
-        let hhdm = hhdm_offset();
-        let mmio_virt = hhdm + dev.bar0;
+        let mmio_virt = crate::mm::paging::ensure_hhdm_mmio_mapped(dev.bar0, 64 * 1024)?;
         let caplength = unsafe { core::ptr::read_volatile(mmio_virt as *const u8) } as u64;
         let hcs1 = unsafe { core::ptr::read_volatile((mmio_virt + 0x04) as *const u32) };
         let hcc1 = unsafe { core::ptr::read_volatile((mmio_virt + 0x10) as *const u32) };

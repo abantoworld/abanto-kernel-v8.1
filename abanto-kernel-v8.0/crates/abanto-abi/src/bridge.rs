@@ -57,6 +57,7 @@ pub const BRIDGE_API_TIMER_TICKS: u16 = 10;
 pub const BRIDGE_API_SPIN_PAUSE: u16 = 11;
 pub const BRIDGE_API_PORT_READ: u16 = 12;
 pub const BRIDGE_API_PORT_WRITE: u16 = 13;
+pub const BRIDGE_API_PCI_ECAM_READ32: u16 = 14;
 
 /// Portable vDSO function table exposed by `abanto-bridge` to OS, GUI, drivers, and apps.
 ///
@@ -104,6 +105,9 @@ pub struct AbantoBridgeApi {
     pub timer_ticks: extern "C" fn() -> u64,
     pub spin_pause: extern "C" fn(),
     pub cpu_halt: extern "C" fn(),
+
+    /// Portable PCIe config-space 32-bit read via mapped ECAM VA (with host fallback).
+    pub pci_ecam_read32: extern "C" fn(ecam_va: u64, bus: u8, dev: u8, func: u8, offset: u16) -> u32,
 }
 
 /// Optional process-local active bridge vDSO pointer registered by `abanto-bridge` or loader.
@@ -235,6 +239,19 @@ pub fn bridge_halt() {
     } else {
         core::hint::spin_loop();
     }
+}
+
+/// Portable PCIe configuration space 32-bit read routed through [`AbantoBridgeApi`].
+#[inline]
+pub fn bridge_pci_ecam_read32(ecam_va: u64, bus: u8, dev: u8, func: u8, offset: u16) -> u32 {
+    if let Some(api) = bridge_api() {
+        return (api.pci_ecam_read32)(ecam_va, bus, dev, func, offset);
+    }
+    if ecam_va >= 0x1000 {
+        let off = (offset & 0xFFC) as u64;
+        return unsafe { core::ptr::read_volatile((ecam_va.wrapping_add(off)) as *const u32) };
+    }
+    0xFFFF_FFFF
 }
 
 /// 64-byte header preceding an `Abanto-UIR` 64-bit register bytecode stream (`b"AUIR"`).

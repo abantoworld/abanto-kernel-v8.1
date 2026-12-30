@@ -33,7 +33,8 @@ use abanto_abi::module_lifecycle::{
     DriverContext, GdiDispatchFn, InputPollFn, VmaBackingKind, ADM_CONTEXT_VA, ADM_DMA_VA,
     ADM_DYNAMIC_ID_BASE, ADM_ID_ABANTOFS, ADM_ID_ACPI_POWER, ADM_ID_ATA_AHCI, ADM_ID_AUDIO,
     ADM_ID_AUDIO_V2, ADM_ID_HYBRID_INPUT, ADM_ID_PS2_MOUSE, ADM_ID_USB_XHCI_HID, ADM_MAGIC,
-    ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA, ADM_STACK_VA, ADM_STATE_ACTIVE,
+    ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_PCI_CFG_VA, ADM_RETURN_STUB_VA, ADM_STACK_VA,
+    ADM_STATE_ACTIVE,
     ADM_STATE_FREE, ADM_STATE_UNLOADED, ADM_STATE_UPDATING, ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA,
     ADM_VFS_REQ_VA, ADM_VMA_FLAG_EXEC, ADM_VMA_FLAG_HUGE_2M, ADM_VMA_FLAG_READ,
     ADM_VMA_FLAG_WRITE, AEP_APP_BASE_VA, AEP_CONTEXT_VA, AEP_CONTEXT_V2_TAIL_MAGIC,
@@ -1807,6 +1808,22 @@ fn prepare_adm_driver_sandbox(
         ctx.pci_device = dev.device;
         ctx.pci_function = dev.function;
         ctx.irq_line = if irq_line == 0xFF { 11 } else { irq_line };
+        if dev.ecam_base_phys != 0 {
+            let ecam_page_phys = dev.ecam_base_phys
+                + (((dev.bus as u64) << 20)
+                    | (((dev.device as u64) & 0x1F) << 15)
+                    | (((dev.function as u64) & 0x07) << 12));
+            if space
+                .map_4k(
+                    ADM_PCI_CFG_VA,
+                    ecam_page_phys,
+                    FLAG_PRESENT | FLAG_USER | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE,
+                )
+                .is_ok()
+            {
+                ctx.pci_ecam_va = ADM_PCI_CFG_VA;
+            }
+        }
 
         // AHCI (PCI 01:06) uses BAR5 (config offset 0x24) for ABAR MMIO
         let mmio_phys_opt = if hdr.module_id == ADM_ID_ATA_AHCI && dev.class_code == 0x01 && dev.subclass == 0x06 {

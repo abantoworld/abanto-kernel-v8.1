@@ -224,9 +224,16 @@ pub extern "C" fn arm64_irq_dispatch(_frame: &mut TrapFrame) {
             cpu::signal_irq_wake(cpu::IRQ_BIT_DOORBELL);
         }
         _ => {
-            // Drain PL011 RX IRQ if pending; future platform IRQ routing dispatches here.
-            pl011::on_irq();
-            cpu::signal_irq_wake(cpu::IRQ_BIT_INPUT);
+            if intid != 0 && intid == gic::nvme_spi_intid() {
+                gic::record_hw_irq(gic::IRQ_VEC_NVME);
+                crate::hw::nvme::on_nvme_irq();
+            } else if intid != 0 && intid == gic::nic_spi_intid() {
+                gic::record_hw_irq(gic::IRQ_VEC_NIC);
+                crate::hw::nic::on_nic_irq();
+            } else {
+                pl011::on_irq();
+                cpu::signal_irq_wake(cpu::IRQ_BIT_INPUT);
+            }
         }
     }
 

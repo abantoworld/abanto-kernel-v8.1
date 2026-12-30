@@ -1,7 +1,7 @@
 //! AArch64 Generic Interrupt Controller (GICv2 / GICv3) & ARMv8 Generic Timer Scaffold
 
-use crate::hw::pcie::{config_read16, find_pci_capability, PciDeviceInfo};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::hw::pcie::{config_read16, config_read32, config_read8, config_write32, find_pci_capability, PciDeviceInfo};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x20;
 pub const IRQ_VEC_NVME: u8 = 0x30;
@@ -93,8 +93,15 @@ static GICC_BASE: AtomicU64 = AtomicU64::new(0);
 static GENERIC_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const GICD_CTLR: u64 = 0x000;
+const GICD_IGROUPR0: u64 = 0x080;
 const GICD_ISENABLER0: u64 = 0x100;
+const GICD_IPRIORITYR: u64 = 0x400;
+const GICD_ITARGETSR: u64 = 0x800;
+const GICD_IROUTER: u64 = 0x6000;
 const GICD_SGIR: u64 = 0xF00;
+
+static NVME_SPI_INTID: AtomicU32 = AtomicU32::new(0);
+static NIC_SPI_INTID: AtomicU32 = AtomicU32::new(0);
 
 const GICR_WAKER: u64 = 0x0014;
 const GICR_SGI_BASE_OFFSET: u64 = 0x10000;
@@ -413,4 +420,104 @@ pub fn route_pci_msix_entry(
     _target_core: u32,
 ) -> Option<PciIrqRoute> {
     None
+}
+
+/// Configures priority, Group 1 NS membership, CPU target routing, and enables a GIC SPI (`32..1020`).
+pub fn enable_spi(intid: u32, target_core: u32) {
+    if intid < 32 || intid >= 1020 {
+        return;
+    }
+    let gicd = GICD_BASE.load(Ordering::Acquire);
+    if gicd == 0 {
+        return;
+    }
+    let reg_idx = (intid / 32) as u64;
+    let bit = 1u32 << (intid % 32);
+    unsafe {
+        // Mark as Non-Secure Group 1
+        let igroup_ptr = (gicd + GICD_IGROUPR0 + reg_idx * 4) as *mut u32;
+        core::ptr::write_volatile(igroup_ptr, core::ptr::read_volatile(igroup_ptr) | bit);
+
+        // Set priority 0xA0 via 32-bit RMW on GICD_IPRIORITYR
+        let prio_off = GICD_IPRIORITYR + ((intid & !3) as u64);
+        let prio_shift = (intid & 3) * 8;
+        let prio_ptr = (gicd + prio_off) as *mut u32;
+        let old_prio = core::ptr::read_volatile(prio_ptr);
+        core::ptr::write_volatile(
+            prio_ptr,
+            (old_prio & !(0xFFu32 << prio_shift)) | (0xA0u32 << prio_shift),
+        );
+
+        // Route SPI to target core (GICD_IROUTER for GICv3, GICD_ITARGETSR for GICv2)
+        if is_gicv3() {
+            let mpidr_aff = super::dtb::discovered_cpu_mpidr(target_core) & 0x00FF_00FF_FFFF;
+            let router_ptr = (gicd + GICD_IROUTER + (intid as u64) * 8) as *mut u64;
+            core::ptr::write_volatile(router_ptr, mpidr_aff);
+        } else {
+            let targ_off = GICD_ITARGETSR + ((intid & !3) as u64);
+            let targ_shift = (intid & 3) * 8;
+            let targ_mask = 1u32 << (target_core.min(7));
+            let targ_ptr = (gicd + targ_off) as *mut u32;
+            let old_t = core::ptr::read_volatile(targ_ptr);
+            core::ptr::write_volatile(
+                targ_ptr,
+                (old_t & !(0xFFu32 << targ_shift)) | (targ_mask << targ_shift),
+            );
+        }
+
+        // Enable SPI in GICD_ISENABLERn
+        core::ptr::write_volatile((gicd + GICD_ISENABLER0 + reg_idx * 4) as *mut u32, bit);
+    }
+}
+
+/// Enables PCIe INTx and routes the device's GIC SPI (from DTB `interrupt-map`, PCI `0x3C`, or swizzle).
+pub fn route_pci_spi_irq(dev: &PciDeviceInfo, target_core: u32) -> Option<u32> {
+    let ecam = if dev.ecam_base_phys != 0 {
+        Some(dev.ecam_base_phys)
+    } else {
+        None
+    };
+    // Clear Command.InterruptDisable (bit 10) so INTx SPI fires normally
+    let cmd = config_read32(ecam, dev.bus, dev.device, dev.function, 0x04);
+    config_write32(ecam, dev.bus, dev.device, dev.function, 0x04, cmd & !(1 << 10));
+
+    let raw_pin = config_read8(ecam, dev.bus, dev.device, dev.function, 0x3D);
+    if raw_pin == 0 || raw_pin > 4 {
+        return None;
+    }
+    let raw_line = config_read8(ecam, dev.bus, dev.device, dev.function, 0x3C);
+
+    let intid = if let Some(mapped) = super::dtb::lookup_pci_spi(dev.bus, dev.device, raw_pin) {
+        mapped
+    } else if raw_line >= 32 && raw_line < 240 {
+        raw_line as u32
+    } else if raw_line != 0 && raw_line < 32 {
+        (raw_line as u32) + 32
+    } else {
+        // QEMU virt standard PCIe host swizzle: SPI 3..6 => INTID 35..38
+        35 + (((dev.device as u32).saturating_add(raw_pin as u32 - 1)) & 3)
+    };
+
+    enable_spi(intid, target_core);
+    Some(intid)
+}
+
+#[inline(always)]
+pub fn register_nvme_spi(intid: u32) {
+    NVME_SPI_INTID.store(intid, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn register_nic_spi(intid: u32) {
+    NIC_SPI_INTID.store(intid, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn nvme_spi_intid() -> u32 {
+    NVME_SPI_INTID.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn nic_spi_intid() -> u32 {
+    NIC_SPI_INTID.load(Ordering::Acquire)
 }

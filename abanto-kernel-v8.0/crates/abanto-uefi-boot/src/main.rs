@@ -479,28 +479,110 @@ fn read_esp_file(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn has_page1gb() -> bool {
+    #[cfg(not(kani))]
+    unsafe {
+        core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+            && (core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 26)) != 0
+    }
+    #[cfg(kani)]
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn map_4k(pool: &mut Pool, pml4: *mut u64, virt: u64, phys: u64, flags: u64) {
     let i4 = ((virt >> 39) & 0x1FF) as usize;
     let i3 = ((virt >> 30) & 0x1FF) as usize;
     let i2 = ((virt >> 21) & 0x1FF) as usize;
     let i1 = ((virt >> 12) & 0x1FF) as usize;
     unsafe {
-        let pdpt = ensure_tbl(pool, pml4.add(i4));
-        let pd = ensure_tbl(pool, pdpt.add(i3));
-        let pt = ensure_tbl(pool, pd.add(i2));
+        let pdpt = ensure_tbl(pool, pml4.add(i4), 0);
+        let pd = ensure_tbl(pool, pdpt.add(i3), 1);
+        let pt = ensure_tbl(pool, pd.add(i2), 2);
         *pt.add(i1) = (phys & 0x000F_FFFF_FFFF_F000) | flags | 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn ensure_tbl(pool: &mut Pool, entry: *mut u64) -> *mut u64 {
+fn map_2m(pool: &mut Pool, pml4: *mut u64, virt: u64, phys: u64, flags: u64) {
+    let i4 = ((virt >> 39) & 0x1FF) as usize;
+    let i3 = ((virt >> 30) & 0x1FF) as usize;
+    let i2 = ((virt >> 21) & 0x1FF) as usize;
+    unsafe {
+        let pdpt = ensure_tbl(pool, pml4.add(i4), 0);
+        let pd = ensure_tbl(pool, pdpt.add(i3), 1);
+        *pd.add(i2) = (phys & 0x000F_FFFF_FFE0_0000) | flags | 0x81;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn ensure_tbl(pool: &mut Pool, entry: *mut u64, level: u8) -> *mut u64 {
     let val = unsafe { *entry };
     if (val & 1) != 0 {
+        if level >= 1 && (val & 0x80) != 0 {
+            // Split existing 1 GiB (level==1) or 2 MiB (level==2) large page cleanly.
+            let tbl = pool.alloc_pages(1) as *mut u64;
+            let leaf_attr = val & !0x000F_FFFF_FFFF_F080;
+            if level == 1 {
+                let base = val & 0x000F_FFFF_C000_0000;
+                for i in 0..512u64 {
+                    unsafe { *tbl.add(i as usize) = (base + (i << 21)) | leaf_attr | 0x81 };
+                }
+            } else {
+                let base = val & 0x000F_FFFF_FFE0_0000;
+                for i in 0..512u64 {
+                    unsafe { *tbl.add(i as usize) = (base + (i << 12)) | leaf_attr | 1 };
+                }
+            }
+            unsafe { *entry = (tbl as u64) | 3 };
+            return tbl;
+        }
         (val & 0x000F_FFFF_FFFF_F000) as *mut u64
     } else {
         let frame = pool.alloc_pages(1);
         unsafe { *entry = frame | 3 };
         frame as *mut u64
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn map_uefi_memmap_x86(
+    pool: &mut Pool,
+    pml4: *mut u64,
+    mmap_buf_phys: u64,
+    map_size: usize,
+    desc_size: usize,
+) {
+    if desc_size < core::mem::size_of::<EfiMemoryDescriptor>() || map_size == 0 {
+        return;
+    }
+    let count = map_size / desc_size;
+    for i in 0..count {
+        let ent = unsafe { &*((mmap_buf_phys + (i * desc_size) as u64) as *const EfiMemoryDescriptor) };
+        if ent.number_of_pages == 0 {
+            continue;
+        }
+        let is_mmio = ent.kind == 11 || ent.kind == 12;
+        let is_dram = matches!(ent.kind, 1..=7);
+        if !is_mmio && (!is_dram || ent.physical_start < (16u64 << 30)) {
+            continue;
+        }
+        // Cap absurdly huge single descriptors to avoid exhausting the scratch pool.
+        let pages = ent.number_of_pages.min(4 * 1024 * 1024);
+        let flags_4k: u64 = if is_mmio { 0x1B | (1u64 << 63) } else { 3 };
+        let flags_2m: u64 = if is_mmio { 0x1B | (1u64 << 63) } else { 3 };
+        let mut p = 0u64;
+        while p < pages {
+            let pa = ent.physical_start + p * 4096;
+            let rem = pages - p;
+            if rem >= 512 && (pa & 0x1F_FFFF) == 0 {
+                map_2m(pool, pml4, HHDM_BASE + pa, pa, flags_2m);
+                p += 512;
+            } else {
+                map_4k(pool, pml4, HHDM_BASE + pa, pa, flags_4k);
+                p += 1;
+            }
+        }
     }
 }
 
@@ -547,6 +629,28 @@ const ARM64_BLOCK_2M_DEVICE: u64 = ARM64_DESC_VALID
     | ARM64_DESC_PXN
     | ARM64_DESC_UXN;
 #[cfg(target_arch = "aarch64")]
+const ARM64_BLOCK_1G_NORMAL: u64 = ARM64_BLOCK_2M_NORMAL;
+#[cfg(target_arch = "aarch64")]
+const ARM64_BLOCK_1G_DEVICE: u64 = ARM64_BLOCK_2M_DEVICE;
+#[cfg(target_arch = "aarch64")]
+const ARM64_PAGE_4K_NORMAL: u64 = ARM64_DESC_VALID
+    | ARM64_DESC_TABLE_OR_PAGE
+    | ARM64_DESC_ATTR_NORMAL
+    | ARM64_DESC_AP_RW_EL1
+    | ARM64_DESC_SH_INNER
+    | ARM64_DESC_AF
+    | ARM64_DESC_PXN
+    | ARM64_DESC_UXN;
+#[cfg(target_arch = "aarch64")]
+const ARM64_PAGE_4K_DEVICE: u64 = ARM64_DESC_VALID
+    | ARM64_DESC_TABLE_OR_PAGE
+    | ARM64_DESC_ATTR_DEVICE
+    | ARM64_DESC_AP_RW_EL1
+    | ARM64_DESC_SH_INNER
+    | ARM64_DESC_AF
+    | ARM64_DESC_PXN
+    | ARM64_DESC_UXN;
+#[cfg(target_arch = "aarch64")]
 const ARM64_PAGE_4K_EXEC: u64 = ARM64_DESC_VALID
     | ARM64_DESC_TABLE_OR_PAGE
     | ARM64_DESC_ATTR_NORMAL
@@ -565,14 +669,46 @@ const ARM64_PAGE_4K_NC: u64 = ARM64_DESC_VALID
     | ARM64_DESC_UXN;
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn ensure_tbl_arm64(pool: &mut Pool, entry: *mut u64) -> *mut u64 {
+unsafe fn ensure_tbl_arm64(pool: &mut Pool, entry: *mut u64, level: u8) -> *mut u64 {
     let val = unsafe { *entry };
-    if (val & (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE)) == (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE) {
+    if (val & (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE))
+        == (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE)
+    {
         (val & ARM64_ADDR_MASK) as *mut u64
+    } else if (val & 0b11) == ARM64_DESC_VALID && (level == 1 || level == 2) {
+        // Split an existing 1 GiB L1 block or 2 MiB L2 block cleanly into 512 finer entries.
+        let tbl = pool.alloc_pages(1) as *mut u64;
+        let attr = val & !ARM64_ADDR_MASK;
+        if level == 1 {
+            let base = val & 0x0000_FFFF_C000_0000;
+            for i in 0..512u64 {
+                unsafe { *tbl.add(i as usize) = (base + (i << 21)) | attr };
+            }
+        } else {
+            let base = val & 0x0000_FFFF_FFE0_0000;
+            let page_attr = attr | ARM64_DESC_TABLE_OR_PAGE;
+            for i in 0..512u64 {
+                unsafe { *tbl.add(i as usize) = (base + (i << 12)) | page_attr };
+            }
+        }
+        unsafe { *entry = (tbl as u64 & ARM64_ADDR_MASK) | ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE };
+        tbl
     } else {
         let frame = pool.alloc_pages(1);
         unsafe { *entry = (frame & ARM64_ADDR_MASK) | ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE };
         frame as *mut u64
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn map_2m_el1(pool: &mut Pool, l0: *mut u64, virt: u64, phys: u64, block_flags: u64) {
+    let i0 = ((virt >> 39) & 0x1FF) as usize;
+    let i1 = ((virt >> 30) & 0x1FF) as usize;
+    let i2 = ((virt >> 21) & 0x1FF) as usize;
+    unsafe {
+        let l1 = ensure_tbl_arm64(pool, l0.add(i0), 0);
+        let l2 = ensure_tbl_arm64(pool, l1.add(i1), 1);
+        *l2.add(i2) = (phys & 0x0000_FFFF_FFE0_0000) | block_flags;
     }
 }
 
@@ -583,9 +719,9 @@ fn map_4k_el1(pool: &mut Pool, l0: *mut u64, virt: u64, phys: u64, desc_flags: u
     let i2 = ((virt >> 21) & 0x1FF) as usize;
     let i3 = ((virt >> 12) & 0x1FF) as usize;
     unsafe {
-        let l1 = ensure_tbl_arm64(pool, l0.add(i0));
-        let l2 = ensure_tbl_arm64(pool, l1.add(i1));
-        let l3 = ensure_tbl_arm64(pool, l2.add(i2));
+        let l1 = ensure_tbl_arm64(pool, l0.add(i0), 0);
+        let l2 = ensure_tbl_arm64(pool, l1.add(i1), 1);
+        let l3 = ensure_tbl_arm64(pool, l2.add(i2), 2);
         *l3.add(i3) = (phys & ARM64_ADDR_MASK) | desc_flags;
     }
 }
@@ -598,39 +734,116 @@ fn build_and_enable_arm64_mmu(
     kernel_virt_base: u64,
     kernel_phys_base: u64,
     kernel_pages: usize,
+    mmap_buf_phys: u64,
+    map_size: usize,
+    desc_size: usize,
 ) {
     let ttbr0_l0 = pool.alloc_pages(1) as *mut u64;
     let ttbr1_l0 = pool.alloc_pages(1) as *mut u64;
 
-    // 1. Identity map 0..16 GiB via TTBR0_EL1 (2 MiB Normal WB blocks) for safe EL1 transition.
-    let id_l1 = unsafe { ensure_tbl_arm64(pool, ttbr0_l0.add(0)) };
-    for g in 0..16u64 {
-        let l2 = unsafe { ensure_tbl_arm64(pool, id_l1.add(g as usize)) };
-        for i in 0..512u64 {
-            let paddr = (g * 512 + i) << 21;
-            unsafe { *l2.add(i as usize) = paddr | ARM64_BLOCK_2M_NORMAL };
-        }
+    // 1. Identity map 0..16 GiB via TTBR0_EL1 (2 MiB Normal WB for 0..1G, 1 GiB blocks for 1..16G)
+    //    for safe MMU-on transition and secondary core physical trampoline handoff.
+    let id_l1 = unsafe { ensure_tbl_arm64(pool, ttbr0_l0.add(0), 0) };
+    let id_l2_0 = unsafe { ensure_tbl_arm64(pool, id_l1.add(0), 1) };
+    for i in 0..512u64 {
+        let paddr = i << 21;
+        unsafe { *id_l2_0.add(i as usize) = paddr | ARM64_BLOCK_2M_NORMAL };
+    }
+    for g in 1..16u64 {
+        unsafe { *id_l1.add(g as usize) = (g << 30) | ARM64_BLOCK_1G_NORMAL };
     }
 
-    // 2. Map 16 GiB HHDM at HHDM_BASE (0xFFFF_8000_0000_0000) via TTBR1_EL1.
-    //    Use Device-nGnRE for 0..1 GiB (GIC/PL011 MMIO) and Normal WB for 1..16 GiB DRAM.
+    // 2. Map full 0..1 TiB HHDM at HHDM_BASE (0xFFFF_8000_0000_0000) via TTBR1_EL1:
+    //    - 0..1 GiB: 2 MiB Device-nGnRE blocks (GIC, PL011, low PCIe ECAM/MMIO)
+    //    - 1..256 GiB: 1 GiB Normal WB blocks (RAM)
+    //    - 256..512 GiB: 1 GiB Device-nGnRE blocks (QEMU virt high PCIe ECAM at 0x40_1000_0000)
+    //    - 512..1024 GiB: 1 GiB Device-nGnRE blocks (QEMU virt high PCIe MMIO at 0x80_0000_0000)
     let hhdm_i0 = ((HHDM_BASE >> 39) & 0x1FF) as usize;
-    let hhdm_l1 = unsafe { ensure_tbl_arm64(pool, ttbr1_l0.add(hhdm_i0)) };
-    for g in 0..16u64 {
-        let l2 = unsafe { ensure_tbl_arm64(pool, hhdm_l1.add(g as usize)) };
-        let block_attr = if g == 0 {
-            ARM64_BLOCK_2M_DEVICE
-        } else {
-            ARM64_BLOCK_2M_NORMAL
-        };
-        for i in 0..512u64 {
-            let paddr = (g * 512 + i) << 21;
-            unsafe { *l2.add(i as usize) = paddr | block_attr };
+    let hhdm_l1_lo = unsafe { ensure_tbl_arm64(pool, ttbr1_l0.add(hhdm_i0), 0) };
+    let hhdm_l2_0 = unsafe { ensure_tbl_arm64(pool, hhdm_l1_lo.add(0), 1) };
+    for i in 0..512u64 {
+        let paddr = i << 21;
+        unsafe { *hhdm_l2_0.add(i as usize) = paddr | ARM64_BLOCK_2M_DEVICE };
+    }
+    for g in 1..256u64 {
+        unsafe { *hhdm_l1_lo.add(g as usize) = (g << 30) | ARM64_BLOCK_1G_NORMAL };
+    }
+    for g in 256..512u64 {
+        unsafe { *hhdm_l1_lo.add(g as usize) = (g << 30) | ARM64_BLOCK_1G_DEVICE };
+    }
+    let hhdm_l1_hi = unsafe { ensure_tbl_arm64(pool, ttbr1_l0.add(hhdm_i0 + 1), 0) };
+    for g in 0..512u64 {
+        let paddr = (512 + g) << 30;
+        unsafe { *hhdm_l1_hi.add(g as usize) = paddr | ARM64_BLOCK_1G_DEVICE };
+    }
+
+    // 3. Refine HHDM & identity map from UEFI Memory Map (handles RAM above 256 GiB, DRAM in 0..1G,
+    //    EfiMemoryMappedIO in 1..256G, and any firmware region >= 1 TiB).
+    if desc_size >= core::mem::size_of::<EfiMemoryDescriptor>() && map_size > 0 {
+        let count = map_size / desc_size;
+        for idx in 0..count {
+            let ent = unsafe {
+                &*((mmap_buf_phys + (idx * desc_size) as u64) as *const EfiMemoryDescriptor)
+            };
+            if ent.number_of_pages == 0 {
+                continue;
+            }
+            let is_mmio = ent.kind == 11 || ent.kind == 12;
+            let is_dram = matches!(ent.kind, 1..=7);
+            let is_loader_or_rt = matches!(ent.kind, 1..=6);
+            let pa_start = ent.physical_start;
+            let needs_hhdm = if is_mmio {
+                (pa_start >= (1u64 << 30) && pa_start < (256u64 << 30)) || pa_start >= (1024u64 << 30)
+            } else if is_dram {
+                pa_start < (1u64 << 30) || pa_start >= (256u64 << 30)
+            } else {
+                false
+            };
+            if needs_hhdm {
+                let pages = ent.number_of_pages.min(4 * 1024 * 1024);
+                let blk_attr = if is_mmio {
+                    ARM64_BLOCK_2M_DEVICE
+                } else {
+                    ARM64_BLOCK_2M_NORMAL
+                };
+                let pg_attr = if is_mmio {
+                    ARM64_PAGE_4K_DEVICE
+                } else {
+                    ARM64_PAGE_4K_NORMAL
+                };
+                let mut p = 0u64;
+                while p < pages {
+                    let pa = pa_start + p * 4096;
+                    let rem = pages - p;
+                    if rem >= 512 && (pa & 0x1F_FFFF) == 0 {
+                        map_2m_el1(pool, ttbr1_l0, HHDM_BASE + pa, pa, blk_attr);
+                        p += 512;
+                    } else {
+                        map_4k_el1(pool, ttbr1_l0, HHDM_BASE + pa, pa, pg_attr);
+                        p += 1;
+                    }
+                }
+            }
+            if is_loader_or_rt && pa_start >= (16u64 << 30) {
+                let pages = ent.number_of_pages.min(1024 * 1024);
+                let mut p = 0u64;
+                while p < pages {
+                    let pa = pa_start + p * 4096;
+                    let rem = pages - p;
+                    if rem >= 512 && (pa & 0x1F_FFFF) == 0 {
+                        map_2m_el1(pool, ttbr0_l0, pa, pa, ARM64_BLOCK_2M_NORMAL);
+                        p += 512;
+                    } else {
+                        map_4k_el1(pool, ttbr0_l0, pa, pa, ARM64_PAGE_4K_NORMAL);
+                        p += 1;
+                    }
+                }
+            }
         }
     }
 
-    // 3. Ensure GOP framebuffer above 16 GiB is mapped Non-Cacheable / Write-Combining in HHDM.
-    if fb_base >= 16 * 1024 * 1024 * 1024 && fb_size > 0 {
+    // 4. Ensure GOP framebuffer anywhere in physical memory is mapped Non-Cacheable / WC in HHDM.
+    if fb_base != 0 && fb_size > 0 {
         let fb_pages = (fb_size + 4095) / 4096;
         for p in 0..fb_pages {
             let pa = fb_base + p * 4096;
@@ -638,7 +851,7 @@ fn build_and_enable_arm64_mmu(
         }
     }
 
-    // 4. Map AKB8 kernel payload into higher-half TTBR1_EL1 at ABANTO_KERNEL_BASE_VA.
+    // 5. Map AKB8 kernel payload into higher-half TTBR1_EL1 at ABANTO_KERNEL_BASE_VA.
     for p in 0..kernel_pages {
         map_4k_el1(
             pool,
@@ -649,7 +862,7 @@ fn build_and_enable_arm64_mmu(
         );
     }
 
-    // 5. Program MAIR_EL1, TCR_EL1 (48-bit VA, 4 KiB granule), TTBR0_EL1, TTBR1_EL1, and enable MMU.
+    // 6. Program MAIR_EL1, TCR_EL1 (48-bit VA, 4 KiB granule), TTBR0_EL1, TTBR1_EL1, and enable MMU.
     #[cfg(not(kani))]
     unsafe {
         let mut mmfr0: u64;
@@ -826,9 +1039,9 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         }
     }
 
-    // 4. Pre-allocate 8 MiB scratch pool for page tables, kernel segments, and Limine structs
+    // 4. Pre-allocate 16 MiB scratch pool for page tables, kernel segments, and Limine structs
     let mut pool_phys = 0u64;
-    const POOL_PAGES: usize = 2048;
+    const POOL_PAGES: usize = 4096;
     if unsafe { ((*bs).allocate_pages)(0, 2, POOL_PAGES, &mut pool_phys) } != 0 {
         uefi_print(system_table, b"[ABANTO-UEFI] AllocatePages failed.\n");
         return 5;
@@ -893,23 +1106,44 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     #[cfg(target_arch = "x86_64")]
     {
         let pml4 = pool.alloc_pages(1) as *mut u64;
-        let pdpt_hhdm = pool.alloc_pages(1) as *mut u64;
+        let pdpt_low = pool.alloc_pages(1) as *mut u64;
+        let pd_0 = pool.alloc_pages(1) as *mut u64;
         unsafe {
-            *pml4.add(0) = (pdpt_hhdm as u64) | 3;
-            *pml4.add(256) = (pdpt_hhdm as u64) | 3;
+            *pml4.add(0) = (pdpt_low as u64) | 3;
+            *pml4.add(256) = (pdpt_low as u64) | 3;
+            *pdpt_low.add(0) = (pd_0 as u64) | 3;
         }
-        // Map 16 GiB HHDM + Identity using 2 MiB pages
-        for g in 0..16u64 {
-            let pd = pool.alloc_pages(1) as *mut u64;
-            unsafe { *pdpt_hhdm.add(g as usize) = (pd as u64) | 3 };
-            for i in 0..512u64 {
-                let paddr = ((g * 512 + i) << 21) | 0x83;
-                unsafe { *pd.add(i as usize) = paddr };
+        // Always keep 0..1 GiB mapped with 2 MiB pages
+        for i in 0..512u64 {
+            let paddr = (i << 21) | 0x83;
+            unsafe { *pd_0.add(i as usize) = paddr };
+        }
+        if has_page1gb() {
+            // Map 1 GiB..1 TiB directly across pml4[256] (0..512G) and pml4[257] (512G..1T)
+            let pdpt_hi = pool.alloc_pages(1) as *mut u64;
+            unsafe { *pml4.add(257) = (pdpt_hi as u64) | 3 };
+            for g in 1..512u64 {
+                unsafe { *pdpt_low.add(g as usize) = (g << 30) | 0x83 };
+            }
+            for g in 0..512u64 {
+                unsafe { *pdpt_hi.add(g as usize) = ((512 + g) << 30) | 0x83 };
+            }
+        } else {
+            // Fallback without 1 GiB pages: map 1..64 GiB with 2 MiB pages
+            for g in 1..64u64 {
+                let pd = pool.alloc_pages(1) as *mut u64;
+                unsafe { *pdpt_low.add(g as usize) = (pd as u64) | 3 };
+                for i in 0..512u64 {
+                    let paddr = ((g * 512 + i) << 21) | 0x83;
+                    unsafe { *pd.add(i as usize) = paddr };
+                }
             }
         }
 
-        // Ensure GOP FB is mapped in HHDM if above 16 GiB
-        if fb_base >= 16 * 1024 * 1024 * 1024 {
+        map_uefi_memmap_x86(&mut pool, pml4, mmap_buf_phys, map_size, desc_size);
+
+        // Ensure GOP FB is mapped in HHDM regardless of physical BAR location
+        if fb_base != 0 {
             let fb_pages = ((fb_pitch as u64 * fb_h as u64) + 4095) / 4096;
             for p in 0..fb_pages {
                 let pa = fb_base + p * 4096;
@@ -950,6 +1184,9 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
             virt_min,
             kernel_phys_base,
             pages,
+            mmap_buf_phys,
+            map_size,
+            desc_size,
         );
     }
 

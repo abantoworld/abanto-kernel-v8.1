@@ -289,6 +289,34 @@ extern "C" fn bridge_spin_pause() {
     core::hint::spin_loop();
 }
 
+extern "C" fn bridge_pci_ecam_read32(
+    ecam_va: u64,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u16,
+) -> u32 {
+    if ecam_va >= 0x1000 {
+        let off = (offset & 0xFFC) as u64;
+        return unsafe { core::ptr::read_volatile((ecam_va.wrapping_add(off)) as *const u32) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    {
+        let addr: u32 = 0x8000_0000
+            | ((bus as u32) << 16)
+            | (((dev as u32) & 0x1F) << 11)
+            | (((func as u32) & 0x07) << 8)
+            | ((offset as u32) & 0xFC);
+        bridge_io_port_write(0x0CF8, 4, addr);
+        bridge_io_port_read(0x0CFC, 4)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (bus, dev, func, offset);
+        0xFFFF_FFFF
+    }
+}
+
 extern "C" fn bridge_cpu_halt() {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
@@ -328,6 +356,7 @@ pub static DEFAULT_BRIDGE_API: AbantoBridgeApi = AbantoBridgeApi {
     timer_ticks: bridge_timer_ticks,
     spin_pause: bridge_spin_pause,
     cpu_halt: bridge_cpu_halt,
+    pci_ecam_read32: bridge_pci_ecam_read32,
 };
 
 /// Returns a static reference to the host-native [`AbantoBridgeApi`] vDSO table.
