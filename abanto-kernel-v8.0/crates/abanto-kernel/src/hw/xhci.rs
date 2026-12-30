@@ -1511,51 +1511,80 @@ pub fn poll_all_input_sources() -> usize {
         total += 1;
     }
 
-    // 2. Drain PS/2 i8042 keyboard scancodes (delegate AUX/mouse bytes to active `.adm` poller,
+    // 2. Drain PS/2 i8042 keyboard scancodes (x86_64 only; delegate AUX/mouse bytes to active `.adm` poller,
     // and drain stale AUX bytes if still stuck so keyboard scancodes behind them never freeze).
-    let ps2_mouse_active = crate::proc::adm_mgr::has_active_ps2_mouse_driver()
-        || crate::proc::adm_mgr::has_active_hybrid_input_driver();
     let mut polled_drivers_early = false;
-    for _ in 0..16 {
-        let status = unsafe { crate::arch::serial::inb(0x64) };
-        if (status & 0x01) == 0 {
-            break;
-        }
-        if (status & 0x20) != 0 {
-            if ps2_mouse_active {
-                if !polled_drivers_early {
-                    total += crate::proc::adm_mgr::poll_registered_input_drivers();
-                    polled_drivers_early = true;
-                }
-                let recheck = unsafe { crate::arch::serial::inb(0x64) };
-                if (recheck & 0x21) != 0x21 {
-                    continue;
-                }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ps2_mouse_active = crate::proc::adm_mgr::has_active_ps2_mouse_driver()
+            || crate::proc::adm_mgr::has_active_hybrid_input_driver();
+        for _ in 0..16 {
+            let status = unsafe { crate::hal::port_inb(0x64) };
+            if (status & 0x01) == 0 {
+                break;
             }
-            // No active mouse consumer drained this AUX byte; clear it so keyboard never deadlocks.
-            let _ = unsafe { crate::arch::serial::inb(0x60) };
-            continue;
-        }
-        let data = unsafe { crate::arch::serial::inb(0x60) };
-        if data == 0xE0 {
-            unsafe { PS2_E0_PREFIX = true };
-            continue;
-        }
-        let is_e0 = unsafe {
-            let prev = PS2_E0_PREFIX;
-            PS2_E0_PREFIX = false;
-            prev
-        };
-        if is_e0 {
+            if (status & 0x20) != 0 {
+                if ps2_mouse_active {
+                    if !polled_drivers_early {
+                        total += crate::proc::adm_mgr::poll_registered_input_drivers();
+                        polled_drivers_early = true;
+                    }
+                    let recheck = unsafe { crate::hal::port_inb(0x64) };
+                    if (recheck & 0x21) != 0x21 {
+                        continue;
+                    }
+                }
+                // No active mouse consumer drained this AUX byte; clear it so keyboard never deadlocks.
+                let _ = unsafe { crate::hal::port_inb(0x60) };
+                continue;
+            }
+            let data = unsafe { crate::hal::port_inb(0x60) };
+            if data == 0xE0 {
+                unsafe { PS2_E0_PREFIX = true };
+                continue;
+            }
+            let is_e0 = unsafe {
+                let prev = PS2_E0_PREFIX;
+                PS2_E0_PREFIX = false;
+                prev
+            };
+            if is_e0 {
+                match data {
+                    0x1D => unsafe { PS2_CTRL_HELD = true },
+                    0x9D => unsafe { PS2_CTRL_HELD = false },
+                    0x38 => unsafe { PS2_ALT_HELD = true },
+                    0xB8 => unsafe { PS2_ALT_HELD = false },
+                    0x5B | 0x5C => unsafe { PS2_META_HELD = true },
+                    0xDB | 0xDC => unsafe { PS2_META_HELD = false },
+                    sc if (sc & 0x80) == 0 => {
+                        let (hid_usage, ascii) = ps2_extended_to_hid_ascii(sc);
+                        if ascii != 0 || hid_usage != 0 {
+                            let mut ev = AsutraInputEvent::EMPTY;
+                            ev.kind = InputEventKind::KeyPress as u16;
+                            ev.hid_usage = hid_usage;
+                            ev.ascii = ascii;
+                            ev.modifiers = ps2_modifiers();
+                            let _ = ring.push_event(ev);
+                            total += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match data {
+                0x2A | 0x36 => unsafe { PS2_SHIFT_HELD = true },
+                0xAA | 0xB6 => unsafe { PS2_SHIFT_HELD = false },
                 0x1D => unsafe { PS2_CTRL_HELD = true },
                 0x9D => unsafe { PS2_CTRL_HELD = false },
                 0x38 => unsafe { PS2_ALT_HELD = true },
                 0xB8 => unsafe { PS2_ALT_HELD = false },
-                0x5B | 0x5C => unsafe { PS2_META_HELD = true },
-                0xDB | 0xDC => unsafe { PS2_META_HELD = false },
+                0x3A => unsafe { PS2_CAPS_LOCK = !PS2_CAPS_LOCK },
+                0x45 => unsafe { PS2_NUM_LOCK = !PS2_NUM_LOCK },
                 sc if (sc & 0x80) == 0 => {
-                    let (hid_usage, ascii) = ps2_extended_to_hid_ascii(sc);
+                    let (shift, caps, numlock) =
+                        unsafe { (PS2_SHIFT_HELD, PS2_CAPS_LOCK, PS2_NUM_LOCK) };
+                    let (hid_usage, ascii) = ps2_scancode_to_hid_ascii(sc, shift, caps, numlock);
                     if ascii != 0 || hid_usage != 0 {
                         let mut ev = AsutraInputEvent::EMPTY;
                         ev.kind = InputEventKind::KeyPress as u16;
@@ -1568,34 +1597,9 @@ pub fn poll_all_input_sources() -> usize {
                 }
                 _ => {}
             }
-            continue;
-        }
-        match data {
-            0x2A | 0x36 => unsafe { PS2_SHIFT_HELD = true },
-            0xAA | 0xB6 => unsafe { PS2_SHIFT_HELD = false },
-            0x1D => unsafe { PS2_CTRL_HELD = true },
-            0x9D => unsafe { PS2_CTRL_HELD = false },
-            0x38 => unsafe { PS2_ALT_HELD = true },
-            0xB8 => unsafe { PS2_ALT_HELD = false },
-            0x3A => unsafe { PS2_CAPS_LOCK = !PS2_CAPS_LOCK },
-            0x45 => unsafe { PS2_NUM_LOCK = !PS2_NUM_LOCK },
-            sc if (sc & 0x80) == 0 => {
-                let (shift, caps, numlock) =
-                    unsafe { (PS2_SHIFT_HELD, PS2_CAPS_LOCK, PS2_NUM_LOCK) };
-                let (hid_usage, ascii) = ps2_scancode_to_hid_ascii(sc, shift, caps, numlock);
-                if ascii != 0 || hid_usage != 0 {
-                    let mut ev = AsutraInputEvent::EMPTY;
-                    ev.kind = InputEventKind::KeyPress as u16;
-                    ev.hid_usage = hid_usage;
-                    ev.ascii = ascii;
-                    ev.modifiers = ps2_modifiers();
-                    let _ = ring.push_event(ev);
-                    total += 1;
-                }
-            }
-            _ => {}
         }
     }
+    let _ = &mut polled_drivers_early;
 
     // 3. Poll active independent `.adm` input drivers (`hybrid_input.adm`, `ps2_mouse.adm`, `usb_xhci_hid.adm`)
     if !polled_drivers_early {

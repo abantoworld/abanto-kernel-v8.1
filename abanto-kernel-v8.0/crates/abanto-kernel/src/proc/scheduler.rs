@@ -16,8 +16,8 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
     let cpu = current_cpu();
     let cur_idx = cpu.current_domain_idx.load(Ordering::Acquire);
     if cur_idx == NO_DOMAIN_IDX || cur_idx == ADM_SANDBOX_CPU_IDX {
-        if crate::arch::apic::tsc_deadline_active() {
-            crate::arch::apic::arm_chronopulse_ms(2);
+        if crate::hal::high_res_timer_active() {
+            crate::hal::arm_timer_ms(2);
         }
         return 0;
     }
@@ -25,8 +25,8 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
     let prev = cpu.remaining_quantum.load(Ordering::Acquire);
     if prev > 1 {
         cpu.remaining_quantum.store(prev - 1, Ordering::Release);
-        if crate::arch::apic::tsc_deadline_active() {
-            crate::arch::apic::arm_chronopulse_ms(2);
+        if crate::hal::high_res_timer_active() {
+            crate::hal::arm_timer_ms(2);
         }
         return 0;
     }
@@ -40,8 +40,8 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
             cpu.current_domain_idx
                 .store(next_idx as u32, Ordering::Release);
             cpu.remaining_quantum.store(next_quantum, Ordering::Release);
-            if crate::arch::apic::tsc_deadline_active() {
-                crate::arch::apic::arm_chronopulse_ms((next_quantum.max(1) as u64) * 2);
+            if crate::hal::high_res_timer_active() {
+                crate::hal::arm_timer_ms((next_quantum.max(1) as u64) * 2);
             }
             *frame = next_frame;
             next_cr3
@@ -49,8 +49,8 @@ pub fn on_timer_tick_preempt(frame: &mut TrapFrame) -> u64 {
         None => {
             let base_q = crate::proc::ai_shield::AiBehavioralShield::BASE_QUANTUM_TICKS;
             cpu.remaining_quantum.store(base_q, Ordering::Release);
-            if crate::arch::apic::tsc_deadline_active() {
-                crate::arch::apic::arm_chronopulse_ms((base_q.max(1) as u64) * 2);
+            if crate::hal::high_res_timer_active() {
+                crate::hal::arm_timer_ms((base_q.max(1) as u64) * 2);
             }
             0
         }
@@ -69,7 +69,7 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
     let my_ptr = cpu as *const crate::arch::smp::CpuLocal as u64;
 
     loop {
-        crate::arch::apic::process_local_tlb_shootdown();
+        crate::hal::process_local_tlb_shootdown();
         crate::proc::domain::poll_wakeup_events_for_smp(cpu_idx);
 
         if let Some(dom_id) = crate::proc::domain::pop_local_runqueue(cpu_idx)
@@ -82,12 +82,12 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
                 cpu.current_domain_idx
                     .store(dom_idx as u32, Ordering::Release);
                 cpu.remaining_quantum.store(quantum, Ordering::Release);
-                if crate::arch::apic::tsc_deadline_active() {
-                    crate::arch::apic::arm_chronopulse_ms((quantum.max(1) as u64) * 2);
+                if crate::hal::high_res_timer_active() {
+                    crate::hal::arm_timer_ms((quantum.max(1) as u64) * 2);
                 }
                 unsafe {
                     crate::proc::domain::restore_domain_xsave(dom_idx);
-                    crate::arch::cpu::enter_ring3_trapframe(cr3_val, my_ptr, &frame);
+                    crate::hal::enter_user_trapframe(cr3_val, my_ptr, &frame);
                 }
             }
             continue;
@@ -95,11 +95,11 @@ pub fn ap_scheduler_loop(cpu_idx: usize) -> ! {
 
         crate::proc::epoch::epoch_quiescent_checkpoint();
         cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
-        if crate::arch::apic::tsc_deadline_active() {
-            crate::arch::apic::arm_chronopulse_ms(16);
+        if crate::hal::high_res_timer_active() {
+            crate::hal::arm_timer_ms(16);
         }
         unsafe {
-            crate::arch::cpu::wait_for_irq_wake();
+            crate::hal::wait_for_irq_wake();
         }
     }
 }

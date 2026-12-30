@@ -1,12 +1,11 @@
 //! Ring-3 Domain Isolation, Capability Table, Zero-Copy IPC & Syscall Dispatcher
 
 use crate::arch::cpu::{
-    enter_ring3_trapframe, halt_forever, irq_pending_mask, take_irq_pending,
-    timer_irq_ticks, xsave_restore, xsave_save, TrapFrame, XSaveArea, IRQ_BIT_DOORBELL,
-    IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET, IRQ_BIT_TIMER, USER_CS, USER_DS,
+    irq_pending_mask, take_irq_pending, timer_irq_ticks, xsave_restore, xsave_save, TrapFrame,
+    XSaveArea, IRQ_BIT_DOORBELL, IRQ_BIT_INPUT, IRQ_BIT_IO, IRQ_BIT_NET, IRQ_BIT_TIMER,
 };
-use crate::arch::serial::write_bytes;
 use crate::arch::smp::{self, ADM_SANDBOX_CPU_IDX, NO_DOMAIN_IDX};
+use crate::hal::{self, TrapFrameOps};
 use crate::hw::{gpu, nic, nvme, xhci};
 use crate::mm::frame::{alloc_frame, hhdm_offset};
 use crate::mm::frame::hhdm_offset as _hhdm;
@@ -326,7 +325,7 @@ fn ipc_lock_acquire() {
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        crate::arch::apic::process_local_tlb_shootdown();
+        hal::process_local_tlb_shootdown();
         core::hint::spin_loop();
     }
 }
@@ -367,7 +366,7 @@ impl CoreSchedGuard {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            crate::arch::apic::process_local_tlb_shootdown();
+            hal::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
         Self {
@@ -412,7 +411,7 @@ impl CoreSchedGuard {
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
-                crate::arch::apic::process_local_tlb_shootdown();
+                hal::process_local_tlb_shootdown();
                 core::hint::spin_loop();
             }
             self.active = true;
@@ -480,7 +479,7 @@ fn wait_and_claim_adm_sandbox(guard: &mut CoreSchedGuard) {
         .is_err()
     {
         guard.release_now();
-        crate::arch::apic::process_local_tlb_shootdown();
+        hal::process_local_tlb_shootdown();
         core::hint::spin_loop();
         guard.reacquire();
     }
@@ -769,14 +768,7 @@ pub fn register_domain(
         core::ptr::write_volatile(handoff_dst, handoff);
 
         let mut frame = TrapFrame::ZERO;
-        frame.rip = entry_rip;
-        frame.rcx = entry_rip;
-        frame.rflags = 0x202;
-        frame.r11 = 0x202;
-        frame.rsp = stack_top;
-        frame.rdi = handoff_vaddr;
-        frame.cs = USER_CS as u64;
-        frame.ss = USER_DS as u64;
+        frame.init_user_entry(entry_rip, stack_top, handoff_vaddr, false);
 
         let stack_bytes = (32 * 1024) as u32;
         let stack_base = (stack_top.saturating_add(8)).saturating_sub(stack_bytes as u64);
@@ -843,7 +835,7 @@ pub fn start_first_domain() -> ! {
     unsafe {
         if DOMAIN_COUNT == 0 {
             crate::kprintln!("[KERNEL] No runnable Ring-3 domains loaded; halting.");
-            halt_forever();
+            hal::halt_forever();
         }
 
         // Release all AP cores so they can pull/steal ready domains (e.g. asutra-gui.aui) concurrently
@@ -856,7 +848,7 @@ pub fn start_first_domain() -> ! {
             Some(v) => v,
             None => {
                 crate::kprintln!("[AI-SHIELD] Initial domain quarantined or busy; halting.");
-                halt_forever();
+                hal::halt_forever();
             }
         };
 
@@ -868,12 +860,12 @@ pub fn start_first_domain() -> ! {
             "[RING3] Entering {:?} on CPU #0 cr3={:#x} rip={:#x} rsp={:#x} handoff={:#x}",
             DOMAINS[dom_idx].role,
             DOMAINS[dom_idx].space.pml4_phys,
-            frame.rip,
-            frame.rsp,
+            frame.ip(),
+            frame.sp(),
             DOMAINS[dom_idx].handoff_vaddr
         );
         xsave_restore(&DOMAINS[dom_idx].xsave);
-        enter_ring3_trapframe(cr3_val, smp::current_cpu_ptr(), &frame);
+        hal::enter_user_trapframe(cr3_val, smp::current_cpu_ptr(), &frame);
     }
 }
 
@@ -983,7 +975,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 let len = (arg2 as usize).min(kbuf.len());
                 match read_user_slice(dom, arg1, len, &mut kbuf) {
                     Ok(slice) => {
-                        write_bytes(slice);
+                        hal::write_console_bytes(slice);
                         frame.rax = slice.len() as u64;
                     }
                     Err(e) => frame.rax = e as i64 as u64,
@@ -2099,16 +2091,10 @@ unsafe fn setup_adm_sandbox_dcb(sb: &adm_mgr::PreparedSandbox) -> bool {
             dcb.caps[i] = sb.caps[i];
         }
         dcb.cap_count = cnt;
-        let rflags = if sb.pkg_kind == PKG_KIND_ADM { 0x3202 } else { 0x202 };
+        let allow_io = sb.pkg_kind == PKG_KIND_ADM;
         dcb.frame = TrapFrame::ZERO;
-        dcb.frame.rip = sb.entry_rip;
-        dcb.frame.rcx = sb.entry_rip;
-        dcb.frame.rflags = rflags;
-        dcb.frame.r11 = rflags;
-        dcb.frame.rsp = sb.stack_top;
-        dcb.frame.rdi = sb.context_vaddr;
-        dcb.frame.cs = USER_CS as u64;
-        dcb.frame.ss = USER_DS as u64;
+        dcb.frame
+            .init_user_entry(sb.entry_rip, sb.stack_top, sb.context_vaddr, allow_io);
         dcb.xsave.init_default();
         true
     }
@@ -2646,12 +2632,12 @@ unsafe fn switch_to_next_domain(
             lock_guard.release_now();
             cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
             if irq_pending_mask() == 0 && !any_per_core_queue_nonempty() {
-                if crate::arch::apic::tsc_deadline_active() {
-                    crate::arch::apic::arm_chronopulse_ms(16);
+                if hal::high_res_timer_active() {
+                    hal::arm_timer_ms(16);
                 }
-                crate::arch::cpu::wait_for_irq_wake();
+                hal::wait_for_irq_wake();
             }
-            crate::arch::apic::process_local_tlb_shootdown();
+            hal::process_local_tlb_shootdown();
             lock_guard.reacquire();
             if take_irq_pending(IRQ_BIT_INPUT) {
                 let _ = xhci::poll_all_input_sources();
@@ -2662,7 +2648,7 @@ unsafe fn switch_to_next_domain(
 
         lock_guard.release_now();
         crate::kprintln!("[KERNEL] All Ring-3 domains exited or quarantined. System idle.");
-        halt_forever();
+        hal::halt_forever();
     }
 }
 
@@ -2821,13 +2807,8 @@ unsafe fn kernel_sys_clone(dom: &DomainControlBlock, entry_rip: u64, child_rsp: 
 
         let new_id = 9000u64 + (idx as u64);
         let mut new_frame = dom.frame;
-        new_frame.rip = entry_rip;
-        new_frame.rsp = child_rsp;
-        new_frame.rdi = arg;
-        new_frame.rax = 0;
-        new_frame.cs = USER_CS as u64;
-        new_frame.ss = USER_DS as u64;
-        new_frame.rflags = 0x202;
+        new_frame.init_user_entry(entry_rip, child_rsp, arg, false);
+        new_frame.set_ret_val(0);
 
         DOMAINS[idx] = DomainControlBlock {
             id: new_id,

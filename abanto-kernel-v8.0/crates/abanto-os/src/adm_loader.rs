@@ -12,12 +12,45 @@
 
 use crate::afs_v30::MAX_VFS_IO_BYTES;
 use abanto_abi::module_format::fnv1a_64;
-use abanto_abi::module_lifecycle::{AbantoWxTrailer, ADM_MAGIC, ADM_VERSION};
+use abanto_abi::module_lifecycle::{
+    AbantoWxTrailer, ABANTO_ARCH_AARCH64, ABANTO_ARCH_LEGACY_X64, ABANTO_ARCH_X86_64, ADM_MAGIC,
+    ADM_VERSION,
+};
 use abanto_sdk::pqc_adm::{
     is_adm_pqc_signed, unseal_adm_pqc_in_place, verify_adm_pqc_signature, AdmPqcError,
     ADM_SEC_FLAG_SEALED,
 };
 use abanto_sdk::pqc_aep::zeroize_bytes;
+
+#[inline(always)]
+const fn host_arch_id() -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ABANTO_ARCH_X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        ABANTO_ARCH_AARCH64
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        ABANTO_ARCH_LEGACY_X64
+    }
+}
+
+#[inline(always)]
+fn check_wx_target_arch(raw: &[u8], payload_end: usize) -> Result<u16, AdmLoadError> {
+    if let Some(wx) = AbantoWxTrailer::parse_after_payload(raw, payload_end) {
+        if !wx.is_compatible_with(host_arch_id()) {
+            return Err(AdmLoadError::UnsupportedArch(wx.target_arch));
+        }
+        return Ok(wx.target_arch);
+    }
+    if host_arch_id() == ABANTO_ARCH_AARCH64 {
+        return Err(AdmLoadError::UnsupportedArch(ABANTO_ARCH_LEGACY_X64));
+    }
+    Ok(ABANTO_ARCH_LEGACY_X64)
+}
 
 /// Isolated zero-heap static `.bss` staging pages for verifying and unsealing `.adm` drivers.
 static mut ADM_DOMAIN_PAGES: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
@@ -39,6 +72,7 @@ pub struct LoadedAdmInfo {
     pub bss_len: usize,
     pub text_pages: u32,
     pub rodata_pages: u32,
+    pub target_arch: u16,
     pub pqc_sealed: bool,
 }
 
@@ -55,6 +89,7 @@ pub enum AdmLoadError {
     UnsignedDriver,
     TamperDetected(AdmPqcError),
     DomainBufferTooSmall,
+    UnsupportedArch(u16),
 }
 
 impl AdmLoadError {
@@ -83,6 +118,7 @@ impl AdmLoadError {
             }
             Self::TamperDetected(_) => "ADM8 v2 PQC envelope validation failed",
             Self::DomainBufferTooSmall => "ADM8 payload exceeds isolated Ring-3 domain pages",
+            Self::UnsupportedArch(_) => "ADM8 driver target_arch does not match host CPU architecture",
         }
     }
 }
@@ -94,6 +130,14 @@ pub fn validate_adm_package(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
         return Err(AdmLoadError::UnsignedDriver);
     }
     let (hdr, env) = verify_adm_pqc_signature(raw).map_err(AdmLoadError::TamperDetected)?;
+    let trailer_off = raw.len().saturating_sub(32);
+    let target_arch = if AbantoWxTrailer::parse_after_payload(raw, trailer_off).is_some() {
+        check_wx_target_arch(raw, trailer_off)?
+    } else if host_arch_id() == ABANTO_ARCH_AARCH64 {
+        return Err(AdmLoadError::UnsupportedArch(ABANTO_ARCH_LEGACY_X64));
+    } else {
+        ABANTO_ARCH_LEGACY_X64
+    };
     Ok(LoadedAdmInfo {
         module_id: hdr.module_id,
         pci_vendor_id: hdr.pci_vendor_id,
@@ -104,6 +148,7 @@ pub fn validate_adm_package(raw: &[u8]) -> Result<LoadedAdmInfo, AdmLoadError> {
         bss_len: env.bss_len as usize,
         text_pages: env.reserved0 as u32,
         rodata_pages: env.reserved1 as u32,
+        target_arch,
         pqc_sealed: (env.sec_flags & ADM_SEC_FLAG_SEALED) != 0,
     })
 }
@@ -127,6 +172,15 @@ pub fn load_and_verify_adm_into_domain(
                 AdmLoadError::TamperDetected(e)
             }
         })?;
+    let trailer_off = raw.len().saturating_sub(32);
+    let target_arch = if AbantoWxTrailer::parse_after_payload(raw, trailer_off).is_some() {
+        check_wx_target_arch(raw, trailer_off).inspect_err(|_| zeroize_bytes(domain_pages))?
+    } else if host_arch_id() == ABANTO_ARCH_AARCH64 {
+        zeroize_bytes(domain_pages);
+        return Err(AdmLoadError::UnsupportedArch(ABANTO_ARCH_LEGACY_X64));
+    } else {
+        ABANTO_ARCH_LEGACY_X64
+    };
     Ok(LoadedAdmInfo {
         module_id: hdr.module_id,
         pci_vendor_id: hdr.pci_vendor_id,
@@ -137,6 +191,7 @@ pub fn load_and_verify_adm_into_domain(
         bss_len: env.bss_len as usize,
         text_pages: env.reserved0 as u32,
         rodata_pages: env.reserved1 as u32,
+        target_arch,
         pqc_sealed: (env.sec_flags & ADM_SEC_FLAG_SEALED) != 0,
     })
 }
@@ -188,7 +243,8 @@ pub fn build_kernel_adm_image(info: &LoadedAdmInfo) -> Option<&'static [u8]> {
         let data_pages =
             init_pages.saturating_sub(info.text_pages.saturating_add(info.rodata_pages));
         let bss_pages = ((info.bss_len + 4095) / 4096) as u32;
-        let trailer = AbantoWxTrailer::new(info.text_pages, info.rodata_pages, data_pages, bss_pages);
+        let trailer = AbantoWxTrailer::new(info.text_pages, info.rodata_pages, data_pages, bss_pages)
+            .with_arch(info.target_arch, 0);
         let t_off = 32 + total_mem;
         out[t_off..t_off + 32].copy_from_slice(&trailer.to_bytes());
         Some(&out[..t_off + 32])

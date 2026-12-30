@@ -1,31 +1,54 @@
-//! ABANTO-KERNEL v8.0 Native UEFI Bootloader (`BOOTX64.EFI`)
+//! ABANTO-KERNEL v8.0 Native UEFI Bootloader (`BOOTX64.EFI` / `BOOTAA64.EFI`)
 //!
-//! Zero-dependency `#![no_std]` UEFI PE32+ application targeting `x86_64-unknown-uefi`.
+//! Zero-dependency `#![no_std]` UEFI PE32+ application targeting
+//! `x86_64-unknown-uefi` and `aarch64-unknown-uefi`.
 //! Reads `\boot\abanto-kernel.akb`, `\boot\abanto-os.aos`, and `\boot\asutra-gui.aui`
-//! from the GPT FAT32 ESP, captures GOP framebuffer, ACPI RSDP, and UEFI Memory Map,
-//! constructs HHDM + Higher-Half AKB8 page tables, populates `.limine_requests`,
-//! and hands off directly to `abanto-kernel.akb`.
+//! from the GPT FAT32 ESP, captures GOP framebuffer, ACPI RSDP, FDT/DTB, and UEFI Memory Map,
+//! constructs HHDM + Higher-Half AKB8 page tables (`CR3`/`IA32_EFER` on x86_64;
+//! `MAIR_EL1`/`TCR_EL1`/`TTBR0_EL1`/`TTBR1_EL1` on AArch64), populates `AbantoHandoff` and
+//! `.limine_requests`, and hands off directly to `abanto-kernel.akb`.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use abanto_abi::module_format::{
-    AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
+    AbantoFatHeader, AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
 };
 use core::mem::size_of;
 use core::panic::PanicInfo;
 
 const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
 const EFI_PAGE_SIZE: usize = 4096;
+const ABANTO_HANDOFF_MAGIC: u64 = 0x4142_414E_544F_484F; // "ABANTOHO"
+const ABANTO_HANDOFF_VERSION: u32 = 1;
+const ABANTO_ARCH_X86_64: u16 = 1;
+const ABANTO_ARCH_AARCH64: u16 = 2;
 
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+#[cfg(target_arch = "aarch64")]
+const HOST_ARCH_ID: u16 = ABANTO_ARCH_AARCH64;
+#[cfg(not(target_arch = "aarch64"))]
+const HOST_ARCH_ID: u16 = ABANTO_ARCH_X86_64;
+
+#[inline(always)]
+fn halt_forever() -> ! {
     loop {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
         unsafe {
             core::arch::asm!("cli; hlt", options(nomem, nostack));
         }
+        #[cfg(all(target_arch = "aarch64", not(kani)))]
+        unsafe {
+            core::arch::asm!("msr daifset, #0xf", "wfe", options(nomem, nostack));
+        }
+        #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
+        core::hint::spin_loop();
     }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    halt_forever()
 }
 
 #[repr(C)]
@@ -70,6 +93,14 @@ const ACPI_10_GUID: EfiGuid = EfiGuid {
     data2: 0x2D88,
     data3: 0x11D3,
     data4: [0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D],
+};
+
+/// Standard UEFI Flattened Device Tree (DTB) Configuration Table GUID (`b1b621d5-f19c-41a5-830b-d9152c69aae0`).
+const EFI_DTB_TABLE_GUID: EfiGuid = EfiGuid {
+    data1: 0xB1B6_21D5,
+    data2: 0xF19C,
+    data3: 0x41A5,
+    data4: [0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0],
 };
 
 #[repr(C)]
@@ -268,6 +299,34 @@ struct LimineRsdpResp {
 }
 
 #[repr(C)]
+struct LimineDtbResp {
+    revision: u64,
+    dtb_ptr: *const u8,
+}
+
+/// Architecture-neutral boot handoff block populated by both `BOOTX64.EFI` and `BOOTAA64.EFI`.
+/// Passed directly in `x0` on AArch64 EL1 entry while also keeping `.limine_requests` populated.
+#[repr(C)]
+struct AbantoHandoff {
+    magic: u64,
+    version: u32,
+    target_arch: u16,
+    _pad: u16,
+    hhdm_base: u64,
+    kernel_phys_base: u64,
+    kernel_virt_base: u64,
+    rsdp_phys: u64,
+    dtb_phys: u64,
+    fb_base_phys: u64,
+    fb_width: u32,
+    fb_height: u32,
+    fb_pitch: u32,
+    fb_bpp: u32,
+    memmap_resp_va: u64,
+    module_resp_va: u64,
+}
+
+#[repr(C)]
 struct LimineFile {
     revision: u64,
     address: *const u8,
@@ -309,9 +368,7 @@ impl Pool {
         let addr = (self.next + 4095) & !4095;
         let bytes = (pages * 4096) as u64;
         if addr + bytes > self.end {
-            loop {
-                unsafe { core::arch::asm!("cli; hlt") };
-            }
+            halt_forever();
         }
         self.next = addr + bytes;
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, bytes as usize) };
@@ -402,6 +459,7 @@ fn read_esp_file(
     Some((buf_phys, total as u64))
 }
 
+#[cfg(target_arch = "x86_64")]
 fn map_4k(pool: &mut Pool, pml4: *mut u64, virt: u64, phys: u64, flags: u64) {
     let i4 = ((virt >> 39) & 0x1FF) as usize;
     let i3 = ((virt >> 30) & 0x1FF) as usize;
@@ -415,6 +473,7 @@ fn map_4k(pool: &mut Pool, pml4: *mut u64, virt: u64, phys: u64, flags: u64) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe fn ensure_tbl(pool: &mut Pool, entry: *mut u64) -> *mut u64 {
     let val = unsafe { *entry };
     if (val & 1) != 0 {
@@ -424,6 +483,204 @@ unsafe fn ensure_tbl(pool: &mut Pool, entry: *mut u64) -> *mut u64 {
         unsafe { *entry = frame | 3 };
         frame as *mut u64
     }
+}
+
+// AArch64 4-level translation table attributes (matching `abanto-kernel/src/arch/aarch64/paging.rs`):
+// Attr0 = Normal Write-Back (0xFF), Attr1 = Device-nGnRE (0x04), Attr2 = Normal NC/WC (0x44).
+#[cfg(target_arch = "aarch64")]
+const ARM64_MAIR_VALUE: u64 = (0xFF << 0) | (0x04 << 8) | (0x44 << 16);
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_VALID: u64 = 1 << 0;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_TABLE_OR_PAGE: u64 = 1 << 1;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_ATTR_NORMAL: u64 = 0 << 2;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_ATTR_DEVICE: u64 = 1 << 2;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_ATTR_NC: u64 = 2 << 2;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_AP_RW_EL1: u64 = 0b00 << 6;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_SH_INNER: u64 = 0b11 << 8;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_AF: u64 = 1 << 10;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_PXN: u64 = 1 << 53;
+#[cfg(target_arch = "aarch64")]
+const ARM64_DESC_UXN: u64 = 1 << 54;
+#[cfg(target_arch = "aarch64")]
+const ARM64_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+
+#[cfg(target_arch = "aarch64")]
+const ARM64_BLOCK_2M_NORMAL: u64 = ARM64_DESC_VALID
+    | ARM64_DESC_ATTR_NORMAL
+    | ARM64_DESC_AP_RW_EL1
+    | ARM64_DESC_SH_INNER
+    | ARM64_DESC_AF
+    | ARM64_DESC_UXN;
+#[cfg(target_arch = "aarch64")]
+const ARM64_BLOCK_2M_DEVICE: u64 = ARM64_DESC_VALID
+    | ARM64_DESC_ATTR_DEVICE
+    | ARM64_DESC_AP_RW_EL1
+    | ARM64_DESC_SH_INNER
+    | ARM64_DESC_AF
+    | ARM64_DESC_PXN
+    | ARM64_DESC_UXN;
+#[cfg(target_arch = "aarch64")]
+const ARM64_PAGE_4K_EXEC: u64 = ARM64_DESC_VALID
+    | ARM64_DESC_TABLE_OR_PAGE
+    | ARM64_DESC_ATTR_NORMAL
+    | ARM64_DESC_AP_RW_EL1
+    | ARM64_DESC_SH_INNER
+    | ARM64_DESC_AF
+    | ARM64_DESC_UXN;
+#[cfg(target_arch = "aarch64")]
+const ARM64_PAGE_4K_NC: u64 = ARM64_DESC_VALID
+    | ARM64_DESC_TABLE_OR_PAGE
+    | ARM64_DESC_ATTR_NC
+    | ARM64_DESC_AP_RW_EL1
+    | ARM64_DESC_SH_INNER
+    | ARM64_DESC_AF
+    | ARM64_DESC_PXN
+    | ARM64_DESC_UXN;
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ensure_tbl_arm64(pool: &mut Pool, entry: *mut u64) -> *mut u64 {
+    let val = unsafe { *entry };
+    if (val & (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE)) == (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE) {
+        (val & ARM64_ADDR_MASK) as *mut u64
+    } else {
+        let frame = pool.alloc_pages(1);
+        unsafe { *entry = (frame & ARM64_ADDR_MASK) | ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE };
+        frame as *mut u64
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn map_4k_el1(pool: &mut Pool, l0: *mut u64, virt: u64, phys: u64, desc_flags: u64) {
+    let i0 = ((virt >> 39) & 0x1FF) as usize;
+    let i1 = ((virt >> 30) & 0x1FF) as usize;
+    let i2 = ((virt >> 21) & 0x1FF) as usize;
+    let i3 = ((virt >> 12) & 0x1FF) as usize;
+    unsafe {
+        let l1 = ensure_tbl_arm64(pool, l0.add(i0));
+        let l2 = ensure_tbl_arm64(pool, l1.add(i1));
+        let l3 = ensure_tbl_arm64(pool, l2.add(i2));
+        *l3.add(i3) = (phys & ARM64_ADDR_MASK) | desc_flags;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn build_and_enable_arm64_mmu(
+    pool: &mut Pool,
+    fb_base: u64,
+    fb_size: u64,
+    kernel_virt_base: u64,
+    kernel_phys_base: u64,
+    kernel_pages: usize,
+) {
+    let ttbr0_l0 = pool.alloc_pages(1) as *mut u64;
+    let ttbr1_l0 = pool.alloc_pages(1) as *mut u64;
+
+    // 1. Identity map 0..16 GiB via TTBR0_EL1 (2 MiB Normal WB blocks) for safe EL1 transition.
+    let id_l1 = unsafe { ensure_tbl_arm64(pool, ttbr0_l0.add(0)) };
+    for g in 0..16u64 {
+        let l2 = unsafe { ensure_tbl_arm64(pool, id_l1.add(g as usize)) };
+        for i in 0..512u64 {
+            let paddr = (g * 512 + i) << 21;
+            unsafe { *l2.add(i as usize) = paddr | ARM64_BLOCK_2M_NORMAL };
+        }
+    }
+
+    // 2. Map 16 GiB HHDM at HHDM_BASE (0xFFFF_8000_0000_0000) via TTBR1_EL1.
+    //    Use Device-nGnRE for 0..1 GiB (GIC/PL011 MMIO) and Normal WB for 1..16 GiB DRAM.
+    let hhdm_i0 = ((HHDM_BASE >> 39) & 0x1FF) as usize;
+    let hhdm_l1 = unsafe { ensure_tbl_arm64(pool, ttbr1_l0.add(hhdm_i0)) };
+    for g in 0..16u64 {
+        let l2 = unsafe { ensure_tbl_arm64(pool, hhdm_l1.add(g as usize)) };
+        let block_attr = if g == 0 {
+            ARM64_BLOCK_2M_DEVICE
+        } else {
+            ARM64_BLOCK_2M_NORMAL
+        };
+        for i in 0..512u64 {
+            let paddr = (g * 512 + i) << 21;
+            unsafe { *l2.add(i as usize) = paddr | block_attr };
+        }
+    }
+
+    // 3. Ensure GOP framebuffer above 16 GiB is mapped Non-Cacheable / Write-Combining in HHDM.
+    if fb_base >= 16 * 1024 * 1024 * 1024 && fb_size > 0 {
+        let fb_pages = (fb_size + 4095) / 4096;
+        for p in 0..fb_pages {
+            let pa = fb_base + p * 4096;
+            map_4k_el1(pool, ttbr1_l0, HHDM_BASE + pa, pa, ARM64_PAGE_4K_NC);
+        }
+    }
+
+    // 4. Map AKB8 kernel payload into higher-half TTBR1_EL1 at ABANTO_KERNEL_BASE_VA.
+    for p in 0..kernel_pages {
+        map_4k_el1(
+            pool,
+            ttbr1_l0,
+            kernel_virt_base + (p as u64) * 4096,
+            kernel_phys_base + (p as u64) * 4096,
+            ARM64_PAGE_4K_EXEC,
+        );
+    }
+
+    // 5. Program MAIR_EL1, TCR_EL1 (48-bit VA, 4 KiB granule), TTBR0_EL1, TTBR1_EL1, and enable MMU.
+    #[cfg(not(kani))]
+    unsafe {
+        let mut mmfr0: u64;
+        core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
+        let ips = (mmfr0 & 0x7).min(5);
+        // T0SZ=16, IRGN0=WBWA(1), ORGN0=WBWA(1), SH0=IS(3), TG0=4K(0),
+        // T1SZ=16, IRGN1=WBWA(1), ORGN1=WBWA(1), SH1=IS(3), TG1=4K(2), IPS=PARange
+        let tcr: u64 = 16
+            | (0b01 << 8)
+            | (0b01 << 10)
+            | (0b11 << 12)
+            | (0b00 << 14)
+            | (16 << 16)
+            | (0b01 << 24)
+            | (0b01 << 26)
+            | (0b11 << 28)
+            | (0b10 << 30)
+            | (ips << 32);
+
+        let ttbr0_val = (ttbr0_l0 as u64) & ARM64_ADDR_MASK;
+        let ttbr1_val = (ttbr1_l0 as u64) & ARM64_ADDR_MASK;
+        let sctlr_set: u64 = (1 << 0) | (1 << 2) | (1 << 12); // M | C | I
+        let sctlr_clr: u64 = 1 << 19; // Clear WXN during boot handoff
+        let mut sctlr: u64;
+        core::arch::asm!(
+            "msr mair_el1, {mair}",
+            "msr tcr_el1, {tcr}",
+            "msr ttbr0_el1, {ttbr0}",
+            "msr ttbr1_el1, {ttbr1}",
+            "dsb ish",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            "mrs {sctlr}, sctlr_el1",
+            "orr {sctlr}, {sctlr}, {set_bits}",
+            "bic {sctlr}, {sctlr}, {clr_bits}",
+            "msr sctlr_el1, {sctlr}",
+            "isb",
+            mair = in(reg) ARM64_MAIR_VALUE,
+            tcr = in(reg) tcr,
+            ttbr0 = in(reg) ttbr0_val,
+            ttbr1 = in(reg) ttbr1_val,
+            set_bits = in(reg) sctlr_set,
+            clr_bits = in(reg) sctlr_clr,
+            sctlr = out(reg) sctlr,
+            options(nostack)
+        );
+    }
+    #[cfg(kani)]
+    let _ = (ttbr0_l0, ttbr1_l0);
 }
 
 fn utf16_lit<'a>(s: &[u8], out: &'a mut [u16; 64]) -> &'a [u16] {
@@ -438,6 +695,9 @@ fn utf16_lit<'a>(s: &[u8], out: &'a mut [u16; 64]) -> &'a [u16] {
 
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSystemTable) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    uefi_print(system_table, b"[ABANTO-UEFI] BOOTAA64.EFI online (AArch64 EL1); loading Tier 0-6 modules...\n");
+    #[cfg(not(target_arch = "aarch64"))]
     uefi_print(system_table, b"[ABANTO-UEFI] BOOTX64.EFI online; loading Tier 0-6 modules...\n");
 
     let bs = unsafe { (*system_table).boot_services };
@@ -469,7 +729,14 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         uefi_print(system_table, b"[ABANTO-UEFI] Missing \\boot\\abanto-kernel.akb\n");
         return 4;
     };
-    let raw_kernel = unsafe { core::slice::from_raw_parts(k_phys as *const u8, k_size as usize) };
+    let raw_kernel_file = unsafe { core::slice::from_raw_parts(k_phys as *const u8, k_size as usize) };
+    let raw_kernel = match AbantoFatHeader::resolve_slice(raw_kernel_file) {
+        Ok(slice) => slice,
+        Err(_) => {
+            uefi_print(system_table, b"[ABANTO-UEFI] Invalid FATK polyglot header/checksum in abanto-kernel.akb\n");
+            return 4;
+        }
+    };
     let Ok((khdr, kpayload)) = AbantoModuleHeader::parse(raw_kernel) else {
         uefi_print(system_table, b"[ABANTO-UEFI] Invalid AKB8 magic/checksum in abanto-kernel.akb\n");
         return 4;
@@ -519,18 +786,19 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         (0, 0, 0, 0)
     };
 
-    // 3. Locate ACPI RSDP
+    // 3. Locate ACPI RSDP and FDT/DTB (used on ARM64 UEFI platforms)
     let mut rsdp_phys = 0u64;
+    let mut dtb_phys = 0u64;
     let tbl_count = unsafe { (*system_table).number_of_table_entries };
     let tbl_ptr = unsafe { (*system_table).configuration_table };
     for i in 0..tbl_count {
         let ent = unsafe { &*tbl_ptr.add(i) };
         if ent.vendor_guid == ACPI_20_GUID {
             rsdp_phys = ent.vendor_table as u64;
-            break;
-        }
-        if ent.vendor_guid == ACPI_10_GUID && rsdp_phys == 0 {
+        } else if ent.vendor_guid == ACPI_10_GUID && rsdp_phys == 0 {
             rsdp_phys = ent.vendor_table as u64;
+        } else if ent.vendor_guid == EFI_DTB_TABLE_GUID && dtb_phys == 0 {
+            dtb_phys = ent.vendor_table as u64;
         }
     }
 
@@ -571,38 +839,20 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         }
     }
 
-    // Now own the hardware completely: build 4-level page tables & Limine structs
-    unsafe { core::arch::asm!("cli") };
+    // Now own the hardware completely: mask interrupts and build 4-level page tables
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    unsafe {
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
 
     let mut pool = Pool {
         next: pool_phys,
         end: pool_phys + (POOL_PAGES * 4096) as u64,
     };
-
-    let pml4 = pool.alloc_pages(1) as *mut u64;
-    let pdpt_hhdm = pool.alloc_pages(1) as *mut u64;
-    unsafe {
-        *pml4.add(0) = (pdpt_hhdm as u64) | 3;
-        *pml4.add(256) = (pdpt_hhdm as u64) | 3;
-    }
-    // Map 16 GiB HHDM + Identity using 2 MiB pages
-    for g in 0..16u64 {
-        let pd = pool.alloc_pages(1) as *mut u64;
-        unsafe { *pdpt_hhdm.add(g as usize) = (pd as u64) | 3 };
-        for i in 0..512u64 {
-            let paddr = ((g * 512 + i) << 21) | 0x83;
-            unsafe { *pd.add(i as usize) = paddr };
-        }
-    }
-
-    // Ensure GOP FB is mapped in HHDM if above 16 GiB
-    if fb_base >= 16 * 1024 * 1024 * 1024 {
-        let fb_pages = ((fb_pitch as u64 * fb_h as u64) + 4095) / 4096;
-        for p in 0..fb_pages {
-            let pa = fb_base + p * 4096;
-            map_4k(&mut pool, pml4, HHDM_BASE + pa, pa, 3);
-        }
-    }
 
     let virt_min = ABANTO_KERNEL_BASE_VA;
     let pages = (kpayload.len() + 4095) / 4096;
@@ -615,29 +865,72 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
             kpayload.len(),
         );
     }
-    for p in 0..pages {
-        map_4k(
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let pml4 = pool.alloc_pages(1) as *mut u64;
+        let pdpt_hhdm = pool.alloc_pages(1) as *mut u64;
+        unsafe {
+            *pml4.add(0) = (pdpt_hhdm as u64) | 3;
+            *pml4.add(256) = (pdpt_hhdm as u64) | 3;
+        }
+        // Map 16 GiB HHDM + Identity using 2 MiB pages
+        for g in 0..16u64 {
+            let pd = pool.alloc_pages(1) as *mut u64;
+            unsafe { *pdpt_hhdm.add(g as usize) = (pd as u64) | 3 };
+            for i in 0..512u64 {
+                let paddr = ((g * 512 + i) << 21) | 0x83;
+                unsafe { *pd.add(i as usize) = paddr };
+            }
+        }
+
+        // Ensure GOP FB is mapped in HHDM if above 16 GiB
+        if fb_base >= 16 * 1024 * 1024 * 1024 {
+            let fb_pages = ((fb_pitch as u64 * fb_h as u64) + 4095) / 4096;
+            for p in 0..fb_pages {
+                let pa = fb_base + p * 4096;
+                map_4k(&mut pool, pml4, HHDM_BASE + pa, pa, 3);
+            }
+        }
+
+        for p in 0..pages {
+            map_4k(
+                &mut pool,
+                pml4,
+                virt_min + (p as u64) * 4096,
+                kernel_phys_base + (p as u64) * 4096,
+                3,
+            );
+        }
+
+        // Activate CR3 with HHDM + Higher-Half Kernel + Identity
+        #[cfg(not(kani))]
+        unsafe {
+            let mut efer: u64;
+            let low: u32;
+            let high: u32;
+            core::arch::asm!("rdmsr", in("ecx") 0xC000_0080u32, out("eax") low, out("edx") high);
+            efer = ((high as u64) << 32) | (low as u64);
+            efer |= 1 << 11; // NXE
+            core::arch::asm!("wrmsr", in("ecx") 0xC000_0080u32, in("eax") efer as u32, in("edx") (efer >> 32) as u32);
+            core::arch::asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        build_and_enable_arm64_mmu(
             &mut pool,
-            pml4,
-            virt_min + (p as u64) * 4096,
-            kernel_phys_base + (p as u64) * 4096,
-            3,
+            fb_base,
+            fb_pitch as u64 * fb_h as u64,
+            virt_min,
+            kernel_phys_base,
+            pages,
         );
     }
+
     let k_entry_off = khdr.entry_offset;
     let entry_rip = virt_min + k_entry_off;
-
-    // Activate CR3 with HHDM + Higher-Half Kernel + Identity
-    unsafe {
-        let mut efer: u64;
-        let low: u32;
-        let high: u32;
-        core::arch::asm!("rdmsr", in("ecx") 0xC000_0080u32, out("eax") low, out("edx") high);
-        efer = ((high as u64) << 32) | (low as u64);
-        efer |= 1 << 11; // NXE
-        core::arch::asm!("wrmsr", in("ecx") 0xC000_0080u32, in("eax") efer as u32, in("edx") (efer >> 32) as u32);
-        core::arch::asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack));
-    }
 
     let hhdm_resp = HHDM_BASE + pool.alloc_val(LimineHhdmResp { revision: 0, offset: HHDM_BASE }) as u64;
     let exec_resp = HHDM_BASE + pool.alloc_val(LimineExecAddrResp {
@@ -649,6 +942,14 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         HHDM_BASE + pool.alloc_val(LimineRsdpResp {
             revision: 0,
             address: (HHDM_BASE + rsdp_phys) as *const u8,
+        }) as u64
+    } else {
+        0
+    };
+    let dtb_resp = if dtb_phys != 0 {
+        HHDM_BASE + pool.alloc_val(LimineDtbResp {
+            revision: 0,
+            dtb_ptr: (HHDM_BASE + dtb_phys) as *const u8,
         }) as u64
     } else {
         0
@@ -1069,7 +1370,27 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         entries: (HHDM_BASE + mm_ptrs as u64) as *const *const LimineMemmapEntry,
     }) as u64;
 
-    let kstack = HHDM_BASE + pool.alloc_pages(16) + 16 * 4096;
+    let kstack = (HHDM_BASE + pool.alloc_pages(16) + 16 * 4096) & !15;
+
+    // Populate architecture-neutral AbantoHandoff descriptor (GOP framebuffer, ACPI RSDP, FDT/DTB, modules, memmap)
+    let handoff_va = HHDM_BASE + pool.alloc_val(AbantoHandoff {
+        magic: ABANTO_HANDOFF_MAGIC,
+        version: ABANTO_HANDOFF_VERSION,
+        target_arch: HOST_ARCH_ID,
+        _pad: 0,
+        hhdm_base: HHDM_BASE,
+        kernel_phys_base,
+        kernel_virt_base: virt_min,
+        rsdp_phys,
+        dtb_phys,
+        fb_base_phys: fb_base,
+        fb_width: fb_w,
+        fb_height: fb_h,
+        fb_pitch,
+        fb_bpp: 32,
+        memmap_resp_va: mm_resp,
+        module_resp_va: mod_resp,
+    }) as u64;
 
     // Populate `.limine_requests`
     let scan_end = (virt_min + 64 * 1024).min(virt_max);
@@ -1086,6 +1407,7 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
                 0x67cf_3d9d_378a_806f => mm_resp,
                 0x9d58_27dc_a881_dd80 => fb_resp,
                 0xc5e7_7b6b_397e_7b43 => rsdp_resp,
+                0xb40d_db48_fb54_bac7 => dtb_resp,
                 0x3e7e_2797_02be_32af => mod_resp,
                 0x71ba_7686_3a55_f48b => exec_resp,
                 _ => 0,
@@ -1097,6 +1419,7 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         scan += 8;
     }
 
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         core::arch::asm!(
             "mov rsp, {stk}",
@@ -1104,8 +1427,25 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
             "jmp {entry}",
             stk = in(reg) kstack,
             entry = in(reg) entry_rip,
+            in("rdi") handoff_va,
             options(noreturn)
         );
+    }
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    unsafe {
+        core::arch::asm!(
+            "mov sp, x9",
+            "br x10",
+            in("x0") handoff_va,
+            in("x9") kstack,
+            in("x10") entry_rip,
+            options(noreturn)
+        );
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
+    {
+        let _ = (kstack, handoff_va, entry_rip);
+        halt_forever()
     }
 }
 

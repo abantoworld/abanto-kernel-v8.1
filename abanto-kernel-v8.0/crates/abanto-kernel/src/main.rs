@@ -12,12 +12,13 @@
 
 #![no_std]
 #![no_main]
-#![feature(abi_x86_interrupt)]
+#![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 #![feature(naked_functions)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arch;
 pub mod boot;
+pub mod hal;
 pub mod hw;
 pub mod mm;
 pub mod proc;

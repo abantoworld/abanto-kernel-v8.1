@@ -242,18 +242,27 @@ static GPU_FRONT_BUFFER_IDX: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 unsafe fn bochs_dispi_read(index: u16) -> u16 {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
-        crate::arch::serial::outw(VBE_DISPI_IOPORT_INDEX, index);
-        crate::arch::serial::inw(VBE_DISPI_IOPORT_DATA)
+        crate::hal::port_outw(VBE_DISPI_IOPORT_INDEX, index);
+        crate::hal::port_inw(VBE_DISPI_IOPORT_DATA)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = index;
+        0
     }
 }
 
 #[inline]
 unsafe fn bochs_dispi_write(index: u16, val: u16) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
-        crate::arch::serial::outw(VBE_DISPI_IOPORT_INDEX, index);
-        crate::arch::serial::outw(VBE_DISPI_IOPORT_DATA, val);
+        crate::hal::port_outw(VBE_DISPI_IOPORT_INDEX, index);
+        crate::hal::port_outw(VBE_DISPI_IOPORT_DATA, val);
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (index, val);
 }
 
 fn probe_bochs_vga_double_buffer(screen_h: u32) -> bool {
@@ -370,12 +379,12 @@ fn wait_vga_vsync_bounded() {
         if GPU_BACKEND_MODE.load(Ordering::Acquire) != 1 {
             return;
         }
-        let st = crate::arch::serial::inb(0x03DA);
+        let st = crate::hal::port_inb(0x03DA);
         if st == 0xFF {
             return;
         }
         let mut spins = 0u32;
-        while (crate::arch::serial::inb(0x03DA) & 0x08) == 0 && spins < 2048 {
+        while (crate::hal::port_inb(0x03DA) & 0x08) == 0 && spins < 2048 {
             core::hint::spin_loop();
             spins += 1;
         }

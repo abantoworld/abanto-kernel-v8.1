@@ -107,7 +107,7 @@ impl WatchdogCell {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            crate::arch::apic::process_local_tlb_shootdown();
+            crate::hal::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
         let res = unsafe { f(&mut *self.inner.get()) };
@@ -123,7 +123,7 @@ static RESTARTS_APPROVED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn read_tsc_safe() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
+    crate::hal::read_timestamp()
 }
 
 /// Initializes the self-healing domain watchdog inside the independent hardware nucleus.

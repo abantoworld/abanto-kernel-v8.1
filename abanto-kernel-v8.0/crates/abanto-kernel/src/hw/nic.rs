@@ -3,7 +3,10 @@
 //! Binds hardware TX/RX DMA descriptor rings directly to the zero-copy `AsutraNetRing`
 //! shared with authorized Ring-3 network domains.
 
-use crate::arch::serial::{inb, inl, outb, outl};
+use crate::hal::{
+    port_inb as inb, port_inl as inl, port_inw as inw, port_outb as outb, port_outl as outl,
+    port_outw as outw,
+};
 use crate::hw::pcie::{enable_pci_bus_master_mmio, PciDeviceInfo};
 use crate::mm::frame::{
     alloc_contiguous_frames, alloc_contiguous_frames_numa, alloc_frame, alloc_frame_numa,
@@ -273,31 +276,6 @@ unsafe fn mmio_r8(base: u64, off: usize) -> u8 {
 #[inline]
 unsafe fn mmio_w8(base: u64, off: usize, val: u8) {
     unsafe { core::ptr::write_volatile((base + off as u64) as *mut u8, val) };
-}
-
-#[inline]
-unsafe fn outw(port: u16, val: u16) {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
-    unsafe {
-        core::arch::asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
-    }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
-    let _ = (port, val);
-}
-
-#[inline]
-unsafe fn inw(port: u16) -> u16 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
-    unsafe {
-        let val: u16;
-        core::arch::asm!("in ax, dx", out("ax") val, in("dx") port, options(nomem, nostack, preserves_flags));
-        val
-    }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
-    {
-        let _ = port;
-        0
-    }
 }
 
 pub fn init_net_ring_pages() -> Option<(u64, usize)> {

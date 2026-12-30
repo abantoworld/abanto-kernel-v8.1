@@ -19,6 +19,9 @@ const MAGIC_ADM8: [u8; 4] = *b"ADM8";
 const MAGIC_AEP8: [u8; 4] = *b"AEP8";
 const MAGIC_AOS8: [u8; 4] = *b"AOS8";
 const MAGIC_AUI8: [u8; 4] = *b"AUI8";
+const MAGIC_FATK: [u8; 4] = *b"FATK";
+const ABANTO_FAT_VERSION: u32 = 1;
+const ABANTO_FAT_HEADER_SIZE: usize = 64;
 const MODULE_TYPE_OS: u16 = 2;
 const MODULE_TYPE_GUI: u16 = 3;
 const ABANTO_OS_BASE_VA: u64 = 0x0000_0000_0040_0000;
@@ -27,10 +30,145 @@ const ADM_MODULE_BASE_VA: u64 = 0x0000_0000_0200_0000;
 const AEP_APP_BASE_VA: u64 = 0x0000_0000_0300_0000;
 const ABANTO_WX_TRAILER_MAGIC: [u8; 4] = *b"ABWX";
 const ABANTO_WX_TRAILER_VERSION: u16 = 1;
+const ABANTO_ARCH_LEGACY_X64: u16 = 0;
+const ABANTO_ARCH_X86_64: u16 = 1;
+const ABANTO_ARCH_AARCH64: u16 = 2;
 const ABANTO_ABI_TAG_V83: u32 = 0x0008_0003;
 const PAGE_SIZE_4K: u64 = 0x1000;
 const AUDIO_RING_VA: u64 = 0x0000_0038_0000_0000;
 const AUDIO_RING_MAX_BYTES: usize = 65_536;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum TargetArch {
+    X86_64,
+    Aarch64,
+}
+
+impl TargetArch {
+    fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "x86_64" | "x64" | "amd64" => Some(Self::X86_64),
+            "aarch64" | "arm64" => Some(Self::Aarch64),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    fn id(self) -> u16 {
+        match self {
+            Self::X86_64 => ABANTO_ARCH_X86_64,
+            Self::Aarch64 => ABANTO_ARCH_AARCH64,
+        }
+    }
+
+    fn c_triple(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-unknown-none-elf",
+            Self::Aarch64 => "aarch64-unknown-none-elf",
+        }
+    }
+
+    fn zig_triple(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-freestanding-none",
+            Self::Aarch64 => "aarch64-freestanding-none",
+        }
+    }
+
+    fn rust_triple(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-unknown-none",
+            Self::Aarch64 => "aarch64-unknown-none",
+        }
+    }
+}
+
+fn format_arch_id(arch_id: u16) -> String {
+    match arch_id {
+        ABANTO_ARCH_LEGACY_X64 => "legacy-x64(0)".to_string(),
+        ABANTO_ARCH_X86_64 => "x86_64(1)".to_string(),
+        ABANTO_ARCH_AARCH64 => "aarch64(2)".to_string(),
+        other => format!("unknown({other})"),
+    }
+}
+
+/// Builds the exact 32-byte `AbantoWxTrailer` matching `abanto-abi/src/module_lifecycle.rs`:
+/// bytes `24..26` = `target_arch: u16`, `26..28` = `arch_flags: u16`, `28..32` = `ABANTO_ABI_TAG_V83`.
+fn build_abwx_trailer(
+    text_pages: u32,
+    rodata_pages: u32,
+    data_pages: u32,
+    bss_pages: u32,
+    target_arch: TargetArch,
+) -> [u8; 32] {
+    let mut trailer = [0u8; 32];
+    trailer[0..4].copy_from_slice(&ABANTO_WX_TRAILER_MAGIC);
+    trailer[4..6].copy_from_slice(&ABANTO_WX_TRAILER_VERSION.to_le_bytes());
+    trailer[6..8].copy_from_slice(&0u16.to_le_bytes());
+    trailer[8..12].copy_from_slice(&text_pages.to_le_bytes());
+    trailer[12..16].copy_from_slice(&rodata_pages.to_le_bytes());
+    trailer[16..20].copy_from_slice(&data_pages.to_le_bytes());
+    trailer[20..24].copy_from_slice(&bss_pages.to_le_bytes());
+    trailer[24..26].copy_from_slice(&target_arch.id().to_le_bytes());
+    trailer[26..28].copy_from_slice(&0u16.to_le_bytes());
+    trailer[28..32].copy_from_slice(&ABANTO_ABI_TAG_V83.to_le_bytes());
+    trailer
+}
+
+fn parse_optional_abwx(data: &[u8], payload_end: usize, total_pages: u32, label: &str) -> (String, String, String) {
+    if data.len() >= payload_end + 32 && &data[payload_end..payload_end + 4] == &ABANTO_WX_TRAILER_MAGIC {
+        let tail = &data[payload_end..payload_end + 32];
+        let tr_ver = read_u16_le(tail, 4);
+        if tr_ver != ABANTO_WX_TRAILER_VERSION {
+            die(&format!("{label} ABWX trailer version mismatch (got {tr_ver}, expected {ABANTO_WX_TRAILER_VERSION})"));
+        }
+        let text_pages = read_u32_le(tail, 8);
+        let rodata_pages = read_u32_le(tail, 12);
+        let data_pages = read_u32_le(tail, 16);
+        let bss_pages = read_u32_le(tail, 20);
+        let sum_pages = text_pages
+            .saturating_add(rodata_pages)
+            .saturating_add(data_pages)
+            .saturating_add(bss_pages);
+        if text_pages == 0 {
+            die(&format!("Strict W^X violation in {label} ABWX trailer: text_pages == 0"));
+        }
+        if sum_pages > total_pages {
+            die(&format!(
+                "W^X segment metadata overflow in {label} ABWX trailer (sum={sum_pages}p > total={total_pages}p)"
+            ));
+        }
+        // Backward compatibility: older AOS8/AUI8 artifacts wrote ABANTO_ABI_TAG_V83 at bytes 24..28.
+        let legacy_tag_24 = read_u32_le(tail, 24);
+        let (target_arch, abi_tag) = if legacy_tag_24 == ABANTO_ABI_TAG_V83 {
+            (ABANTO_ARCH_LEGACY_X64, legacy_tag_24)
+        } else {
+            let ta = read_u16_le(tail, 24);
+            if ta > ABANTO_ARCH_AARCH64 {
+                die(&format!("Unsupported target_arch {ta} in {label} ABWX trailer (expected 0, 1, or 2)"));
+            }
+            (ta, read_u32_le(tail, 28))
+        };
+        let abi_str = if abi_tag == ABANTO_ABI_TAG_V83 {
+            format!("v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B)")
+        } else {
+            format!("tag={abi_tag:#010x}")
+        };
+        (
+            format!("OK(text={text_pages}p,rodata={rodata_pages}p,data={data_pages}p,bss={bss_pages}p)"),
+            abi_str,
+            format_arch_id(target_arch),
+        )
+    } else {
+        ("WARN(no-abwx-trailer)".to_string(), "v8.0-compat".to_string(), format_arch_id(ABANTO_ARCH_LEGACY_X64))
+    }
+}
 
 const DEFAULT_APP_AEP_LD: &str = r#"OUTPUT_FORMAT(elf64-x86-64)
 OUTPUT_ARCH(i386:x86-64)
@@ -400,6 +538,7 @@ struct ProjectMeta {
     name: String,
     lang: Lang,
     kind: PkgKind,
+    arch: TargetArch,
     id: u16,
     rev: u16,
     pci_vendor: u16,
@@ -417,6 +556,7 @@ fn main() {
     match args[0].as_str() {
         "new" => cmd_new(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "pack-fat-kernel" => cmd_pack_fat_kernel(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -433,8 +573,9 @@ fn print_usage() {
          \n\
          Usage:\n\
            abanto-forge new <name> --lang <rust|c|zig> --kind <os|gui|cli|app|drv>\n\
-           abanto-forge build <project_dir> [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]\n\
-           abanto-forge verify <artifact.aep|artifact.adm|artifact.aos|artifact.aui>\n\
+           abanto-forge build <project_dir> [--arch <x86_64|aarch64>] [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]\n\
+           abanto-forge pack-fat-kernel --x86-kernel <path> --arm64-kernel <path> --out <abanto-kernel.akb>\n\
+           abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui>\n\
          \n\
          Environment:\n\
            ABANTO_SDK_HOME  Optional path to unpacked abanto-sdk-kit directory"
@@ -1684,6 +1825,7 @@ fn load_project_meta(proj_dir: &Path) -> ProjectMeta {
         name: default_name,
         lang: Lang::C,
         kind: PkgKind::Cli,
+        arch: TargetArch::X86_64,
         id: 0,
         rev: 1,
         pci_vendor: 0x8086,
@@ -1715,6 +1857,11 @@ fn load_project_meta(proj_dir: &Path) -> ProjectMeta {
                         if let Some(kd) = PkgKind::from_str(val) {
                             meta.kind = kd;
                             kind_set = true;
+                        }
+                    }
+                    "arch" => {
+                        if let Some(ar) = TargetArch::from_str(val) {
+                            meta.arch = ar;
                         }
                     }
                     "id" => meta.id = val.parse::<u16>().unwrap_or(0),
@@ -1802,6 +1949,7 @@ fn cmd_build(args: &[String]) {
     let mut install_img: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut seal_override: Option<bool> = None;
+    let mut arch_override: Option<TargetArch> = None;
     let mut id_override: Option<u16> = None;
     let mut vid_override: Option<u16> = None;
     let mut did_override: Option<u16> = None;
@@ -1815,6 +1963,18 @@ fn cmd_build(args: &[String]) {
             install_img = Some(PathBuf::from(v));
         } else if let Some(v) = a.strip_prefix("--install-img=") {
             install_img = Some(PathBuf::from(v));
+        } else if a == "--arch" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --arch (expected x86_64 or aarch64)"));
+            arch_override = Some(
+                TargetArch::from_str(v)
+                    .unwrap_or_else(|| die(&format!("Unsupported --arch '{v}' (expected x86_64 or aarch64)"))),
+            );
+        } else if let Some(v) = a.strip_prefix("--arch=") {
+            arch_override = Some(
+                TargetArch::from_str(v)
+                    .unwrap_or_else(|| die(&format!("Unsupported --arch '{v}' (expected x86_64 or aarch64)"))),
+            );
         } else if a == "--out" || a == "-o" {
             i += 1;
             let v = args.get(i).unwrap_or_else(|| die("Missing path for --out"));
@@ -1845,12 +2005,15 @@ fn cmd_build(args: &[String]) {
         i += 1;
     }
 
-    let proj = project_dir.unwrap_or_else(|| die("Usage: abanto-forge build <project_dir> [--install-img <path/to/abanto.img>]"));
+    let proj = project_dir.unwrap_or_else(|| die("Usage: abanto-forge build <project_dir> [--arch <x86_64|aarch64>] [--install-img <path/to/abanto.img>]"));
     if !proj.is_dir() {
         die(&format!("Project directory '{}' does not exist", proj.display()));
     }
 
     let mut meta = load_project_meta(&proj);
+    if let Some(ar) = arch_override {
+        meta.arch = ar;
+    }
     if let Some(s) = seal_override {
         meta.seal = s;
     }
@@ -1867,22 +2030,38 @@ fn cmd_build(args: &[String]) {
     let build_dir = proj.join("build");
     fs::create_dir_all(&build_dir).unwrap_or_else(|e| die(&format!("Failed to create {}: {e}", build_dir.display())));
 
-    let linker_script = find_asset(
+    let base_linker_script = find_asset(
         &proj,
         &format!("linker/{}", meta.kind.linker_script()),
         &format!("linker/{}", meta.kind.linker_script()),
         meta.kind.repo_linker_fallback(),
     );
-    if !linker_script.is_file() {
-        die(&format!("Linker script '{}' not found. Set ABANTO_SDK_HOME.", linker_script.display()));
+    if !base_linker_script.is_file() {
+        die(&format!("Linker script '{}' not found. Set ABANTO_SDK_HOME.", base_linker_script.display()));
     }
-    validate_linker_script_wx(&linker_script);
+    validate_linker_script_wx(&base_linker_script);
 
+    // Automatically adapt ELF output format/arch headers for cross-building --arch aarch64.
+    let linker_script = if meta.arch == TargetArch::Aarch64 {
+        let raw_ld = fs::read_to_string(&base_linker_script)
+            .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", base_linker_script.display())));
+        let patched_ld = raw_ld
+            .replace("OUTPUT_FORMAT(elf64-x86-64)", "OUTPUT_FORMAT(elf64-littleaarch64)")
+            .replace("OUTPUT_ARCH(i386:x86-64)", "OUTPUT_ARCH(aarch64)");
+        let gen_ld = build_dir.join(format!("{}.aarch64.ld", meta.name));
+        fs::write(&gen_ld, patched_ld)
+            .unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", gen_ld.display())));
+        gen_ld
+    } else {
+        base_linker_script
+    };
+
+    let sdk_fallback = format!("target/{}/release/libabanto_sdk.a", meta.arch.rust_triple());
     let sdk_lib = find_asset(
         &proj,
         "lib/libabanto_sdk.a",
         "lib/libabanto_sdk.a",
-        "target/x86_64-unknown-none/release/libabanto_sdk.a",
+        &sdk_fallback,
     );
     let include_dir = if proj.join("include/abanto_sdk.h").is_file() {
         proj.join("include")
@@ -1901,10 +2080,12 @@ fn cmd_build(args: &[String]) {
     let out_path = out_override.unwrap_or_else(|| build_dir.join(format!("{}.{}", meta.name, meta.kind.ext())));
 
     println!(
-        "[abanto-forge] Building '{}' (lang={}, kind={}, zero-heap, ABI=v8.3, linker={})",
+        "[abanto-forge] Building '{}' (lang={}, kind={}, arch={}({}), zero-heap, ABI=v8.3, linker={})",
         meta.name,
         meta.lang.as_str(),
         meta.kind.as_str(),
+        meta.arch.as_str(),
+        meta.arch.id(),
         linker_script.display()
     );
 
@@ -1925,14 +2106,17 @@ fn cmd_build(args: &[String]) {
             let obj_path = build_dir.join(format!("{}.o", meta.name));
             let cc = if meta.lang == Lang::Cpp { "clang++" } else { "clang" };
             let mut c_cmd = Command::new(cc);
-            c_cmd.args([
-                "--target=x86_64-unknown-none-elf",
-                "-ffreestanding",
-                "-fno-stack-protector",
-                "-mno-red-zone",
-                "-fno-pie",
-                "-O2",
-            ]);
+            c_cmd
+                .arg(format!("--target={}", meta.arch.c_triple()))
+                .args([
+                    "-ffreestanding",
+                    "-fno-stack-protector",
+                    "-fno-pie",
+                    "-O2",
+                ]);
+            if meta.arch == TargetArch::X86_64 {
+                c_cmd.arg("-mno-red-zone");
+            }
             if meta.lang == Lang::Cpp {
                 c_cmd.args(["-fno-exceptions", "-fno-rtti"]);
             }
@@ -1970,12 +2154,15 @@ fn cmd_build(args: &[String]) {
                 .args([
                     "build-obj",
                     "-target",
-                    "x86_64-freestanding-none",
+                    meta.arch.zig_triple(),
                     "-O",
                     "ReleaseSmall",
-                    "-mno-red-zone",
                     "-fno-stack-protector",
-                ])
+                ]);
+            if meta.arch == TargetArch::X86_64 {
+                z_cmd.arg("-mno-red-zone");
+            }
+            z_cmd
                 .arg(format!("-femit-bin={}", obj_path.display()))
                 .arg(&src_file);
             run_checked(&mut z_cmd, "zig");
@@ -1996,6 +2183,7 @@ fn cmd_build(args: &[String]) {
             run_checked(&mut ld_cmd, "ld.lld");
         }
         Lang::Rust => {
+            let rust_triple = meta.arch.rust_triple();
             let mut r_cmd = Command::new("cargo");
             r_cmd
                 .current_dir(&proj)
@@ -2004,7 +2192,7 @@ fn cmd_build(args: &[String]) {
                     "--lib",
                     "--release",
                     "--target",
-                    "x86_64-unknown-none",
+                    rust_triple,
                     "-Z",
                     "build-std=core,compiler_builtins",
                     "-Z",
@@ -2016,7 +2204,7 @@ fn cmd_build(args: &[String]) {
 
             let crate_ident = meta.name.replace('-', "_");
             let user_archive = proj
-                .join("target/x86_64-unknown-none/release")
+                .join(format!("target/{rust_triple}/release"))
                 .join(format!("lib{crate_ident}.a"));
             if !user_archive.is_file() {
                 die(&format!("Expected staticlib '{}' not found after cargo build", user_archive.display()));
@@ -2045,7 +2233,7 @@ fn cmd_build(args: &[String]) {
             PkgKind::Os => (MAGIC_AOS8, MODULE_TYPE_OS, ABANTO_OS_BASE_VA),
             _ => (MAGIC_AUI8, MODULE_TYPE_GUI, ASUTRA_GUI_BASE_VA),
         };
-        pack_system_module_v8(&elf_path, &out_path, magic, module_type, base_va);
+        pack_system_module_v8(&elf_path, &out_path, magic, module_type, base_va, meta.arch);
     } else if meta.kind.is_driver() {
         pack_adm_v2(
             &elf_path,
@@ -2054,9 +2242,10 @@ fn cmd_build(args: &[String]) {
             meta.pci_vendor,
             meta.pci_device,
             meta.seal,
+            meta.arch,
         );
     } else {
-        pack_aep_v2(&elf_path, &out_path, meta.id, meta.rev, 1);
+        pack_aep_v2(&elf_path, &out_path, meta.id, meta.rev, 1, meta.arch);
     }
 
     if let Some(img_path) = install_img {
@@ -2795,7 +2984,14 @@ fn strip_and_extract_flat(
     )
 }
 
-fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, window_flags: u16) {
+fn pack_aep_v2(
+    elf_path: &Path,
+    out_path: &Path,
+    app_id: u16,
+    app_rev: u16,
+    window_flags: u16,
+    target_arch: TargetArch,
+) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
     let (payload, bss_len, entry_offset, exit_offset, text_pages, rodata_pages) =
         strip_and_extract_flat(&elf, elf_path, AEP_APP_BASE_VA, "app_main", "app_close");
@@ -2880,9 +3076,15 @@ fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, wind
     let checksum = fnv1a_64(&body);
     hdr_bytes[24..32].copy_from_slice(&checksum.to_le_bytes());
 
-    let mut out = Vec::with_capacity(32 + body_len);
+    let pt_pages = ((payload.len() + 4095) / 4096) as u32;
+    let data_pages = pt_pages.saturating_sub(text_pages.saturating_add(rodata_pages));
+    let bss_pages = ((bss_len as usize + 4095) / 4096) as u32;
+    let trailer = build_abwx_trailer(text_pages, rodata_pages, data_pages, bss_pages, target_arch);
+
+    let mut out = Vec::with_capacity(32 + body_len + 32);
     out.extend_from_slice(&hdr_bytes);
     out.extend_from_slice(&body);
+    out.extend_from_slice(&trailer);
 
     if out.windows(4).any(|w| w == b"\x7FELF" || w == b"PK\x03\x04") {
         die("Refusing to emit unstripped container signature inside AEP8 v2 binary");
@@ -2890,10 +3092,12 @@ fn pack_aep_v2(elf_path: &Path, out_path: &Path, app_id: u16, app_rev: u16, wind
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Sealed AEP8 v2 (PQC8 ML-KEM-512+SHAKE-256+ChaCha20-Poly1305+SLH-DSA): {} (id={}, rev={}, main=+{entry_offset:#x}, close=+{exit_offset:#x}, pt={}B, bss={}B, total={}B, W^X=text:{text_pages}p/rodata:{rodata_pages}p, ABI=v8.3)",
+        "[abanto-forge] Sealed AEP8 v2 (PQC8 ML-KEM-512+SHAKE-256+ChaCha20-Poly1305+SLH-DSA): {} (id={}, rev={}, arch={}({}), main=+{entry_offset:#x}, close=+{exit_offset:#x}, pt={}B, bss={}B, total={}B, W^X=text:{text_pages}p/rodata:{rodata_pages}p/data:{data_pages}p/bss:{bss_pages}p, ABI=v8.3)",
         out_path.display(),
         app_id,
         app_rev,
+        target_arch.as_str(),
+        target_arch.id(),
         payload.len(),
         bss_len,
         out.len()
@@ -2907,6 +3111,7 @@ fn pack_adm_v2(
     pci_vendor_id: u16,
     pci_device_id: u16,
     seal_payload: bool,
+    target_arch: TargetArch,
 ) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
     let (payload, bss_len, entry_offset, unload_offset, text_pages, rodata_pages) =
@@ -2998,9 +3203,15 @@ fn pack_adm_v2(
     let checksum = fnv1a_64(&body);
     hdr_bytes[24..32].copy_from_slice(&checksum.to_le_bytes());
 
-    let mut out = Vec::with_capacity(32 + body_len);
+    let pt_pages = ((payload.len() + 4095) / 4096) as u32;
+    let data_pages = pt_pages.saturating_sub(text_pages.saturating_add(rodata_pages));
+    let bss_pages = ((bss_len as usize + 4095) / 4096) as u32;
+    let trailer = build_abwx_trailer(text_pages, rodata_pages, data_pages, bss_pages, target_arch);
+
+    let mut out = Vec::with_capacity(32 + body_len + 32);
     out.extend_from_slice(&hdr_bytes);
     out.extend_from_slice(&body);
+    out.extend_from_slice(&trailer);
 
     if out.windows(4).any(|w| w == b"\x7FELF" || w == b"PK\x03\x04") {
         die("Refusing to emit unstripped container signature inside ADM8 v2 binary");
@@ -3008,10 +3219,12 @@ fn pack_adm_v2(
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Sealed ADM8 v2 ({}): {} (id={}, vid:did={pci_vendor_id:04x}:{pci_device_id:04x}, init=+{entry_offset:#x}, unload=+{unload_offset:#x}, drv={}B, bss={}B, total={}B, W^X=text:{text_pages}p/rodata:{rodata_pages}p, ABI=v8.3)",
+        "[abanto-forge] Sealed ADM8 v2 ({}): {} (id={}, arch={}({}), vid:did={pci_vendor_id:04x}:{pci_device_id:04x}, init=+{entry_offset:#x}, unload=+{unload_offset:#x}, drv={}B, bss={}B, total={}B, W^X=text:{text_pages}p/rodata:{rodata_pages}p/data:{data_pages}p/bss:{bss_pages}p, ABI=v8.3)",
         if seal_payload { "ADMS signed+sealed" } else { "ADMS signed" },
         out_path.display(),
         module_id,
+        target_arch.as_str(),
+        target_arch.id(),
         payload.len(),
         bss_len,
         out.len()
@@ -3024,6 +3237,7 @@ fn pack_system_module_v8(
     magic: [u8; 4],
     module_type: u16,
     base_va: u64,
+    target_arch: TargetArch,
 ) {
     let elf = fs::read(elf_path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", elf_path.display())));
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" {
@@ -3144,17 +3358,8 @@ fn pack_system_module_v8(
     let entry_offset = entry_va - base_va;
     let checksum = fnv1a_64(&payload);
 
-    // Optional 32-byte ABWX trailer appended right after FNV-verified payload for strict W^X metadata.
-    let mut trailer = [0u8; 32];
-    trailer[0..4].copy_from_slice(&ABANTO_WX_TRAILER_MAGIC);
-    trailer[4..6].copy_from_slice(&ABANTO_WX_TRAILER_VERSION.to_le_bytes());
-    trailer[6..8].copy_from_slice(&0u16.to_le_bytes());
-    trailer[8..12].copy_from_slice(&text_pages.to_le_bytes());
-    trailer[12..16].copy_from_slice(&rodata_pages.to_le_bytes());
-    trailer[16..20].copy_from_slice(&data_pages.to_le_bytes());
-    trailer[20..24].copy_from_slice(&bss_pages.to_le_bytes());
-    trailer[24..28].copy_from_slice(&ABANTO_ABI_TAG_V83.to_le_bytes());
-    trailer[28..32].copy_from_slice(&0u32.to_le_bytes());
+    // 32-byte ABWX trailer appended right after FNV-verified payload with target_arch (bytes 24..26).
+    let trailer = build_abwx_trailer(text_pages, rodata_pages, data_pages, bss_pages, target_arch);
 
     let mut out = Vec::with_capacity(32 + payload.len() + 32);
     out.extend_from_slice(&magic);
@@ -3172,21 +3377,129 @@ fn pack_system_module_v8(
 
     fs::write(out_path, &out).unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
     println!(
-        "[abanto-forge] Packed {} v8 ({}): base={base_va:#010x} type={module_type} _start=+{entry_offset:#x} payload={}B total={}B fnv64={checksum:#018x} | W^X=OK(text:{text_pages}p/rodata:{rodata_pages}p/data:{data_pages}p/bss:{bss_pages}p) ABI=v8.3",
+        "[abanto-forge] Packed {} v8 ({}): base={base_va:#010x} type={module_type} arch={}({}) _start=+{entry_offset:#x} payload={}B total={}B fnv64={checksum:#018x} | W^X=OK(text:{text_pages}p/rodata:{rodata_pages}p/data:{data_pages}p/bss:{bss_pages}p) ABI=v8.3",
         core::str::from_utf8(&magic).unwrap_or("????"),
         out_path.display(),
+        target_arch.as_str(),
+        target_arch.id(),
         payload.len(),
         out.len()
     );
 }
 
 // ============================================================================
-// Artifact Verification (`abanto-forge verify <file.aep|file.adm|file.aos|file.aui>`)
+// Polyglot Fat Kernel Packing (`abanto-forge pack-fat-kernel`)
+// ============================================================================
+
+fn cmd_pack_fat_kernel(args: &[String]) {
+    let mut x86_path: Option<PathBuf> = None;
+    let mut arm64_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--x86-kernel" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --x86-kernel"));
+            x86_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--x86-kernel=") {
+            x86_path = Some(PathBuf::from(v));
+        } else if a == "--arm64-kernel" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --arm64-kernel"));
+            arm64_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--arm64-kernel=") {
+            arm64_path = Some(PathBuf::from(v));
+        } else if a == "--out" || a == "-o" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --out"));
+            out_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else {
+            die(&format!("Unknown argument for 'pack-fat-kernel': {a}"));
+        }
+        i += 1;
+    }
+
+    let x86_file = x86_path.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-fat-kernel --x86-kernel <path> --arm64-kernel <path> --out abanto-kernel.akb")
+    });
+    let arm64_file = arm64_path.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-fat-kernel --x86-kernel <path> --arm64-kernel <path> --out abanto-kernel.akb")
+    });
+    let out_file = out_path.unwrap_or_else(|| PathBuf::from("abanto-kernel.akb"));
+
+    let x86_bytes = fs::read(&x86_file)
+        .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", x86_file.display())));
+    let arm64_bytes = fs::read(&arm64_file)
+        .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", arm64_file.display())));
+
+    if x86_bytes.is_empty() {
+        die(&format!("x86_64 kernel '{}' is empty", x86_file.display()));
+    }
+    if arm64_bytes.is_empty() {
+        die(&format!("aarch64 kernel '{}' is empty", arm64_file.display()));
+    }
+    if x86_bytes.len() >= 4 && x86_bytes[0..4] == MAGIC_FATK {
+        die(&format!("x86_64 kernel '{}' is already a FATK polyglot binary", x86_file.display()));
+    }
+    if arm64_bytes.len() >= 4 && arm64_bytes[0..4] == MAGIC_FATK {
+        die(&format!("aarch64 kernel '{}' is already a FATK polyglot binary", arm64_file.display()));
+    }
+
+    let x86_offset = ABANTO_FAT_HEADER_SIZE;
+    let x86_size = x86_bytes.len();
+    let x86_checksum = fnv1a_64(&x86_bytes);
+
+    let arm64_offset = x86_offset
+        .checked_add(x86_size)
+        .and_then(|v| v.checked_add(7))
+        .map(|v| v & !7)
+        .unwrap_or_else(|| die("FATK payload offset overflow"));
+    let pad_len = arm64_offset - (x86_offset + x86_size);
+    let arm64_size = arm64_bytes.len();
+    let arm64_checksum = fnv1a_64(&arm64_bytes);
+
+    let mut hdr = [0u8; ABANTO_FAT_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&MAGIC_FATK);
+    hdr[4..8].copy_from_slice(&ABANTO_FAT_VERSION.to_le_bytes());
+    hdr[8..16].copy_from_slice(&(x86_offset as u64).to_le_bytes());
+    hdr[16..24].copy_from_slice(&(x86_size as u64).to_le_bytes());
+    hdr[24..32].copy_from_slice(&x86_checksum.to_le_bytes());
+    hdr[32..40].copy_from_slice(&(arm64_offset as u64).to_le_bytes());
+    hdr[40..48].copy_from_slice(&(arm64_size as u64).to_le_bytes());
+    hdr[48..56].copy_from_slice(&arm64_checksum.to_le_bytes());
+    // bytes 56..64 remain zeroed (reserved: [u8; 8])
+
+    let total_len = arm64_offset
+        .checked_add(arm64_size)
+        .unwrap_or_else(|| die("FATK total size overflow"));
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&x86_bytes);
+    if pad_len > 0 {
+        out.resize(arm64_offset, 0);
+    }
+    out.extend_from_slice(&arm64_bytes);
+
+    fs::write(&out_file, &out)
+        .unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_file.display())));
+    println!(
+        "[abanto-forge] Packed FATK polyglot kernel: {} | x86_64=@{x86_offset:#x}({x86_size}B,fnv64={x86_checksum:#018x}) aarch64=@{arm64_offset:#x}({arm64_size}B,fnv64={arm64_checksum:#018x}) total={}B",
+        out_file.display(),
+        out.len()
+    );
+}
+
+// ============================================================================
+// Artifact Verification (`abanto-forge verify <file.akb|file.aep|file.adm|file.aos|file.aui>`)
 // ============================================================================
 
 fn cmd_verify(args: &[String]) {
     if args.len() != 1 {
-        die("Usage: abanto-forge verify <artifact.aep|artifact.adm|artifact.aos|artifact.aui>");
+        die("Usage: abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui>");
     }
     let path = Path::new(&args[0]);
     let data = fs::read(path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", path.display())));
@@ -3195,6 +3508,52 @@ fn cmd_verify(args: &[String]) {
     }
 
     let magic: [u8; 4] = [data[0], data[1], data[2], data[3]];
+    if magic == MAGIC_FATK {
+        if data.len() < ABANTO_FAT_HEADER_SIZE {
+            die("FATK binary smaller than 64-byte AbantoFatHeader");
+        }
+        let fat_ver = read_u32_le(&data, 4);
+        if fat_ver != ABANTO_FAT_VERSION {
+            die(&format!("Unsupported FATK header version {fat_ver} (expected {ABANTO_FAT_VERSION})"));
+        }
+        for (label, off_pos, sz_pos, sum_pos) in [
+            ("x86_64", 8usize, 16usize, 24usize),
+            ("aarch64", 32usize, 40usize, 48usize),
+        ] {
+            let off_u64 = read_u64_le(&data, off_pos);
+            let sz_u64 = read_u64_le(&data, sz_pos);
+            let expected_sum = read_u64_le(&data, sum_pos);
+            if sz_u64 == 0 {
+                die(&format!("FATK {label} slice is empty"));
+            }
+            if off_u64 < ABANTO_FAT_HEADER_SIZE as u64 {
+                die(&format!("FATK {label} slice overlaps 64-byte header"));
+            }
+            let off = usize::try_from(off_u64).unwrap_or_else(|_| die(&format!("FATK {label} offset overflow")));
+            let sz = usize::try_from(sz_u64).unwrap_or_else(|_| die(&format!("FATK {label} size overflow")));
+            let end = off.checked_add(sz).unwrap_or_else(|| die(&format!("FATK {label} range overflow")));
+            if end > data.len() {
+                die(&format!("FATK {label} slice extends past EOF (end={end}, file={})", data.len()));
+            }
+            let actual_sum = fnv1a_64(&data[off..end]);
+            if actual_sum != expected_sum {
+                die(&format!(
+                    "FATK {label} FNV-1a checksum mismatch (header={expected_sum:#018x}, actual={actual_sum:#018x})"
+                ));
+            }
+        }
+        let x86_off = read_u64_le(&data, 8);
+        let x86_sz = read_u64_le(&data, 16);
+        let arm_off = read_u64_le(&data, 32);
+        let arm_sz = read_u64_le(&data, 40);
+        println!(
+            "[abanto-forge] OK FATK polyglot kernel: {} | x86_64=@{x86_off:#x}({x86_sz}B) aarch64=@{arm_off:#x}({arm_sz}B) total={}B",
+            path.display(),
+            data.len()
+        );
+        return;
+    }
+
     let version = read_u16_le(&data, 4);
     if version != ABANTO_BIN_VERSION {
         die(&format!("Unsupported binary version {version:#06x} (expected {ABANTO_BIN_VERSION:#06x})"));
@@ -3236,45 +3595,9 @@ fn cmd_verify(args: &[String]) {
             die(&format!("Container signature leak detected in {label} binary"));
         }
         let total_pages = ((payload_len.saturating_add(4095)) / 4096) as u32;
-        let (wx_status, abi_status) = if data.len() >= payload_end + 32
-            && &data[payload_end..payload_end + 4] == &ABANTO_WX_TRAILER_MAGIC
-        {
-            let tail = &data[payload_end..payload_end + 32];
-            let tr_ver = read_u16_le(tail, 4);
-            if tr_ver != ABANTO_WX_TRAILER_VERSION {
-                die(&format!("{label} ABWX trailer version mismatch (got {tr_ver}, expected {ABANTO_WX_TRAILER_VERSION})"));
-            }
-            let text_pages = read_u32_le(tail, 8);
-            let rodata_pages = read_u32_le(tail, 12);
-            let data_pages = read_u32_le(tail, 16);
-            let bss_pages = read_u32_le(tail, 20);
-            let abi_tag = read_u32_le(tail, 24);
-            let sum_pages = text_pages
-                .saturating_add(rodata_pages)
-                .saturating_add(data_pages)
-                .saturating_add(bss_pages);
-            if text_pages == 0 {
-                die(&format!("Strict W^X violation in {label} ABWX trailer: text_pages == 0"));
-            }
-            if sum_pages > total_pages {
-                die(&format!(
-                    "W^X segment metadata overflow in {label} ABWX trailer (sum={sum_pages}p > total={total_pages}p)"
-                ));
-            }
-            let abi_str = if abi_tag == ABANTO_ABI_TAG_V83 {
-                format!("v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B)")
-            } else {
-                format!("tag={abi_tag:#010x}")
-            };
-            (
-                format!("OK(text={text_pages}p,rodata={rodata_pages}p,data={data_pages}p,bss={bss_pages}p)"),
-                abi_str,
-            )
-        } else {
-            ("WARN(no-abwx-trailer)".to_string(), "v8.0-compat".to_string())
-        };
+        let (wx_status, abi_status, arch_status) = parse_optional_abwx(&data, payload_end, total_pages, label);
         println!(
-            "[abanto-forge] OK {label}: {} | base={base_va:#010x} type={mod_type} _start=+{entry_off:#x} payload={payload_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}",
+            "[abanto-forge] OK {label}: {} | base={base_va:#010x} type={mod_type} arch={arch_status} _start=+{entry_off:#x} payload={payload_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}",
             path.display(),
             data.len()
         );
@@ -3285,9 +3608,17 @@ fn cmd_verify(args: &[String]) {
     let exit_off = read_u32_le(&data, 16);
     let body_len = read_u32_le(&data, 20) as usize;
     let stored_fnv = read_u64_le(&data, 24);
-    let body = &data[32..];
-    if body.len() != body_len {
-        die(&format!("Body length mismatch (header={body_len}, actual={})", body.len()));
+    let body_end = 32usize
+        .checked_add(body_len)
+        .unwrap_or_else(|| die("body_len overflow"));
+    if data.len() < body_end {
+        die(&format!("Truncated body (needed={body_end}, actual={})", data.len()));
+    }
+    let body = &data[32..body_end];
+    let trailing_len = data.len() - body_end;
+    let has_abwx = trailing_len == 32 && &data[body_end..body_end + 4] == &ABANTO_WX_TRAILER_MAGIC;
+    if trailing_len != 0 && !has_abwx {
+        die(&format!("Body length mismatch (header={body_len}, actual={}, trailing={trailing_len})", data.len() - 32));
     }
     let actual_fnv = fnv1a_64(body);
     if actual_fnv != stored_fnv {
@@ -3371,6 +3702,8 @@ fn cmd_verify(args: &[String]) {
             let text_pages = (env_flags >> 8) & 0xFFF;
             let rodata_pages = (env_flags >> 20) & 0xFFF;
             let total_pages = ((pt_len.saturating_add(4095)) / 4096) as u32;
+            let bss_pages = (bss_len.saturating_add(4095)) / 4096;
+            let (_, _, arch_status) = parse_optional_abwx(&data, body_end, total_pages.saturating_add(bss_pages), "AEP8");
             let wx_status = if text_pages > 0 {
                 if text_pages.saturating_add(rodata_pages) > total_pages {
                     die(&format!(
@@ -3382,7 +3715,7 @@ fn cmd_verify(args: &[String]) {
                 "WARN(unsplit)".to_string()
             };
             println!(
-                "[abanto-forge] OK AEP8 v2 (PQC8 sealed): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} flags={env_flags:#x} main=+{entry_off:#x} close=+{exit_off:#x} pt={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI=v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B) ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
+                "[abanto-forge] OK AEP8 v2 (PQC8 sealed): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} arch={arch_status} flags={env_flags:#x} main=+{entry_off:#x} close=+{exit_off:#x} pt={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI=v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B) ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
                 path.display(),
                 data.len()
             );
@@ -3466,6 +3799,8 @@ fn cmd_verify(args: &[String]) {
             let text_pages = read_u16_le(env, 10) as u32;
             let rodata_pages = read_u16_le(env, 30) as u32;
             let total_pages = ((pt_len.saturating_add(4095)) / 4096) as u32;
+            let bss_pages = (bss_len.saturating_add(4095)) / 4096;
+            let (_, _, arch_status) = parse_optional_abwx(&data, body_end, total_pages.saturating_add(bss_pages), "ADM8");
             let wx_status = if text_pages > 0 {
                 if text_pages.saturating_add(rodata_pages) > total_pages {
                     die(&format!(
@@ -3478,7 +3813,7 @@ fn cmd_verify(args: &[String]) {
             };
             let sealed = (sec_flags & ADM_SEC_FLAG_SEALED) != 0;
             println!(
-                "[abanto-forge] OK ADM8 v2 (ADMS {}): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} drv={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI=v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B) ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
+                "[abanto-forge] OK ADM8 v2 (ADMS {}): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} arch={arch_status} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} drv={pt_len}B bss={bss_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI=v8.3(sys=33/34/37/38,AudioRing={AUDIO_RING_VA:#x}/{AUDIO_RING_MAX_BYTES}B) ML-KEM-512=OK Poly1305=OK SLH-DSA/SHA3-256=OK",
                 if sealed { "signed+sealed" } else { "signed" },
                 path.display(),
                 data.len()

@@ -67,7 +67,7 @@ impl RetiredTableCell {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            crate::arch::apic::process_local_tlb_shootdown();
+            crate::hal::process_local_tlb_shootdown();
             core::hint::spin_loop();
         }
         let res = unsafe { f(&mut *self.inner.get()) };
@@ -87,7 +87,7 @@ pub static KERNEL_TELEMETRY_RING: TelemetryRing = TelemetryRing::new_zeroed();
 
 #[inline]
 fn read_tsc_safe() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
+    crate::hal::read_timestamp()
 }
 
 /// Initializes the 3-epoch quiescent reclamation engine and lock-free telemetry ring.
@@ -111,7 +111,7 @@ pub fn init_epoch_engine() {
         }
         c += 1;
     }
-    crate::arch::serial::write_bytes(b"[EPOCH] 3-Epoch Quiescent Reclamation online\n");
+    crate::hal::write_console_bytes(b"[EPOCH] 3-Epoch Quiescent Reclamation online\n");
 }
 
 /// Returns the current global epoch number.

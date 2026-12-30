@@ -264,7 +264,12 @@ pub fn switch_cr3(pml4_phys: u64, pcid: u16, no_flush: bool) {
             core::arch::asm!("mov cr3, {}", in(reg) target, options(nostack, preserves_flags));
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    {
+        let _ = target;
+        crate::arch::aarch64::paging::switch_root_table(pml4_phys, pcid, no_flush);
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     let _ = target;
 }
 
@@ -340,6 +345,10 @@ pub fn read_cr3() -> u64 {
     unsafe {
         core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     }
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    {
+        cr3 = crate::arch::aarch64::paging::read_ttbr0();
+    }
     cr3 & ADDR_MASK
 }
 
@@ -349,7 +358,11 @@ pub fn invlpg(vaddr: u64) {
     unsafe {
         core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    {
+        crate::arch::aarch64::paging::flush_page(vaddr);
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     let _ = vaddr;
 }
 
@@ -404,7 +417,11 @@ pub fn invpcid_single_context(pcid: u16) {
         let cr3 = read_cr3();
         core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    {
+        crate::arch::aarch64::paging::flush_asid(pcid);
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     let _ = pcid;
 }
 
@@ -420,6 +437,10 @@ pub fn flush_tlb_all() {
         }
         let cr3 = read_cr3();
         core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    {
+        crate::arch::aarch64::paging::flush_all();
     }
 }
 
@@ -618,7 +639,7 @@ impl AddressSpace {
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
         }
-        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
+        crate::hal::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
         Some(old_phys)
     }
 
@@ -663,7 +684,7 @@ impl AddressSpace {
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
         }
-        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
+        crate::hal::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
         Some(phys)
     }
 
@@ -702,7 +723,7 @@ impl AddressSpace {
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
         }
-        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
+        crate::hal::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
         Some(old_phys)
     }
 
@@ -735,7 +756,7 @@ impl AddressSpace {
         } else if self.pcid != 0 {
             invpcid_single_addr(self.pcid, virt);
         }
-        crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
+        crate::hal::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, virt);
         Some(old_phys)
     }
 
@@ -907,7 +928,7 @@ impl AddressSpace {
         }
         if self.pcid != 0 {
             invpcid_single_context(self.pcid);
-            crate::arch::apic::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, u64::MAX);
+            crate::hal::broadcast_tlb_shootdown(self.pml4_phys, self.pcid, u64::MAX);
         }
         crate::mm::frame::free_frame(self.pml4_phys);
     }

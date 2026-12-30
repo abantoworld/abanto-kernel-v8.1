@@ -11,6 +11,8 @@ pub const ABANTO_BIN_VERSION: u16 = 0x0800;
 pub const MAGIC_AKB8: [u8; 4] = [0x41, 0x4B, 0x42, 0x38]; // b"AKB8" -> abanto-kernel.akb
 pub const MAGIC_AOS8: [u8; 4] = [0x41, 0x4F, 0x53, 0x38]; // b"AOS8" -> abanto-os.aos
 pub const MAGIC_AUI8: [u8; 4] = [0x41, 0x55, 0x49, 0x38]; // b"AUI8" -> asutra-gui.aui
+pub const MAGIC_FATK: [u8; 4] = [0x46, 0x41, 0x54, 0x4B]; // b"FATK" -> polyglot dual-arch kernel container
+pub const ABANTO_FAT_VERSION: u32 = 1;
 
 pub const MODULE_TYPE_KERNEL: u16 = 1;
 pub const MODULE_TYPE_OS: u16 = 2;
@@ -110,6 +112,85 @@ impl AbantoModuleHeader {
     }
 }
 
+/// 64-byte polyglot container header allowing one single `abanto-kernel.akb` file
+/// to carry both `x86_64` and `aarch64` kernel payloads with per-arch FNV-1a checksums.
+#[repr(C, packed)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AbantoFatHeader {
+    pub magic: [u8; 4], // b"FATK"
+    pub version: u32,   // 1
+    pub x86_64_offset: u64,
+    pub x86_64_size: u64,
+    pub x86_64_checksum: u64,
+    pub aarch64_offset: u64,
+    pub aarch64_size: u64,
+    pub aarch64_checksum: u64,
+    pub reserved: [u8; 8],
+}
+
+const _: () = assert!(size_of::<AbantoFatHeader>() == 64);
+
+impl AbantoFatHeader {
+    pub const SIZE: usize = size_of::<Self>();
+
+    /// Extracts and FNV-1a verifies the host-architecture kernel slice from a `FATK`
+    /// polyglot binary, or returns `file_bytes` unchanged if the magic is not `b"FATK"`.
+    pub fn resolve_slice<'a>(file_bytes: &'a [u8]) -> Result<&'a [u8], &'static str> {
+        if file_bytes.len() < 4 || file_bytes[0..4] != MAGIC_FATK {
+            return Ok(file_bytes);
+        }
+        if file_bytes.len() < Self::SIZE {
+            return Err("FATK binary smaller than 64-byte AbantoFatHeader");
+        }
+        let hdr = unsafe { core::ptr::read_unaligned(file_bytes.as_ptr() as *const Self) };
+        let ver = hdr.version;
+        if ver != ABANTO_FAT_VERSION {
+            return Err("Unsupported FATK header version (expected 1)");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let (off_u64, size_u64, expected_sum) = {
+            let o = hdr.x86_64_offset;
+            let s = hdr.x86_64_size;
+            let c = hdr.x86_64_checksum;
+            (o, s, c)
+        };
+        #[cfg(target_arch = "aarch64")]
+        let (off_u64, size_u64, expected_sum) = {
+            let o = hdr.aarch64_offset;
+            let s = hdr.aarch64_size;
+            let c = hdr.aarch64_checksum;
+            (o, s, c)
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = hdr;
+            return Err("Unsupported target architecture for FATK polyglot kernel");
+        }
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            if size_u64 == 0 {
+                return Err("FATK slice for current architecture is empty");
+            }
+            if off_u64 < Self::SIZE as u64 {
+                return Err("FATK slice overlaps 64-byte header");
+            }
+            let off = usize::try_from(off_u64).map_err(|_| "FATK slice offset overflows usize")?;
+            let len = usize::try_from(size_u64).map_err(|_| "FATK slice size overflows usize")?;
+            let end = off.checked_add(len).ok_or("FATK slice range overflow")?;
+            if end > file_bytes.len() {
+                return Err("FATK slice extends past end of file");
+            }
+            let slice = &file_bytes[off..end];
+            if fnv1a_64(slice) != expected_sum {
+                return Err("FATK slice FNV-1a 64-bit checksum mismatch");
+            }
+            Ok(slice)
+        }
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -117,6 +198,7 @@ mod kani_proofs {
     #[kani::proof]
     fn proof_header_size_is_32_and_tamper_detected() {
         assert_eq!(core::mem::size_of::<AbantoModuleHeader>(), 32);
+        assert_eq!(core::mem::size_of::<AbantoFatHeader>(), 64);
         let payload = [0x90u8, 0xC3, 0x01, 0x02];
         let sum = fnv1a_64(&payload);
         let mut altered = payload;

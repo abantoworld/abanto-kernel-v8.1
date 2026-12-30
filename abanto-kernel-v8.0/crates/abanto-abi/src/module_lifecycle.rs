@@ -940,8 +940,38 @@ impl AepAppHeader {
 pub const ABANTO_WX_TRAILER_MAGIC: [u8; 4] = *b"ABWX";
 pub const ABANTO_WX_TRAILER_VERSION: u16 = 1;
 
+/// Legacy v8.0 / untagged payload targeting x86_64 (`target_arch == 0`).
+pub const ABANTO_ARCH_LEGACY_X64: u16 = 0;
+/// Explicitly tagged native `x86_64` payload (`target_arch == 1`).
+pub const ABANTO_ARCH_X86_64: u16 = 1;
+/// Explicitly tagged native `aarch64` (ARM64) payload (`target_arch == 2`).
+pub const ABANTO_ARCH_AARCH64: u16 = 2;
+
+/// Target CPU architecture encoded inside [`AbantoWxTrailer::target_arch`] (bytes `24..26`).
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TargetArch {
+    LegacyX64 = ABANTO_ARCH_LEGACY_X64,
+    NativeX86_64 = ABANTO_ARCH_X86_64,
+    NativeAarch64 = ABANTO_ARCH_AARCH64,
+}
+
+impl TargetArch {
+    #[inline(always)]
+    pub const fn from_raw(raw: u16) -> Option<Self> {
+        match raw {
+            ABANTO_ARCH_LEGACY_X64 => Some(Self::LegacyX64),
+            ABANTO_ARCH_X86_64 => Some(Self::NativeX86_64),
+            ABANTO_ARCH_AARCH64 => Some(Self::NativeAarch64),
+            _ => None,
+        }
+    }
+}
+
 /// Optional 32-byte W^X / NX page segmentation descriptor placed right after the FNV-verified
 /// payload (`&raw[32 + payload_size .. 32 + payload_size + 32]`) for `adm_mgr.rs`.
+/// Bytes `24..28` carry `target_arch: u16` (`0 = LegacyX64`, `1 = NativeX86_64`, `2 = NativeAarch64`)
+/// and `arch_flags: u16`, keeping total struct size strictly 32 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AbantoWxTrailer {
@@ -952,7 +982,8 @@ pub struct AbantoWxTrailer {
     pub rodata_pages: u32,
     pub data_pages: u32,
     pub bss_pages: u32,
-    pub reserved0: u32,
+    pub target_arch: u16,
+    pub arch_flags: u16,
     pub reserved1: u32,
 }
 
@@ -968,8 +999,33 @@ impl AbantoWxTrailer {
             rodata_pages,
             data_pages,
             bss_pages,
-            reserved0: 0,
+            target_arch: ABANTO_ARCH_LEGACY_X64,
+            arch_flags: 0,
             reserved1: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_arch(mut self, target_arch: u16, arch_flags: u16) -> Self {
+        self.target_arch = target_arch;
+        self.arch_flags = arch_flags;
+        self
+    }
+
+    #[inline(always)]
+    pub const fn target_arch_enum(&self) -> Option<TargetArch> {
+        TargetArch::from_raw(self.target_arch)
+    }
+
+    /// Returns `true` when this binary trailer matches the executing kernel/OS architecture.
+    /// `ABANTO_ARCH_LEGACY_X64` (`0`) stays backward-compatible with `x86_64` hosts only.
+    #[inline(always)]
+    pub const fn is_compatible_with(&self, host_arch: u16) -> bool {
+        match (self.target_arch, host_arch) {
+            (ABANTO_ARCH_LEGACY_X64, ABANTO_ARCH_LEGACY_X64 | ABANTO_ARCH_X86_64) => true,
+            (ABANTO_ARCH_X86_64, ABANTO_ARCH_X86_64) => true,
+            (ABANTO_ARCH_AARCH64, ABANTO_ARCH_AARCH64) => true,
+            _ => false,
         }
     }
 
@@ -982,7 +1038,8 @@ impl AbantoWxTrailer {
         out[12..16].copy_from_slice(&self.rodata_pages.to_le_bytes());
         out[16..20].copy_from_slice(&self.data_pages.to_le_bytes());
         out[20..24].copy_from_slice(&self.bss_pages.to_le_bytes());
-        out[24..28].copy_from_slice(&self.reserved0.to_le_bytes());
+        out[24..26].copy_from_slice(&self.target_arch.to_le_bytes());
+        out[26..28].copy_from_slice(&self.arch_flags.to_le_bytes());
         out[28..32].copy_from_slice(&self.reserved1.to_le_bytes());
         out
     }
@@ -1004,7 +1061,8 @@ impl AbantoWxTrailer {
             rodata_pages: u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]),
             data_pages: u32::from_le_bytes([tail[16], tail[17], tail[18], tail[19]]),
             bss_pages: u32::from_le_bytes([tail[20], tail[21], tail[22], tail[23]]),
-            reserved0: u32::from_le_bytes([tail[24], tail[25], tail[26], tail[27]]),
+            target_arch: u16::from_le_bytes([tail[24], tail[25]]),
+            arch_flags: u16::from_le_bytes([tail[26], tail[27]]),
             reserved1: u32::from_le_bytes([tail[28], tail[29], tail[30], tail[31]]),
         })
     }

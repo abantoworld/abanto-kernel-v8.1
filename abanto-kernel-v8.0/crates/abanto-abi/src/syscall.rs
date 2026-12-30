@@ -1,4 +1,4 @@
-//! Syscall Interaction Contract (`x86_64` fast `syscall`/`sysret` ABI)
+//! Syscall Interaction Contract (`x86_64` `syscall`/`sysret` & `aarch64` `svc #0` ABI)
 
 #[repr(u64)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -162,6 +162,25 @@ pub unsafe fn syscall3(num: SyscallNumber, arg0: u64, arg1: u64, arg2: u64) -> i
 
 /// # Safety
 /// Caller must ensure pointer arguments point to valid user-space virtual memory.
+#[cfg(all(target_arch = "aarch64", not(kani)))]
+#[inline(always)]
+pub unsafe fn syscall3(num: SyscallNumber, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") num as u64,
+            inlateout("x0") arg0 => ret,
+            in("x1") arg1,
+            in("x2") arg2,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+/// # Safety
+/// Caller must ensure pointer arguments point to valid user-space virtual memory.
 #[cfg(all(target_arch = "x86_64", not(kani)))]
 #[inline(always)]
 pub unsafe fn syscall4(num: SyscallNumber, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
@@ -182,9 +201,29 @@ pub unsafe fn syscall4(num: SyscallNumber, arg0: u64, arg1: u64, arg2: u64, arg3
     ret
 }
 
+/// # Safety
+/// Caller must ensure pointer arguments point to valid user-space virtual memory.
+#[cfg(all(target_arch = "aarch64", not(kani)))]
+#[inline(always)]
+pub unsafe fn syscall4(num: SyscallNumber, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") num as u64,
+            inlateout("x0") arg0 => ret,
+            in("x1") arg1,
+            in("x2") arg2,
+            in("x3") arg3,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
 #[inline(always)]
 pub fn sys_console_write(console_cap: u64, bytes: &[u8]) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::ConsoleWrite,
@@ -193,7 +232,7 @@ pub fn sys_console_write(console_cap: u64, bytes: &[u8]) -> i64 {
             bytes.len() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (console_cap, bytes);
         0
@@ -202,31 +241,31 @@ pub fn sys_console_write(console_cap: u64, bytes: &[u8]) -> i64 {
 
 #[inline(always)]
 pub fn sys_yield() -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::Yield, 0, 0, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     0
 }
 
 #[inline(always)]
 pub fn sys_query_clock() -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::QueryClock, 0, 0, 0) as u64
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     0
 }
 
 #[inline(always)]
 pub fn sys_gpu_submit(ring_cap: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::GpuSubmit, ring_cap, 0, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = ring_cap;
         0
@@ -235,7 +274,7 @@ pub fn sys_gpu_submit(ring_cap: u64) -> i64 {
 
 #[inline(always)]
 pub fn sys_nvme_read_blocks(nvme_cap: u64, lba: u64, buf: &mut [u8], sector_count: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4(
             SyscallNumber::NvmeReadBlocks,
@@ -245,7 +284,7 @@ pub fn sys_nvme_read_blocks(nvme_cap: u64, lba: u64, buf: &mut [u8], sector_coun
             sector_count,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (nvme_cap, lba, buf, sector_count);
         0
@@ -254,7 +293,7 @@ pub fn sys_nvme_read_blocks(nvme_cap: u64, lba: u64, buf: &mut [u8], sector_coun
 
 #[inline(always)]
 pub fn sys_nvme_write_blocks(nvme_cap: u64, lba: u64, buf: &[u8], sector_count: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4(
             SyscallNumber::NvmeWriteBlocks,
@@ -264,7 +303,7 @@ pub fn sys_nvme_write_blocks(nvme_cap: u64, lba: u64, buf: &[u8], sector_count: 
             sector_count,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (nvme_cap, lba, buf, sector_count);
         0
@@ -273,11 +312,11 @@ pub fn sys_nvme_write_blocks(nvme_cap: u64, lba: u64, buf: &[u8], sector_count: 
 
 #[inline(always)]
 pub fn sys_input_poll(input_cap: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::InputPoll, input_cap, 0, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = input_cap;
         0
@@ -286,11 +325,11 @@ pub fn sys_input_poll(input_cap: u64) -> i64 {
 
 #[inline(always)]
 pub fn sys_net_kick(net_cap: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::NetKick, net_cap, 0, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = net_cap;
         0
@@ -299,7 +338,7 @@ pub fn sys_net_kick(net_cap: u64) -> i64 {
 
 #[inline(always)]
 pub fn sys_ipc_send(endpoint_cap: u64, msg: &[u8]) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::IpcSend,
@@ -308,7 +347,7 @@ pub fn sys_ipc_send(endpoint_cap: u64, msg: &[u8]) -> i64 {
             msg.len() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (endpoint_cap, msg);
         0
@@ -317,7 +356,7 @@ pub fn sys_ipc_send(endpoint_cap: u64, msg: &[u8]) -> i64 {
 
 #[inline(always)]
 pub fn sys_ipc_recv(endpoint_cap: u64, buf: &mut [u8]) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::IpcRecv,
@@ -326,7 +365,7 @@ pub fn sys_ipc_recv(endpoint_cap: u64, buf: &mut [u8]) -> i64 {
             buf.len() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (endpoint_cap, buf);
         0
@@ -335,7 +374,7 @@ pub fn sys_ipc_recv(endpoint_cap: u64, buf: &mut [u8]) -> i64 {
 
 #[inline(always)]
 pub fn sys_module_install(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecycleRequest) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::ModuleInstall,
@@ -344,7 +383,7 @@ pub fn sys_module_install(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecy
             core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (mod_cap, req);
         0
@@ -353,7 +392,7 @@ pub fn sys_module_install(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecy
 
 #[inline(always)]
 pub fn sys_module_update(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecycleRequest) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::ModuleUpdate,
@@ -362,7 +401,7 @@ pub fn sys_module_update(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecyc
             core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (mod_cap, req);
         0
@@ -371,7 +410,7 @@ pub fn sys_module_update(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecyc
 
 #[inline(always)]
 pub fn sys_module_remove(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecycleRequest) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::ModuleRemove,
@@ -380,7 +419,7 @@ pub fn sys_module_remove(mod_cap: u64, req: &crate::module_lifecycle::AdmLifecyc
             core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (mod_cap, req);
         0
@@ -392,7 +431,7 @@ pub fn sys_module_list(
     mod_cap: u64,
     out: &mut crate::module_lifecycle::AdmModuleListResponse,
 ) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4(
             SyscallNumber::ModuleList,
@@ -402,7 +441,7 @@ pub fn sys_module_list(
             crate::module_lifecycle::ADM_LIST_ACTIVE,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (mod_cap, out);
         0
@@ -414,7 +453,7 @@ pub fn sys_module_catalog(
     mod_cap: u64,
     out: &mut crate::module_lifecycle::AdmCatalogResponse,
 ) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4(
             SyscallNumber::ModuleList,
@@ -424,7 +463,7 @@ pub fn sys_module_catalog(
             crate::module_lifecycle::ADM_LIST_CATALOG,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (mod_cap, out);
         0
@@ -436,7 +475,7 @@ pub fn sys_package_run(
     mod_cap: u64,
     req: &crate::module_lifecycle::AdmLifecycleRequest,
 ) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::PackageRun,
@@ -445,7 +484,7 @@ pub fn sys_package_run(
             core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (mod_cap, req);
         0
@@ -457,7 +496,7 @@ pub fn sys_vfs_dispatch(
     fs_cap: u64,
     req: &mut crate::module_lifecycle::VfsOpRequest,
 ) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::VfsDispatch,
@@ -466,7 +505,7 @@ pub fn sys_vfs_dispatch(
             core::mem::size_of::<crate::module_lifecycle::VfsOpRequest>() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (fs_cap, req);
         0
@@ -475,11 +514,11 @@ pub fn sys_vfs_dispatch(
 
 #[inline(always)]
 pub fn sys_power_control(power_cap: u64, mode: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::PowerControl, power_cap, mode, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (power_cap, mode);
         0
@@ -488,7 +527,7 @@ pub fn sys_power_control(power_cap: u64, mode: u64) -> i64 {
 
 #[inline(always)]
 fn sys_net_call(num: SyscallNumber, net_sock_cap: u64, req: &mut crate::net_socket::NetSocketRequest) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             num,
@@ -497,7 +536,7 @@ fn sys_net_call(num: SyscallNumber, net_sock_cap: u64, req: &mut crate::net_sock
             core::mem::size_of::<crate::net_socket::NetSocketRequest>() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (num, net_sock_cap, req);
         0
@@ -548,7 +587,7 @@ pub fn sys_inject_key_event(
     modifiers: u8,
     pressed: bool,
 ) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         let flags = (modifiers as u64) | ((pressed as u64) << 8);
         syscall4(
@@ -559,7 +598,7 @@ pub fn sys_inject_key_event(
             flags,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (input_cap, hid_usage, ascii, modifiers, pressed);
         0
@@ -575,7 +614,7 @@ pub fn sys_gdi_dispatch(
     data: &mut [u8],
 ) -> i64 {
     req.data_cap = data.len() as u32;
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4(
             SyscallNumber::GdiDispatch,
@@ -585,7 +624,7 @@ pub fn sys_gdi_dispatch(
             data.len() as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (gdi_cap, req, data);
         0
@@ -596,7 +635,7 @@ pub fn sys_gdi_dispatch(
 /// Returns positive `grant_id` on success (and writes `req.out_grant_id`), or negative `SyscallError`.
 #[inline(always)]
 pub fn sys_grant_create(req: &mut crate::grant::GrantCreateRequest) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::GrantCreate,
@@ -605,7 +644,7 @@ pub fn sys_grant_create(req: &mut crate::grant::GrantCreateRequest) -> i64 {
             0,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = req;
         0
@@ -616,7 +655,7 @@ pub fn sys_grant_create(req: &mut crate::grant::GrantCreateRequest) -> i64 {
 /// Returns mapped byte count on success, or negative `SyscallError`.
 #[inline(always)]
 pub fn sys_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::GrantMap,
@@ -625,7 +664,7 @@ pub fn sys_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> i64 {
             req_perms as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (grant_id, peer_va, req_perms);
         0
@@ -636,11 +675,11 @@ pub fn sys_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> i64 {
 /// Returns `0` on success, or negative `SyscallError`.
 #[inline(always)]
 pub fn sys_grant_revoke(grant_id: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::GrantRevoke, grant_id, 0, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = grant_id;
         0
@@ -651,7 +690,7 @@ pub fn sys_grant_revoke(grant_id: u64) -> i64 {
 /// connecting the caller with `peer_domain`. Returns positive `doorbell_id` on success.
 #[inline(always)]
 pub fn sys_doorbell_register(grant_id: u64, peer_domain: u64, flags: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::DoorbellRegister,
@@ -660,7 +699,7 @@ pub fn sys_doorbell_register(grant_id: u64, peer_domain: u64, flags: u64) -> i64
             flags,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (grant_id, peer_domain, flags);
         0
@@ -671,11 +710,11 @@ pub fn sys_doorbell_register(grant_id: u64, peer_domain: u64, flags: u64) -> i64
 /// Returns pending/woken count (`>= 0`) on success, or negative `SyscallError`.
 #[inline(always)]
 pub fn sys_doorbell_ring(doorbell_id: u64, batch_count: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(SyscallNumber::DoorbellRing, doorbell_id, batch_count, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (doorbell_id, batch_count);
         0
@@ -684,14 +723,14 @@ pub fn sys_doorbell_ring(doorbell_id: u64, batch_count: u64) -> i64 {
 
 #[inline(always)]
 pub fn sys_exit(code: u64) -> ! {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         let _ = syscall3(SyscallNumber::ExitDomain, code, 0, 0);
         loop {
             core::arch::asm!("pause", options(nomem, nostack));
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = code;
         loop {
@@ -722,13 +761,33 @@ pub unsafe fn syscall4_raw(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64)
     ret as isize
 }
 
+/// # Safety
+/// Caller must ensure pointer arguments point to valid user-space virtual memory.
+#[cfg(all(target_arch = "aarch64", not(kani)))]
+#[inline(always)]
+pub unsafe fn syscall4_raw(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> isize {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") num,
+            inlateout("x0") arg0 => ret,
+            in("x1") arg1,
+            in("x2") arg2,
+            in("x3") arg3,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret as isize
+}
+
 #[inline(always)]
 pub fn sys_mmap(addr_hint: u64, len: u64, prot: u64, flags: u64) -> isize {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4_raw(SYS_MMAP, addr_hint, len, prot, flags)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (addr_hint, len, prot, flags);
         -1
@@ -737,11 +796,11 @@ pub fn sys_mmap(addr_hint: u64, len: u64, prot: u64, flags: u64) -> isize {
 
 #[inline(always)]
 pub fn sys_munmap(addr: u64, len: u64) -> isize {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4_raw(SYS_MUNMAP, addr, len, 0, 0)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (addr, len);
         -1
@@ -750,11 +809,11 @@ pub fn sys_munmap(addr: u64, len: u64) -> isize {
 
 #[inline(always)]
 pub fn sys_clone(entry_rip: u64, child_rsp: u64, arg: u64, flags: u64) -> isize {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4_raw(SYS_CLONE, entry_rip, child_rsp, arg, flags)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (entry_rip, child_rsp, arg, flags);
         -1
@@ -763,11 +822,11 @@ pub fn sys_clone(entry_rip: u64, child_rsp: u64, arg: u64, flags: u64) -> isize 
 
 #[inline(always)]
 pub fn sys_futex(uaddr: *const u32, op: u32, val: u32, timeout_ms: u64) -> isize {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall4_raw(SYS_FUTEX, uaddr as u64, op as u64, val as u64, timeout_ms)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (uaddr, op, val, timeout_ms);
         -1
@@ -778,7 +837,7 @@ pub fn sys_futex(uaddr: *const u32, op: u32, val: u32, timeout_ms: u64) -> isize
 /// Returns total ring frames validated/submitted (`>= 0`), or negative `SyscallError`.
 #[inline(always)]
 pub fn sys_audio_submit(audio_cap: u64, submitted_frames: u64, flags: u64) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::AudioSubmit,
@@ -787,7 +846,7 @@ pub fn sys_audio_submit(audio_cap: u64, submitted_frames: u64, flags: u64) -> i6
             flags,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (audio_cap, submitted_frames, flags);
         0
@@ -802,7 +861,7 @@ pub fn sys_lookup_service(
     name: &[u8],
     out: &mut crate::module_lifecycle::ServiceLookupResult,
 ) -> i64 {
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani)))]
     unsafe {
         syscall3(
             SyscallNumber::LookupService,
@@ -811,7 +870,7 @@ pub fn sys_lookup_service(
             out as *mut _ as u64,
         )
     }
-    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(kani))))]
     {
         let _ = (name, out);
         SyscallError::NotFound as i64

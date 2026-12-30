@@ -1032,161 +1032,121 @@ pub fn has_custom_block_device() -> bool {
     unsafe { CUSTOM_BLOCK_DEVICE.is_some() }
 }
 
-#[inline]
-unsafe fn save_flags_cli() -> u64 {
-    let rflags: u64;
-    unsafe {
-        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem, preserves_flags));
-    }
-    rflags
-}
-
-#[inline]
-unsafe fn restore_flags(rflags: u64) {
-    if (rflags & 0x200) != 0 {
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-        }
-    }
-}
-
-#[inline]
-unsafe fn write_cr3(pml4_phys: u64) {
-    unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
-    }
-}
-
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
-
-#[inline]
-unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
-#[inline]
-unsafe fn inw(port: u16) -> u16 {
-    let value: u16;
-    unsafe {
-        core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
-
-#[inline]
-unsafe fn outw(port: u16, value: u16) {
-    unsafe {
-        core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn io_wait() {
     unsafe {
-        outb(0x80, 0);
+        crate::hal::port_outb(0x80, 0);
     }
 }
 
 pub unsafe fn fallback_ata_pio_read(lba: u64, count: u16, dst: *mut u8) -> i32 {
-    let cnt = count as u64;
-    unsafe {
-        for i in 0..cnt {
-            let cur_lba = lba + i;
-            let cur_buf = dst.add((i as usize) * 512);
-            let mut timeout = 200_000;
-            while (inb(0x1F7) & 0x80) != 0 {
-                timeout -= 1;
-                if timeout == 0 {
-                    return -1;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let cnt = count as u64;
+        unsafe {
+            for i in 0..cnt {
+                let cur_lba = lba + i;
+                let cur_buf = dst.add((i as usize) * 512);
+                let mut timeout = 200_000;
+                while (crate::hal::port_inb(0x1F7) & 0x80) != 0 {
+                    timeout -= 1;
+                    if timeout == 0 {
+                        return -1;
+                    }
                 }
-            }
-            outb(0x1F6, 0xE0 | (((cur_lba >> 24) & 0x0F) as u8));
-            io_wait();
-            outb(0x1F2, 1);
-            outb(0x1F3, (cur_lba & 0xFF) as u8);
-            outb(0x1F4, ((cur_lba >> 8) & 0xFF) as u8);
-            outb(0x1F5, ((cur_lba >> 16) & 0xFF) as u8);
-            outb(0x1F7, 0x20);
+                crate::hal::port_outb(0x1F6, 0xE0 | (((cur_lba >> 24) & 0x0F) as u8));
+                io_wait();
+                crate::hal::port_outb(0x1F2, 1);
+                crate::hal::port_outb(0x1F3, (cur_lba & 0xFF) as u8);
+                crate::hal::port_outb(0x1F4, ((cur_lba >> 8) & 0xFF) as u8);
+                crate::hal::port_outb(0x1F5, ((cur_lba >> 16) & 0xFF) as u8);
+                crate::hal::port_outb(0x1F7, 0x20);
 
-            timeout = 200_000;
-            loop {
-                let status = inb(0x1F7);
-                if (status & 0x01) != 0 {
-                    return -2;
+                timeout = 200_000;
+                loop {
+                    let status = crate::hal::port_inb(0x1F7);
+                    if (status & 0x01) != 0 {
+                        return -2;
+                    }
+                    if (status & 0x80) == 0 && (status & 0x08) != 0 {
+                        break;
+                    }
+                    timeout -= 1;
+                    if timeout == 0 {
+                        return -3;
+                    }
                 }
-                if (status & 0x80) == 0 && (status & 0x08) != 0 {
-                    break;
-                }
-                timeout -= 1;
-                if timeout == 0 {
-                    return -3;
-                }
-            }
 
-            let p16 = cur_buf as *mut u16;
-            for j in 0..256 {
-                let w = inw(0x1F0);
-                core::ptr::write(p16.add(j), w);
+                let p16 = cur_buf as *mut u16;
+                for j in 0..256 {
+                    let w = crate::hal::port_inw(0x1F0);
+                    core::ptr::write(p16.add(j), w);
+                }
             }
         }
+        0
     }
-    0
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (lba, count, dst);
+        -1
+    }
 }
 
 pub unsafe fn fallback_ata_pio_write(lba: u64, count: u16, src: *const u8) -> i32 {
-    let cnt = count as u64;
-    unsafe {
-        for i in 0..cnt {
-            let cur_lba = lba + i;
-            let cur_buf = src.add((i as usize) * 512);
-            let mut timeout = 200_000;
-            while (inb(0x1F7) & 0x80) != 0 {
-                timeout -= 1;
-                if timeout == 0 {
-                    return -1;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let cnt = count as u64;
+        unsafe {
+            for i in 0..cnt {
+                let cur_lba = lba + i;
+                let cur_buf = src.add((i as usize) * 512);
+                let mut timeout = 200_000;
+                while (crate::hal::port_inb(0x1F7) & 0x80) != 0 {
+                    timeout -= 1;
+                    if timeout == 0 {
+                        return -1;
+                    }
                 }
-            }
-            outb(0x1F6, 0xE0 | (((cur_lba >> 24) & 0x0F) as u8));
-            io_wait();
-            outb(0x1F2, 1);
-            outb(0x1F3, (cur_lba & 0xFF) as u8);
-            outb(0x1F4, ((cur_lba >> 8) & 0xFF) as u8);
-            outb(0x1F5, ((cur_lba >> 16) & 0xFF) as u8);
-            outb(0x1F7, 0x30);
+                crate::hal::port_outb(0x1F6, 0xE0 | (((cur_lba >> 24) & 0x0F) as u8));
+                io_wait();
+                crate::hal::port_outb(0x1F2, 1);
+                crate::hal::port_outb(0x1F3, (cur_lba & 0xFF) as u8);
+                crate::hal::port_outb(0x1F4, ((cur_lba >> 8) & 0xFF) as u8);
+                crate::hal::port_outb(0x1F5, ((cur_lba >> 16) & 0xFF) as u8);
+                crate::hal::port_outb(0x1F7, 0x30);
 
-            timeout = 200_000;
-            loop {
-                let status = inb(0x1F7);
-                if (status & 0x01) != 0 {
-                    return -2;
+                timeout = 200_000;
+                loop {
+                    let status = crate::hal::port_inb(0x1F7);
+                    if (status & 0x01) != 0 {
+                        return -2;
+                    }
+                    if (status & 0x80) == 0 && (status & 0x08) != 0 {
+                        break;
+                    }
+                    timeout -= 1;
+                    if timeout == 0 {
+                        return -3;
+                    }
                 }
-                if (status & 0x80) == 0 && (status & 0x08) != 0 {
-                    break;
-                }
-                timeout -= 1;
-                if timeout == 0 {
-                    return -3;
-                }
-            }
 
-            let p16 = cur_buf as *const u16;
-            for j in 0..256 {
-                let w = core::ptr::read(p16.add(j));
-                outw(0x1F0, w);
+                let p16 = cur_buf as *const u16;
+                for j in 0..256 {
+                    let w = core::ptr::read(p16.add(j));
+                    crate::hal::port_outw(0x1F0, w);
+                }
+                crate::hal::port_outb(0x1F7, 0xE7);
             }
-            outb(0x1F7, 0xE7);
         }
+        0
     }
-    0
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (lba, count, src);
+        -1
+    }
 }
 
 pub fn register_primary_nvme(ctrl: NvmeController) {
@@ -1200,16 +1160,16 @@ pub fn read_primary_sectors(lba: u64, sector_count: u16, dst_virt: *mut u8, max_
         if let Some(dev) = CUSTOM_BLOCK_DEVICE {
             let count = sector_count.clamp(1, 8);
             let bytes_to_copy = ((count as usize) * 512).min(max_bytes);
-            let flags = save_flags_cli();
+            let flags = crate::hal::save_irq_disable();
             let saved_cr3 = crate::mm::paging::read_cr3();
             if dev.driver_pml4_phys != 0 && dev.driver_pml4_phys != saved_cr3 {
-                write_cr3(dev.driver_pml4_phys);
+                crate::hal::write_root_table(dev.driver_pml4_phys);
             }
             let rc = (dev.read_lba)(lba, count, dst_virt);
             if dev.driver_pml4_phys != 0 && dev.driver_pml4_phys != saved_cr3 {
-                write_cr3(saved_cr3);
+                crate::hal::write_root_table(saved_cr3);
             }
-            restore_flags(flags);
+            crate::hal::restore_irq_state(flags);
             if rc == 0 {
                 return Ok(bytes_to_copy);
             } else {
@@ -1240,16 +1200,16 @@ pub fn write_primary_sectors(lba: u64, sector_count: u16, src_virt: *const u8, s
         if let Some(dev) = CUSTOM_BLOCK_DEVICE {
             let count = sector_count.clamp(1, 8);
             let bytes_to_write = ((count as usize) * 512).min(src_bytes);
-            let flags = save_flags_cli();
+            let flags = crate::hal::save_irq_disable();
             let saved_cr3 = crate::mm::paging::read_cr3();
             if dev.driver_pml4_phys != 0 && dev.driver_pml4_phys != saved_cr3 {
-                write_cr3(dev.driver_pml4_phys);
+                crate::hal::write_root_table(dev.driver_pml4_phys);
             }
             let rc = (dev.write_lba)(lba, count, src_virt);
             if dev.driver_pml4_phys != 0 && dev.driver_pml4_phys != saved_cr3 {
-                write_cr3(saved_cr3);
+                crate::hal::write_root_table(saved_cr3);
             }
-            restore_flags(flags);
+            crate::hal::restore_irq_state(flags);
             if rc == 0 {
                 return Ok(bytes_to_write);
             } else {

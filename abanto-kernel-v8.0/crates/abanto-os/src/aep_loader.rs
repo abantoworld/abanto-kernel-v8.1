@@ -12,13 +12,30 @@
 use crate::afs_v30::{FsClient, MAX_VFS_IO_BYTES};
 use abanto_abi::module_format::fnv1a_64;
 use abanto_abi::module_lifecycle::{
-    AbantoLargeImageDescriptor, AbantoUri, AbantoWxTrailer, AepAppHeader,
-    ABANTO_LARGE_TRAILER_MAGIC, ABANTO_WX_TRAILER_MAGIC, AEP_MAGIC, AEP_VERSION,
+    AbantoLargeImageDescriptor, AbantoUri, AbantoWxTrailer, AepAppHeader, ABANTO_ARCH_AARCH64,
+    ABANTO_ARCH_LEGACY_X64, ABANTO_ARCH_X86_64, ABANTO_LARGE_TRAILER_MAGIC,
+    ABANTO_WX_TRAILER_MAGIC, AEP_MAGIC, AEP_VERSION,
 };
 use abanto_sdk::pqc_aep::{
     decrypt_aep_pqc_in_place, is_aep_pqc_encrypted, verify_aep_pqc_seal, zeroize_bytes,
     AepPqcError, AEP8_FLAG_PQC_ENCRYPTED, AEP_PQC_ENVELOPE_SIZE,
 };
+
+#[inline(always)]
+const fn host_arch_id() -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ABANTO_ARCH_X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        ABANTO_ARCH_AARCH64
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        ABANTO_ARCH_LEGACY_X64
+    }
+}
 
 /// Maximum supported `.aep` binary image span (`4 MiB + 64 KiB` for `PQC8` envelope + header)
 /// so large sandboxed apps (`abanto-browser.aep`, `youtube.aep`) stream & verify zero-heap.
@@ -58,6 +75,7 @@ pub struct LoadedAepInfo {
     pub bss_len_u64: u64,
     pub text_pages: u32,
     pub rodata_pages: u32,
+    pub target_arch: u16,
     pub pqc_encrypted: bool,
 }
 
@@ -87,6 +105,7 @@ pub enum AepLoadError {
     InvalidHeader,
     TamperDetected(AepPqcError),
     DomainBufferTooSmall,
+    UnsupportedArch(u16),
 }
 
 impl AepLoadError {
@@ -109,6 +128,7 @@ impl AepLoadError {
             Self::DomainBufferTooSmall => {
                 "AEP8 payload exceeds static staging window (use probe_aep_header_u64 for demand-paged VMA)"
             }
+            Self::UnsupportedArch(_) => "AEP8 app target_arch does not match host CPU architecture",
         }
     }
 }
@@ -179,6 +199,7 @@ pub fn probe_aep_header_u64(
             bss_len_u64: d.bss_bytes,
             text_pages,
             rodata_pages,
+            target_arch: ABANTO_ARCH_LEGACY_X64,
             pqc_encrypted,
         });
     }
@@ -202,6 +223,7 @@ pub fn probe_aep_header_u64(
         bss_len_u64: 0,
         text_pages: 0,
         rodata_pages: 0,
+        target_arch: ABANTO_ARCH_LEGACY_X64,
         pqc_encrypted,
     })
 }
@@ -311,15 +333,26 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             bss_len_u64: env.bss_len as u64,
             text_pages,
             rodata_pages,
+            target_arch: ABANTO_ARCH_LEGACY_X64,
             pqc_encrypted: true,
         })
     } else {
         let (hdr, payload) =
             AepAppHeader::parse(raw).map_err(|_| AepLoadError::InvalidHeader)?;
-        let (text_pages, rodata_pages) =
-            AbantoWxTrailer::parse_after_payload(raw, AepAppHeader::SIZE + payload.len())
-                .map(|w| (w.text_pages, w.rodata_pages))
-                .unwrap_or((0, 0));
+        let wx = AbantoWxTrailer::parse_after_payload(raw, AepAppHeader::SIZE + payload.len());
+        let target_arch = if let Some(w) = wx {
+            if !w.is_compatible_with(host_arch_id()) {
+                return Err(AepLoadError::UnsupportedArch(w.target_arch));
+            }
+            w.target_arch
+        } else if host_arch_id() == ABANTO_ARCH_AARCH64 {
+            return Err(AepLoadError::UnsupportedArch(ABANTO_ARCH_LEGACY_X64));
+        } else {
+            ABANTO_ARCH_LEGACY_X64
+        };
+        let (text_pages, rodata_pages) = wx
+            .map(|w| (w.text_pages, w.rodata_pages))
+            .unwrap_or((0, 0));
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -334,6 +367,7 @@ pub fn validate_aep_package(raw: &[u8]) -> Result<LoadedAepInfo, AepLoadError> {
             bss_len_u64: 0,
             text_pages,
             rodata_pages,
+            target_arch,
             pqc_encrypted: false,
         })
     }
@@ -378,19 +412,32 @@ pub fn load_and_decrypt_aep_into_domain(
             bss_len_u64: bss_len as u64,
             text_pages,
             rodata_pages,
+            target_arch: ABANTO_ARCH_LEGACY_X64,
             pqc_encrypted: true,
         })
     } else {
         let (hdr, payload) =
             AepAppHeader::parse(raw).map_err(|_| AepLoadError::InvalidHeader)?;
+        let wx = AbantoWxTrailer::parse_after_payload(raw, AepAppHeader::SIZE + payload.len());
+        let target_arch = if let Some(w) = wx {
+            if !w.is_compatible_with(host_arch_id()) {
+                zeroize_bytes(domain_pages);
+                return Err(AepLoadError::UnsupportedArch(w.target_arch));
+            }
+            w.target_arch
+        } else if host_arch_id() == ABANTO_ARCH_AARCH64 {
+            zeroize_bytes(domain_pages);
+            return Err(AepLoadError::UnsupportedArch(ABANTO_ARCH_LEGACY_X64));
+        } else {
+            ABANTO_ARCH_LEGACY_X64
+        };
         if domain_pages.len() < payload.len() {
             return Err(AepLoadError::DomainBufferTooSmall);
         }
         domain_pages[..payload.len()].copy_from_slice(payload);
-        let (text_pages, rodata_pages) =
-            AbantoWxTrailer::parse_after_payload(raw, AepAppHeader::SIZE + payload.len())
-                .map(|w| (w.text_pages, w.rodata_pages))
-                .unwrap_or((0, 0));
+        let (text_pages, rodata_pages) = wx
+            .map(|w| (w.text_pages, w.rodata_pages))
+            .unwrap_or((0, 0));
         Ok(LoadedAepInfo {
             app_id: hdr.app_id,
             app_rev: hdr.app_rev,
@@ -405,6 +452,7 @@ pub fn load_and_decrypt_aep_into_domain(
             bss_len_u64: 0,
             text_pages,
             rodata_pages,
+            target_arch,
             pqc_encrypted: false,
         })
     }
@@ -448,7 +496,8 @@ pub fn build_kernel_aep_image(info: &LoadedAepInfo) -> Option<&'static [u8]> {
         let pt_pages = ((pt_len + 4095) / 4096) as u32;
         let data_pages = pt_pages.saturating_sub(info.text_pages.saturating_add(info.rodata_pages));
         let bss_pages = ((info.bss_len + 4095) / 4096) as u32;
-        let trailer = AbantoWxTrailer::new(info.text_pages, info.rodata_pages, data_pages, bss_pages);
+        let trailer = AbantoWxTrailer::new(info.text_pages, info.rodata_pages, data_pages, bss_pages)
+            .with_arch(info.target_arch, 0);
         let t_off = 32 + total_mem;
         out[t_off..t_off + 32].copy_from_slice(&trailer.to_bytes());
         Some(&out[..t_off + 32])

@@ -496,13 +496,32 @@ pub fn registry_generation() -> u64 {
 }
 
 pub fn validate_package_binary(raw_bytes: &[u8]) -> Result<u8, &'static str> {
+    let host_arch = crate::hal::current_arch_id();
     match detect_package_kind(raw_bytes) {
         PKG_KIND_ADM => {
-            let _ = AdmModuleHeader::parse(raw_bytes)?;
+            let (hdr, payload) = AdmModuleHeader::parse(raw_bytes)?;
+            let payload_end = core::mem::size_of::<AdmModuleHeader>()
+                .checked_add(payload.len())
+                .unwrap_or(raw_bytes.len());
+            if let Some(wx) = AbantoWxTrailer::parse_after_payload(raw_bytes, payload_end) {
+                if !wx.is_compatible_with(host_arch) {
+                    return Err("Incompatible .adm target_arch in ABWX trailer");
+                }
+            }
+            let _ = hdr;
             Ok(PKG_KIND_ADM)
         }
         PKG_KIND_AEP => {
-            let _ = AepAppHeader::parse(raw_bytes)?;
+            let (hdr, payload) = AepAppHeader::parse(raw_bytes)?;
+            let payload_end = core::mem::size_of::<AepAppHeader>()
+                .checked_add(payload.len())
+                .unwrap_or(raw_bytes.len());
+            if let Some(wx) = AbantoWxTrailer::parse_after_payload(raw_bytes, payload_end) {
+                if !wx.is_compatible_with(host_arch) {
+                    return Err("Incompatible .aep target_arch in ABWX trailer");
+                }
+            }
+            let _ = hdr;
             Ok(PKG_KIND_AEP)
         }
         _ => Err("Unknown 4-byte package magic (expected ADM8 or AEP8)"),
@@ -1193,6 +1212,11 @@ fn map_wx_payload_pages(
 
     let ab64 = AbantoLargeImageDescriptor::parse_after_payload(raw_slice, hdr_size + payload_len);
     let wx = AbantoWxTrailer::parse_after_payload(raw_slice, hdr_size + payload_len);
+    if let Some(t) = wx {
+        if !t.is_compatible_with(crate::hal::current_arch_id()) {
+            return Err("Incompatible binary target_arch in ABWX trailer");
+        }
+    }
     let untrailered_flat = ab64.is_none() && wx.is_none();
 
     let (text_pages, rodata_pages, bss_bytes_u64) = if let Some(d) = ab64 {
@@ -1458,31 +1482,6 @@ pub fn has_active_hybrid_input_driver() -> bool {
     unsafe { ACTIVE_HYBRID_INPUT_SLOT.is_some() && ACTIVE_HYBRID_INPUT_POLL_RIP != 0 }
 }
 
-#[inline]
-unsafe fn save_flags_cli() -> u64 {
-    let rflags: u64;
-    unsafe {
-        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem, preserves_flags));
-    }
-    rflags
-}
-
-#[inline]
-unsafe fn restore_flags(rflags: u64) {
-    if (rflags & 0x200) != 0 {
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-        }
-    }
-}
-
-#[inline]
-unsafe fn write_cr3(pml4_phys: u64) {
-    unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
-    }
-}
-
 unsafe fn call_driver_input_poll(slot_idx: usize, poll_rip: u64) -> usize {
     if poll_rip == 0 || slot_idx >= MAX_DYNAMIC_MODULES {
         return 0;
@@ -1498,16 +1497,16 @@ unsafe fn call_driver_input_poll(slot_idx: usize, poll_rip: u64) -> usize {
             return 0;
         }
         let poll_fn: InputPollFn = core::mem::transmute(poll_rip as usize);
-        let flags = save_flags_cli();
+        let flags = crate::hal::save_irq_disable();
         let saved_cr3 = read_cr3();
         if target_cr3 != saved_cr3 {
             crate::mm::paging::switch_cr3(target_cr3, target_pcid, true);
         }
         let count = poll_fn();
         if target_cr3 != saved_cr3 {
-            write_cr3(saved_cr3);
+            crate::hal::write_root_table(saved_cr3);
         }
-        restore_flags(flags);
+        crate::hal::restore_irq_state(flags);
         count
     }
 }

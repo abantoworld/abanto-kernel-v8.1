@@ -1,10 +1,11 @@
 //! Real Hardware PCIe Bus Scanner (ECAM MMIO + Type-1 Configuration Space)
 
-use crate::arch::serial::{inl, outl};
 use crate::hw::acpi::{AcpiDiscovery, EcamRegion};
 use crate::mm::frame::hhdm_offset;
 
+#[cfg(target_arch = "x86_64")]
 const PCI_CONFIG_ADDR_PORT: u16 = 0xCF8;
+#[cfg(target_arch = "x86_64")]
 const PCI_CONFIG_DATA_PORT: u16 = 0xCFC;
 
 pub const MAX_PCI_DEVICES: usize = 64;
@@ -114,14 +115,22 @@ pub fn config_read32(ecam_base: Option<u64>, bus: u8, dev: u8, func: u8, offset:
         let addr = hhdm_offset() + ecam_addr(base, bus, dev, func, offset & !0x3);
         unsafe { core::ptr::read_volatile(addr as *const u32) }
     } else {
-        let address: u32 = 0x8000_0000
-            | ((bus as u32) << 16)
-            | (((dev as u32) & 0x1F) << 11)
-            | (((func as u32) & 0x07) << 8)
-            | ((offset as u32) & 0xFC);
-        unsafe {
-            outl(PCI_CONFIG_ADDR_PORT, address);
-            inl(PCI_CONFIG_DATA_PORT)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let address: u32 = 0x8000_0000
+                | ((bus as u32) << 16)
+                | (((dev as u32) & 0x1F) << 11)
+                | (((func as u32) & 0x07) << 8)
+                | ((offset as u32) & 0xFC);
+            unsafe {
+                crate::hal::port_outl(PCI_CONFIG_ADDR_PORT, address);
+                crate::hal::port_inl(PCI_CONFIG_DATA_PORT)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (bus, dev, func, offset);
+            0xFFFF_FFFF
         }
     }
 }
@@ -131,14 +140,21 @@ pub fn config_write32(ecam_base: Option<u64>, bus: u8, dev: u8, func: u8, offset
         let addr = hhdm_offset() + ecam_addr(base, bus, dev, func, offset & !0x3);
         unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
     } else {
-        let address: u32 = 0x8000_0000
-            | ((bus as u32) << 16)
-            | (((dev as u32) & 0x1F) << 11)
-            | (((func as u32) & 0x07) << 8)
-            | ((offset as u32) & 0xFC);
-        unsafe {
-            outl(PCI_CONFIG_ADDR_PORT, address);
-            outl(PCI_CONFIG_DATA_PORT, value);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let address: u32 = 0x8000_0000
+                | ((bus as u32) << 16)
+                | (((dev as u32) & 0x1F) << 11)
+                | (((func as u32) & 0x07) << 8)
+                | ((offset as u32) & 0xFC);
+            unsafe {
+                crate::hal::port_outl(PCI_CONFIG_ADDR_PORT, address);
+                crate::hal::port_outl(PCI_CONFIG_DATA_PORT, value);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (bus, dev, func, offset, value);
         }
     }
 }
