@@ -2134,6 +2134,40 @@ fn prepare_adm_driver_sandbox(
         }
     }
 
+    if hdr.module_id == ADM_ID_HYBRID_INPUT && ring_phys != 0 {
+        if space
+            .map_4k(
+                AEP_INPUT_RING_VA,
+                ring_phys,
+                FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
+            )
+            .is_ok()
+        {
+            let in_h = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+            let in_r = CapabilityRights(
+                CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::INPUT_READ.0,
+            );
+            ctx.gdi_cap = CapabilityToken {
+                handle: in_h,
+                kind: CapabilityKind::InputEventRing,
+                _pad: 0,
+                rights: in_r,
+                base_vaddr: AEP_INPUT_RING_VA,
+                byte_len: PAGE_SIZE_4K as u64,
+                kernel_seal: mint_package_seal(
+                    sandbox_dom_id,
+                    in_h,
+                    CapabilityKind::InputEventRing,
+                    in_r,
+                ),
+            };
+            if cap_count < caps.len() {
+                caps[cap_count] = ctx.gdi_cap;
+                cap_count += 1;
+            }
+        }
+    }
+
     if effective_module_id >= ADM_DYNAMIC_ID_BASE {
         let mut bound_mask: u32 = 0;
         if let Some((gop_phys, gop_w, gop_h, gop_pitch, gop_bpp)) = crate::hw::gpu::gop_fb_info() {

@@ -1191,11 +1191,21 @@ fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
             let shift = (mods & 0x22) != 0;
             for &usage in &rpt[2..8] {
                 if usage != 0 && !dev.prev_keys.contains(&usage) {
+                    if usage == 0x39 {
+                        unsafe {
+                            USB_CAPS_LOCK = !USB_CAPS_LOCK;
+                        }
+                    } else if usage == 0x53 {
+                        unsafe {
+                            USB_NUM_LOCK = !USB_NUM_LOCK;
+                        }
+                    }
+                    let (caps, numlock) = unsafe { (USB_CAPS_LOCK, USB_NUM_LOCK) };
                     let mut ev = AsutraInputEvent::EMPTY;
                     ev.kind = InputEventKind::KeyPress as u16;
                     ev.hid_usage = usage as u16;
                     ev.modifiers = mods;
-                    ev.ascii = hid_usage_to_ascii(usage, shift);
+                    ev.ascii = hid_usage_to_ascii_full(usage, shift, caps, numlock);
                     let _ = ring.push_event(ev);
                 }
             }
@@ -1286,10 +1296,14 @@ fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
     }
 }
 
-fn hid_usage_to_ascii(usage: u8, shift: bool) -> u8 {
+static mut USB_CAPS_LOCK: bool = false;
+static mut USB_NUM_LOCK: bool = true;
+
+fn hid_usage_to_ascii_full(usage: u8, shift: bool, caps: bool, numlock: bool) -> u8 {
     match usage {
         0x04..=0x1D => {
-            let base = if shift { b'A' } else { b'a' };
+            let upper = shift ^ caps;
+            let base = if upper { b'A' } else { b'a' };
             base + (usage - 0x04)
         }
         0x1E..=0x26 => {
@@ -1304,8 +1318,42 @@ fn hid_usage_to_ascii(usage: u8, shift: bool) -> u8 {
         0x2A => 0x08, // Backspace
         0x2B => b'\t',
         0x2C => b' ',
+        0x2D => if shift { b'_' } else { b'-' },
+        0x2E => if shift { b'+' } else { b'=' },
+        0x2F => if shift { b'{' } else { b'[' },
+        0x30 => if shift { b'}' } else { b']' },
+        0x31 => if shift { b'|' } else { b'\\' },
+        0x32 => if shift { b'~' } else { b'#' },
+        0x33 => if shift { b':' } else { b';' },
+        0x34 => if shift { b'"' } else { b'\'' },
+        0x35 => if shift { b'~' } else { b'`' },
+        0x36 => if shift { b'<' } else { b',' },
+        0x37 => if shift { b'>' } else { b'.' },
+        0x38 => if shift { b'?' } else { b'/' },
+        0x4C => 0x7F, // Delete Forward
+        // Numpad operators & Enter
+        0x54 => b'/',
+        0x55 => b'*',
+        0x56 => b'-',
+        0x57 => b'+',
+        0x58 => b'\n',
+        // Numpad digits / decimal (0x59..=0x63)
+        0x59..=0x61 => {
+            if numlock {
+                b'1' + (usage - 0x59)
+            } else {
+                0
+            }
+        }
+        0x62 => if numlock { b'0' } else { 0 },
+        0x63 => if numlock { b'.' } else { 0x7F },
         _ => 0,
     }
+}
+
+#[allow(dead_code)]
+fn hid_usage_to_ascii(usage: u8, shift: bool) -> u8 {
+    hid_usage_to_ascii_full(usage, shift, false, true)
 }
 
 pub fn register_primary_xhci(ctrl: XhciController) {
@@ -1325,52 +1373,110 @@ pub fn poll_primary_xhci() -> usize {
 }
 
 static mut PS2_SHIFT_HELD: bool = false;
+static mut PS2_CTRL_HELD: bool = false;
+static mut PS2_ALT_HELD: bool = false;
+static mut PS2_META_HELD: bool = false;
+static mut PS2_CAPS_LOCK: bool = false;
+static mut PS2_NUM_LOCK: bool = true;
+static mut PS2_E0_PREFIX: bool = false;
 
-fn ps2_scancode_to_ascii(sc: u8, shift: bool) -> u8 {
+#[inline]
+fn ps2_modifiers() -> u8 {
+    unsafe {
+        (if PS2_CTRL_HELD { 0x01 } else { 0 })
+            | (if PS2_SHIFT_HELD { 0x02 } else { 0 })
+            | (if PS2_ALT_HELD { 0x04 } else { 0 })
+            | (if PS2_META_HELD { 0x08 } else { 0 })
+    }
+}
+
+fn ps2_extended_to_hid_ascii(sc: u8) -> (u16, u8) {
     match sc {
+        0x1C => (0x58, b'\n'), // Numpad Enter
+        0x35 => (0x54, b'/'),  // Numpad /
+        0x47 => (0x4A, 0),     // Home
+        0x48 => (0x52, 0),     // Arrow Up
+        0x49 => (0x4B, 0),     // PageUp
+        0x4B => (0x50, 0),     // Arrow Left
+        0x4D => (0x4F, 0),     // Arrow Right
+        0x4F => (0x4D, 0),     // End
+        0x50 => (0x51, 0),     // Arrow Down
+        0x51 => (0x4E, 0),     // PageDown
+        0x52 => (0x49, 0),     // Insert
+        0x53 => (0x4C, 0x7F),  // Delete
+        _ => (0, 0),
+    }
+}
+
+fn ps2_scancode_to_hid_ascii(sc: u8, shift: bool, caps: bool, numlock: bool) -> (u16, u8) {
+    let alpha_upper = shift ^ caps;
+    let kp_digits = numlock;
+    match sc {
+        0x01 => (0x29, 0x1B), // Escape
         0x02..=0x0A => {
             let norm = b"123456789";
             let sh = b"!@#$%^&*(";
             let i = (sc - 0x02) as usize;
-            if shift { sh[i] } else { norm[i] }
+            (sc as u16, if shift { sh[i] } else { norm[i] })
         }
-        0x0B => if shift { b')' } else { b'0' },
-        0x0C => if shift { b'_' } else { b'-' },
-        0x0D => if shift { b'+' } else { b'=' },
-        0x0E => 0x08, // Backspace
-        0x0F => b'\t',
-        0x10 => if shift { b'Q' } else { b'q' },
-        0x11 => if shift { b'W' } else { b'w' },
-        0x12 => if shift { b'E' } else { b'e' },
-        0x13 => if shift { b'R' } else { b'r' },
-        0x14 => if shift { b'T' } else { b't' },
-        0x15 => if shift { b'Y' } else { b'y' },
-        0x16 => if shift { b'U' } else { b'u' },
-        0x17 => if shift { b'I' } else { b'i' },
-        0x18 => if shift { b'O' } else { b'o' },
-        0x19 => if shift { b'P' } else { b'p' },
-        0x1C => b'\n',
-        0x1E => if shift { b'A' } else { b'a' },
-        0x1F => if shift { b'S' } else { b's' },
-        0x20 => if shift { b'D' } else { b'd' },
-        0x21 => if shift { b'F' } else { b'f' },
-        0x22 => if shift { b'G' } else { b'g' },
-        0x23 => if shift { b'H' } else { b'h' },
-        0x24 => if shift { b'J' } else { b'j' },
-        0x25 => if shift { b'K' } else { b'k' },
-        0x26 => if shift { b'L' } else { b'l' },
-        0x2C => if shift { b'Z' } else { b'z' },
-        0x2D => if shift { b'X' } else { b'x' },
-        0x2E => if shift { b'C' } else { b'c' },
-        0x2F => if shift { b'V' } else { b'v' },
-        0x30 => if shift { b'B' } else { b'b' },
-        0x31 => if shift { b'N' } else { b'n' },
-        0x32 => if shift { b'M' } else { b'm' },
-        0x33 => if shift { b'<' } else { b',' },
-        0x34 => if shift { b'>' } else { b'.' },
-        0x35 => if shift { b'?' } else { b'/' },
-        0x39 => b' ',
-        _ => 0,
+        0x0B => (sc as u16, if shift { b')' } else { b'0' }),
+        0x0C => (sc as u16, if shift { b'_' } else { b'-' }),
+        0x0D => (sc as u16, if shift { b'+' } else { b'=' }),
+        0x0E => (0x2A, 0x08), // Backspace
+        0x0F => (0x2B, b'\t'),
+        0x10 => (sc as u16, if alpha_upper { b'Q' } else { b'q' }),
+        0x11 => (sc as u16, if alpha_upper { b'W' } else { b'w' }),
+        0x12 => (sc as u16, if alpha_upper { b'E' } else { b'e' }),
+        0x13 => (sc as u16, if alpha_upper { b'R' } else { b'r' }),
+        0x14 => (sc as u16, if alpha_upper { b'T' } else { b't' }),
+        0x15 => (sc as u16, if alpha_upper { b'Y' } else { b'y' }),
+        0x16 => (sc as u16, if alpha_upper { b'U' } else { b'u' }),
+        0x17 => (sc as u16, if alpha_upper { b'I' } else { b'i' }),
+        0x18 => (sc as u16, if alpha_upper { b'O' } else { b'o' }),
+        0x19 => (sc as u16, if alpha_upper { b'P' } else { b'p' }),
+        0x1A => (sc as u16, if shift { b'{' } else { b'[' }),
+        0x1B => (sc as u16, if shift { b'}' } else { b']' }),
+        0x1C => (0x28, b'\n'),
+        0x1E => (sc as u16, if alpha_upper { b'A' } else { b'a' }),
+        0x1F => (sc as u16, if alpha_upper { b'S' } else { b's' }),
+        0x20 => (sc as u16, if alpha_upper { b'D' } else { b'd' }),
+        0x21 => (sc as u16, if alpha_upper { b'F' } else { b'f' }),
+        0x22 => (sc as u16, if alpha_upper { b'G' } else { b'g' }),
+        0x23 => (sc as u16, if alpha_upper { b'H' } else { b'h' }),
+        0x24 => (sc as u16, if alpha_upper { b'J' } else { b'j' }),
+        0x25 => (sc as u16, if alpha_upper { b'K' } else { b'k' }),
+        0x26 => (sc as u16, if alpha_upper { b'L' } else { b'l' }),
+        0x27 => (sc as u16, if shift { b':' } else { b';' }),
+        0x28 => (sc as u16, if shift { b'"' } else { b'\'' }),
+        0x29 => (sc as u16, if shift { b'~' } else { b'`' }),
+        0x2B => (sc as u16, if shift { b'|' } else { b'\\' }),
+        0x2C => (sc as u16, if alpha_upper { b'Z' } else { b'z' }),
+        0x2D => (sc as u16, if alpha_upper { b'X' } else { b'x' }),
+        0x2E => (sc as u16, if alpha_upper { b'C' } else { b'c' }),
+        0x2F => (sc as u16, if alpha_upper { b'V' } else { b'v' }),
+        0x30 => (sc as u16, if alpha_upper { b'B' } else { b'b' }),
+        0x31 => (sc as u16, if alpha_upper { b'N' } else { b'n' }),
+        0x32 => (sc as u16, if alpha_upper { b'M' } else { b'm' }),
+        0x33 => (sc as u16, if shift { b'<' } else { b',' }),
+        0x34 => (sc as u16, if shift { b'>' } else { b'.' }),
+        0x35 => (sc as u16, if shift { b'?' } else { b'/' }),
+        0x37 => (0x55, b'*'), // Numpad *
+        0x39 => (0x2C, b' '),
+        // Numpad operators & keys
+        0x4A => (0x56, b'-'), // Numpad -
+        0x4E => (0x57, b'+'), // Numpad +
+        0x47 => if kp_digits { (0x5F, b'7') } else { (0x4A, 0) }, // 7 / Home
+        0x48 => if kp_digits { (0x60, b'8') } else { (0x52, 0) }, // 8 / Up
+        0x49 => if kp_digits { (0x61, b'9') } else { (0x4B, 0) }, // 9 / PgUp
+        0x4B => if kp_digits { (0x5C, b'4') } else { (0x50, 0) }, // 4 / Left
+        0x4C => (0x5D, if kp_digits { b'5' } else { 0 }),        // 5
+        0x4D => if kp_digits { (0x5E, b'6') } else { (0x4F, 0) }, // 6 / Right
+        0x4F => if kp_digits { (0x59, b'1') } else { (0x4D, 0) }, // 1 / End
+        0x50 => if kp_digits { (0x5A, b'2') } else { (0x51, 0) }, // 2 / Down
+        0x51 => if kp_digits { (0x5B, b'3') } else { (0x4E, 0) }, // 3 / PgDn
+        0x52 => if kp_digits { (0x62, b'0') } else { (0x49, 0) }, // 0 / Ins
+        0x53 => if kp_digits { (0x63, b'.') } else { (0x4C, 0x7F) }, // . / Del
+        _ => (0, 0),
     }
 }
 
@@ -1405,32 +1511,84 @@ pub fn poll_all_input_sources() -> usize {
         total += 1;
     }
 
-    // 2. Drain PS/2 i8042 keyboard scancodes (leave AUX/mouse bytes for `ps2_mouse.adm` when active)
-    let ps2_mouse_active = crate::proc::adm_mgr::has_active_ps2_mouse_driver() || crate::proc::adm_mgr::has_active_hybrid_input_driver();
-    for _ in 0..8 {
+    // 2. Drain PS/2 i8042 keyboard scancodes (delegate AUX/mouse bytes to active `.adm` poller,
+    // and drain stale AUX bytes if still stuck so keyboard scancodes behind them never freeze).
+    let ps2_mouse_active = crate::proc::adm_mgr::has_active_ps2_mouse_driver()
+        || crate::proc::adm_mgr::has_active_hybrid_input_driver();
+    let mut polled_drivers_early = false;
+    for _ in 0..16 {
         let status = unsafe { crate::arch::serial::inb(0x64) };
         if (status & 0x01) == 0 {
             break;
         }
         if (status & 0x20) != 0 {
             if ps2_mouse_active {
-                break;
+                if !polled_drivers_early {
+                    total += crate::proc::adm_mgr::poll_registered_input_drivers();
+                    polled_drivers_early = true;
+                }
+                let recheck = unsafe { crate::arch::serial::inb(0x64) };
+                if (recheck & 0x21) != 0x21 {
+                    continue;
+                }
             }
+            // No active mouse consumer drained this AUX byte; clear it so keyboard never deadlocks.
             let _ = unsafe { crate::arch::serial::inb(0x60) };
             continue;
         }
         let data = unsafe { crate::arch::serial::inb(0x60) };
+        if data == 0xE0 {
+            unsafe { PS2_E0_PREFIX = true };
+            continue;
+        }
+        let is_e0 = unsafe {
+            let prev = PS2_E0_PREFIX;
+            PS2_E0_PREFIX = false;
+            prev
+        };
+        if is_e0 {
+            match data {
+                0x1D => unsafe { PS2_CTRL_HELD = true },
+                0x9D => unsafe { PS2_CTRL_HELD = false },
+                0x38 => unsafe { PS2_ALT_HELD = true },
+                0xB8 => unsafe { PS2_ALT_HELD = false },
+                0x5B | 0x5C => unsafe { PS2_META_HELD = true },
+                0xDB | 0xDC => unsafe { PS2_META_HELD = false },
+                sc if (sc & 0x80) == 0 => {
+                    let (hid_usage, ascii) = ps2_extended_to_hid_ascii(sc);
+                    if ascii != 0 || hid_usage != 0 {
+                        let mut ev = AsutraInputEvent::EMPTY;
+                        ev.kind = InputEventKind::KeyPress as u16;
+                        ev.hid_usage = hid_usage;
+                        ev.ascii = ascii;
+                        ev.modifiers = ps2_modifiers();
+                        let _ = ring.push_event(ev);
+                        total += 1;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         match data {
             0x2A | 0x36 => unsafe { PS2_SHIFT_HELD = true },
             0xAA | 0xB6 => unsafe { PS2_SHIFT_HELD = false },
+            0x1D => unsafe { PS2_CTRL_HELD = true },
+            0x9D => unsafe { PS2_CTRL_HELD = false },
+            0x38 => unsafe { PS2_ALT_HELD = true },
+            0xB8 => unsafe { PS2_ALT_HELD = false },
+            0x3A => unsafe { PS2_CAPS_LOCK = !PS2_CAPS_LOCK },
+            0x45 => unsafe { PS2_NUM_LOCK = !PS2_NUM_LOCK },
             sc if (sc & 0x80) == 0 => {
-                let shift = unsafe { PS2_SHIFT_HELD };
-                let ascii = ps2_scancode_to_ascii(sc, shift);
-                if ascii != 0 {
+                let (shift, caps, numlock) =
+                    unsafe { (PS2_SHIFT_HELD, PS2_CAPS_LOCK, PS2_NUM_LOCK) };
+                let (hid_usage, ascii) = ps2_scancode_to_hid_ascii(sc, shift, caps, numlock);
+                if ascii != 0 || hid_usage != 0 {
                     let mut ev = AsutraInputEvent::EMPTY;
                     ev.kind = InputEventKind::KeyPress as u16;
-                    ev.hid_usage = sc as u16;
+                    ev.hid_usage = hid_usage;
                     ev.ascii = ascii;
+                    ev.modifiers = ps2_modifiers();
                     let _ = ring.push_event(ev);
                     total += 1;
                 }
@@ -1439,8 +1597,10 @@ pub fn poll_all_input_sources() -> usize {
         }
     }
 
-    // 3. Poll active independent `.adm` input drivers (`ps2_mouse.adm`, `usb_xhci_hid.adm`)
-    total += crate::proc::adm_mgr::poll_registered_input_drivers();
+    // 3. Poll active independent `.adm` input drivers (`hybrid_input.adm`, `ps2_mouse.adm`, `usb_xhci_hid.adm`)
+    if !polled_drivers_early {
+        total += crate::proc::adm_mgr::poll_registered_input_drivers();
+    }
 
     total
 }

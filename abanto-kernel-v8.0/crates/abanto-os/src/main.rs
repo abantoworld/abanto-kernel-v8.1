@@ -22,7 +22,7 @@ use abanto_abi::handoff::{BootHandoffBlock, ProcessRole};
 use abanto_abi::input_ring::{AsutraInputRing, InputEventKind};
 use abanto_abi::module_lifecycle::AdmLifecycleRequest;
 use abanto_abi::net_ring::AsutraNetRing;
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_module_install, sys_yield};
+use abanto_abi::syscall::{sys_console_write, sys_exit, sys_input_poll, sys_module_install, sys_yield};
 use core::panic::PanicInfo;
 
 #[panic_handler]
@@ -177,6 +177,9 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut tick: u64 = 0;
 
     loop {
+        if let Some(icap) = input_cap {
+            let _ = sys_input_poll(icap.handle);
+        }
         if let Some(ring) = input_ring {
             while let Some(ev) = ring.try_pop() {
                 if ev.kind == InputEventKind::KeyPress as u16 && ev.ascii != 0 {

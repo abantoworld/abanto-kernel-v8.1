@@ -8,6 +8,7 @@
 //!   -> Tier-2 (Canonical AIMA Zero-Copy `abanto_abi::input_ring::AsutraInputRing`)
 //!   -> Tier-6 (`asutra-gui.aui` & `abanto-os.aos`)
 
+use abanto_abi::capability::CapabilityKind;
 use abanto_abi::input_ring::{
     AsutraInputEvent, AsutraInputRing, InputEventKind, INPUT_FLAG_ABSOLUTE,
 };
@@ -17,9 +18,11 @@ use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use driver_hybrid_input::{
-    hybrid_input_flush, hybrid_input_push_i2c_hid, hybrid_input_push_ps2_wheel,
-    hybrid_input_push_scancode, hybrid_input_push_usb_abs, hybrid_input_push_usb_hid,
-    hybrid_input_set_bounds, hybrid_input_set_tsc, hybrid_input_tick_repeat, UnifiedInputPacket,
+    hybrid_input_flush, hybrid_input_poll_event, hybrid_input_push_i2c_hid,
+    hybrid_input_push_ps2_wheel, hybrid_input_push_scancode, hybrid_input_push_usb_abs,
+    hybrid_input_push_usb_hid, hybrid_input_set_bounds, hybrid_input_set_tsc,
+    hybrid_input_tick_repeat, InputEvent, InputEventType, UnifiedInputPacket, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_SUPER,
 };
 
 const DRIVER_LABEL: &[u8] = b"hybrid_input";
@@ -78,9 +81,14 @@ pub struct HybridInputBootContext {
     pub _reserved: u32,
 }
 
+const KBD_PENDING_CAP: usize = 32;
+
 #[repr(C, align(64))]
 struct StaticDriverBss {
     i2c_report_buf: [u8; 64],
+    kbd_pending_buf: [u8; KBD_PENDING_CAP],
+    kbd_pending_head: usize,
+    kbd_pending_tail: usize,
     ps2_packet_buf: [u8; 4],
     ps2_byte_idx: usize,
     ps2_packet_len: usize,
@@ -95,6 +103,9 @@ struct StaticDriverBss {
 
 static mut DRIVER_BSS: StaticDriverBss = StaticDriverBss {
     i2c_report_buf: [0u8; 64],
+    kbd_pending_buf: [0u8; KBD_PENDING_CAP],
+    kbd_pending_head: 0,
+    kbd_pending_tail: 0,
     ps2_packet_buf: [0u8; 4],
     ps2_byte_idx: 0,
     ps2_packet_len: 3,
@@ -107,7 +118,7 @@ static mut DRIVER_BSS: StaticDriverBss = StaticDriverBss {
         i2c_mmio_base: 0,
         i2c_slave_addr: 0x002C,
         i2c_enabled: 0,
-        ps2_enabled: 1,
+        ps2_enabled: 0,
         usb_ring_base: 0,
         aima_input_ring_addr: 0,
         aima_ring_capacity: abanto_abi::input_ring::ASUTRA_INPUT_RING_CAPACITY as u32,
@@ -194,6 +205,23 @@ unsafe fn kbc_wait_output_ready(limit: u32) -> bool {
     false
 }
 
+unsafe fn buffer_kbc_kbd_byte(sc: u8) {
+    let bss = &mut *core::ptr::addr_of_mut!(DRIVER_BSS);
+    let next_head = (bss.kbd_pending_head + 1) & (KBD_PENDING_CAP - 1);
+    if next_head != bss.kbd_pending_tail {
+        bss.kbd_pending_buf[bss.kbd_pending_head] = sc;
+        bss.kbd_pending_head = next_head;
+    }
+}
+
+unsafe fn flush_kbc_kbd_buffer(bss: &mut StaticDriverBss) {
+    while bss.kbd_pending_tail != bss.kbd_pending_head {
+        let sc = bss.kbd_pending_buf[bss.kbd_pending_tail];
+        bss.kbd_pending_tail = (bss.kbd_pending_tail + 1) & (KBD_PENDING_CAP - 1);
+        let _ = hybrid_input_push_scancode(sc);
+    }
+}
+
 unsafe fn kbc_wait_aux_byte(limit: u32) -> Option<u8> {
     for _ in 0..limit {
         let st = inb(PORT_KBC_STATUS);
@@ -202,6 +230,8 @@ unsafe fn kbc_wait_aux_byte(limit: u32) -> Option<u8> {
             if (st & KBC_STATUS_AUX_OBF) != 0 {
                 return Some(b);
             }
+            // Preserve keyboard scancodes arriving during AUX ACK negotiation
+            buffer_kbc_kbd_byte(b);
         }
         pause_hint();
     }
@@ -453,7 +483,7 @@ unsafe fn poll_ps2_aux_port(bss: &mut StaticDriverBss) {
 /// Non-destructively drains pending relative USB xHCI HID events from the canonical `AsutraInputRing`.
 unsafe fn poll_usb_hid_ring(bss: &mut StaticDriverBss) {
     let usb_addr = bss.ctx.usb_ring_base;
-    if usb_addr < 0x1000 || (usb_addr & 0xFFF) != 0 {
+    if usb_addr < 0x1000 || (usb_addr & 0xFFF) != 0 || usb_addr == bss.ctx.aima_input_ring_addr {
         return;
     }
     let usb_ring = &*(usb_addr as *const AsutraInputRing);
@@ -597,6 +627,98 @@ pub extern "C" fn _start(ctx_ptr: *const HybridInputBootContext) -> i32 {
     0
 }
 
+#[inline]
+fn map_driver_modifiers(mods: u8) -> u8 {
+    let mut out = 0u8;
+    if (mods & MOD_CTRL) != 0 {
+        out |= 0x01;
+    }
+    if (mods & MOD_SHIFT) != 0 {
+        out |= 0x02;
+    }
+    if (mods & MOD_ALT) != 0 {
+        out |= 0x04;
+    }
+    if (mods & MOD_SUPER) != 0 {
+        out |= 0x08;
+    }
+    out
+}
+
+#[inline]
+fn map_driver_keycode_to_hid(keycode: u16) -> u16 {
+    match keycode {
+        0xE048 => 0x52, // Up
+        0xE050 => 0x51, // Down
+        0xE04B => 0x50, // Left
+        0xE04D => 0x4F, // Right
+        0xE049 => 0x4B, // PageUp
+        0xE051 => 0x4E, // PageDown
+        0xE047 => 0x4A, // Home
+        0xE04F => 0x4D, // End
+        0xE052 => 0x49, // Insert
+        0xE053 => 0x4C, // Delete
+        0xE01C => 0x58, // Keypad Enter
+        0xE035 => 0x54, // Keypad /
+        other => other,
+    }
+}
+
+unsafe fn publish_pending_key_events(
+    ring_addr: u64,
+    push_cb: Option<PushInputEventFn>,
+) -> usize {
+    let mut emitted = 0usize;
+    let direct_ring = if ring_addr >= 0x1000 && (ring_addr & 0xFFF) == 0 {
+        let ring = &*(ring_addr as *const AsutraInputRing);
+        if ring.magic == AsutraInputRing::INPUT_MAGIC {
+            Some(ring)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let emit = |ev: AsutraInputEvent| -> bool {
+        if let Some(ring) = direct_ring {
+            ring.push_event(ev).is_ok()
+        } else if let Some(cb) = push_cb {
+            cb(&ev) == 0
+        } else {
+            false
+        }
+    };
+
+    let mut ev = InputEvent::EMPTY;
+    for _ in 0..32 {
+        if hybrid_input_poll_event(&mut ev as *mut InputEvent) != 0 {
+            break;
+        }
+        let kind = match ev.kind {
+            k if k == InputEventType::KeyPress as u8 || k == InputEventType::KeyRepeat as u8 => {
+                InputEventKind::KeyPress
+            }
+            k if k == InputEventType::KeyRelease as u8 => InputEventKind::KeyRelease,
+            _ => continue,
+        };
+        let hid_usage = map_driver_keycode_to_hid(ev.keycode);
+        let is_nav = matches!(hid_usage, 0x49..=0x52 | 0x54..=0x58);
+        if ev.ascii == 0 && !is_nav {
+            continue;
+        }
+        let mut out = AsutraInputEvent::EMPTY;
+        out.kind = kind as u16;
+        out.hid_usage = hid_usage;
+        out.ascii = ev.ascii;
+        out.modifiers = map_driver_modifiers(ev.modifiers);
+        if emit(out) {
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
 #[no_mangle]
 #[link_section = ".text.adm_poll_cycle"]
 pub extern "C" fn adm_poll_cycle() -> i32 {
@@ -605,7 +727,9 @@ pub extern "C" fn adm_poll_cycle() -> i32 {
         return -1;
     }
     hybrid_input_set_tsc(read_tsc());
+    let mut total_emitted = 0usize;
     unsafe {
+        flush_kbc_kbd_buffer(bss);
         if bss.ctx.i2c_enabled != 0 && bss.ctx.i2c_mmio_base >= 0x1000 {
             let report_len = poll_i2c_hid_mmio(
                 bss.ctx.i2c_mmio_base,
@@ -619,7 +743,7 @@ pub extern "C" fn adm_poll_cycle() -> i32 {
         if bss.ctx.ps2_enabled != 0 {
             poll_ps2_aux_port(bss);
         }
-        if bss.ctx.usb_ring_base >= 0x1000 {
+        if bss.ctx.usb_ring_base >= 0x1000 && bss.ctx.usb_ring_base != bss.ctx.aima_input_ring_addr {
             poll_usb_hid_ring(bss);
         }
         let _ = hybrid_input_tick_repeat(1);
@@ -631,17 +755,24 @@ pub extern "C" fn adm_poll_cycle() -> i32 {
                 || out_pkt.scroll_h != 0
                 || out_pkt.buttons != bss.prev_buttons)
         {
-            let emitted = publish_to_aima_ring(
+            total_emitted += publish_to_aima_ring(
                 bss.ctx.aima_input_ring_addr,
                 bss.push_input_event,
                 &out_pkt,
                 bss.prev_buttons,
             );
             bss.prev_buttons = out_pkt.buttons;
-            return if emitted > 0 { emitted as i32 } else { 0 };
         }
+        total_emitted += publish_pending_key_events(
+            bss.ctx.aima_input_ring_addr,
+            bss.push_input_event,
+        );
     }
-    0
+    if total_emitted > 0 {
+        total_emitted as i32
+    } else {
+        0
+    }
 }
 
 extern "C" fn adm_input_poll_trampoline() -> usize {
@@ -682,16 +813,41 @@ pub extern "C" fn module_init(ctx_ptr: *mut DriverContext) -> i64 {
         false
     };
 
+    unsafe {
+        let bss_init = &mut *core::ptr::addr_of_mut!(DRIVER_BSS);
+        bss_init.kbd_pending_head = 0;
+        bss_init.kbd_pending_tail = 0;
+    }
+
     let ps2_id = unsafe { init_i8042_aux_mouse() };
 
     let bss = unsafe { &mut *core::ptr::addr_of_mut!(DRIVER_BSS) };
+
+    let aima_ring_addr = if ctx.gdi_cap.is_valid()
+        && ctx.gdi_cap.kind == CapabilityKind::InputEventRing
+        && ctx.gdi_cap.base_vaddr >= 0x1000
+    {
+        ctx.gdi_cap.base_vaddr
+    } else {
+        0
+    };
+    let usb_ring_addr = if ctx.net_ring_cap.is_valid()
+        && ctx.net_ring_cap.kind == CapabilityKind::InputEventRing
+        && ctx.net_ring_cap.base_vaddr >= 0x1000
+        && ctx.net_ring_cap.base_vaddr != aima_ring_addr
+    {
+        ctx.net_ring_cap.base_vaddr
+    } else {
+        0
+    };
+
     bss.ctx = HybridInputBootContext {
         i2c_mmio_base: if i2c_ok { i2c_base } else { 0 },
         i2c_slave_addr: 0x002C,
         i2c_enabled: if i2c_ok { 1 } else { 0 },
         ps2_enabled: if ps2_id.is_some() { 1 } else { 0 },
-        usb_ring_base: 0,
-        aima_input_ring_addr: 0,
+        usb_ring_base: usb_ring_addr,
+        aima_input_ring_addr: aima_ring_addr,
         aima_ring_capacity: abanto_abi::input_ring::ASUTRA_INPUT_RING_CAPACITY as u32,
         _reserved: 0,
     };
@@ -705,34 +861,43 @@ pub extern "C" fn module_init(ctx_ptr: *mut DriverContext) -> i64 {
     if ctx.screen_width >= 64 && ctx.screen_height >= 64 {
         hybrid_input_set_bounds(ctx.screen_width as i32, ctx.screen_height as i32);
     }
-    bss.initialized = true;
+    let has_input_source = i2c_ok || ps2_id.is_some() || usb_ring_addr >= 0x1000;
+    bss.initialized = has_input_source;
 
     ctx.driver_rev = 1;
     ctx.driver_name = [0u8; 32];
     let n = DRIVER_LABEL.len().min(32);
     ctx.driver_name[..n].copy_from_slice(&DRIVER_LABEL[..n]);
-    ctx.input_poll_fn = Some(adm_input_poll_trampoline);
-    ctx.status_flags = 0x3;
+    if has_input_source {
+        ctx.input_poll_fn = Some(adm_input_poll_trampoline);
+        ctx.status_flags = 0x3;
+    } else {
+        ctx.input_poll_fn = None;
+        ctx.status_flags = 0x0;
+    }
 
     if ccap != 0 {
-        let msg: &[u8] = match (ps2_id, i2c_ok) {
-            (Some(3), true) | (Some(4), true) => {
+        let msg: &[u8] = match (ps2_id, i2c_ok, usb_ring_addr >= 0x1000) {
+            (Some(3), true, _) | (Some(4), true, _) => {
                 b"[HYBRID-INPUT] hybrid_input.adm online (PS/2 wheel + I2C-HID touchpad + 1:1/Q8.8).\n"
             }
-            (Some(_), true) => {
+            (Some(_), true, _) => {
                 b"[HYBRID-INPUT] hybrid_input.adm online (PS/2 AUX + I2C-HID touchpad + 1:1/Q8.8).\n"
             }
-            (Some(3), false) | (Some(4), false) => {
+            (Some(3), false, _) | (Some(4), false, _) => {
                 b"[HYBRID-INPUT] hybrid_input.adm online (PS/2 IntelliMouse wheel + touchpad).\n"
             }
-            (Some(_), false) => {
+            (Some(_), false, _) => {
                 b"[HYBRID-INPUT] hybrid_input.adm online (PS/2 AUX mouse/touchpad active).\n"
             }
-            (None, true) => {
+            (None, true, _) => {
                 b"[HYBRID-INPUT] hybrid_input.adm online (DesignWare I2C-HID touchpad active).\n"
             }
-            (None, false) => {
-                b"[HYBRID-INPUT] hybrid_input.adm online (no PS/2 AUX/I2C-HID hardware; USB HID active).\n"
+            (None, false, true) => {
+                b"[HYBRID-INPUT] hybrid_input.adm online (USB HID ring active).\n"
+            }
+            (None, false, false) => {
+                b"[HYBRID-INPUT] hybrid_input.adm idle (no PS/2 AUX, I2C-HID, or USB ring bound; kernel fallback active).\n"
             }
         };
         let _ = sys_console_write(ccap, msg);
