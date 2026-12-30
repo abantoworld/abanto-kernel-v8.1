@@ -35,10 +35,10 @@ use abanto_abi::module_lifecycle::{
     ADM_MMIO_VA, ADM_MODULE_BASE_VA, ADM_RETURN_STUB_VA, ADM_STACK_VA, ADM_STATE_ACTIVE,
     ADM_STATE_FREE, ADM_STATE_UNLOADED, ADM_STATE_UPDATING, ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA,
     ADM_VFS_REQ_VA, ADM_VMA_FLAG_EXEC, ADM_VMA_FLAG_HUGE_2M, ADM_VMA_FLAG_READ,
-    ADM_VMA_FLAG_WRITE, AEP_APP_BASE_VA, AEP_CONTEXT_VA, AEP_CONTEXT_V2_TAIL_OFFSET,
-    AEP_GPU_RING_VA, AEP_HEAP_VA, AEP_INPUT_RING_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA,
-    MAX_CATALOG_MODULES, MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS,
-    URI_SYSTEM_DRIVERS, VfsOpRequest,
+    ADM_VMA_FLAG_WRITE, AEP_APP_BASE_VA, AEP_CONTEXT_VA, AEP_CONTEXT_V2_TAIL_MAGIC,
+    AEP_CONTEXT_V2_TAIL_OFFSET, AEP_CONTEXT_V2_TAIL_VERSION, AEP_GPU_RING_VA, AEP_HEAP_VA,
+    AEP_INPUT_RING_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES,
+    MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
 };
 use abanto_abi::net_socket::{
     NetDispatchFn, NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX, ADM_NET_DATA_VA,
@@ -3398,8 +3398,83 @@ pub fn finish_vfs_dispatch(
     }
 }
 
+/// Ensures an `.aep` sandbox slot holds a valid, PQC-sealed `CapabilityToken` for `kind`
+/// with the requested `rights`, `base_vaddr`, and `byte_len`. Reuses existing valid entries
+/// or revoked/empty slots before growing `slot.cap_count` (bounded by `ADM_MAX_SLOT_CAPS`).
+fn ensure_aep_slot_cap(
+    slot: &mut AdmRegistrySlot,
+    sandbox_dom_id: u64,
+    kind: CapabilityKind,
+    rights: CapabilityRights,
+    base_vaddr: u64,
+    byte_len: u64,
+) -> CapabilityToken {
+    let mut free_idx: Option<usize> = None;
+    let limit = slot.cap_count.min(slot.caps.len());
+    for i in 0..limit {
+        let existing = slot.caps[i];
+        if !existing.is_valid() {
+            if free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            continue;
+        }
+        if existing.kind == kind {
+            let valid_seal = crate::proc::pqc_seal::pqc_verify_capability_seal(
+                sandbox_dom_id,
+                existing.handle,
+                existing.kind,
+                existing.rights,
+                existing.kernel_seal,
+            );
+            let geom_ok = existing.base_vaddr == base_vaddr && existing.byte_len == byte_len;
+            if valid_seal && existing.rights == rights && geom_ok {
+                return existing;
+            }
+            let refreshed = CapabilityToken {
+                handle: existing.handle,
+                kind,
+                _pad: 0,
+                rights,
+                base_vaddr,
+                byte_len,
+                kernel_seal: mint_package_seal(sandbox_dom_id, existing.handle, kind, rights),
+            };
+            slot.caps[i] = refreshed;
+            return refreshed;
+        }
+    }
+
+    let handle = NEXT_DRIVER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let tok = CapabilityToken {
+        handle,
+        kind,
+        _pad: 0,
+        rights,
+        base_vaddr,
+        byte_len,
+        kernel_seal: mint_package_seal(sandbox_dom_id, handle, kind, rights),
+    };
+    if let Some(idx) = free_idx {
+        slot.caps[idx] = tok;
+        return tok;
+    }
+    if slot.cap_count < slot.caps.len() {
+        let idx = slot.cap_count;
+        slot.caps[idx] = tok;
+        slot.cap_count = idx + 1;
+        return tok;
+    }
+    CapabilityToken::EMPTY
+}
+
 pub fn prepare_run_aep(slot_idx: usize) -> Result<PreparedSandbox, &'static str> {
     let hhdm = hhdm_offset();
+    let sandbox_dom_id = 1000u64 + (slot_idx as u64);
+    let dyn_svc_count = count_registered_dynamic_services();
+    let input_phys = crate::hw::xhci::input_ring_phys();
+    let audio_info = unsafe { AUDIO_RING_PHYS };
+
     unsafe {
         let slot = &mut ADM_REGISTRY[slot_idx];
         if slot.state != ADM_STATE_ACTIVE {
@@ -3412,18 +3487,173 @@ pub fn prepare_run_aep(slot_idx: usize) -> Result<PreparedSandbox, &'static str>
             .space
             .translate(AEP_STACK_VA + ((ADM_STACK_PAGES - 1) * PAGE_SIZE_4K) as u64)
             .ok_or("Missing .aep stack page")?;
-        if let Some((audio_phys, audio_pages)) = AUDIO_RING_PHYS {
-            if slot.space.translate(AUDIO_RING_VA).is_none() {
-                let expected_pages = audio_pages.min(AUDIO_RING_PAGES);
-                for p in 0..expected_pages {
-                    let _ = slot.space.map_4k(
-                        AUDIO_RING_VA + (p * PAGE_SIZE_4K) as u64,
-                        audio_phys + (p * PAGE_SIZE_4K) as u64,
-                        FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
-                    );
+
+        // Ensure AEP_CONTEXT_VA is mapped (recovering cleanly if missing).
+        let mut fresh_ctx_page = false;
+        if slot.context_phys == 0 || slot.space.translate(AEP_CONTEXT_VA).is_none() {
+            let new_ctx_phys = if slot.context_phys != 0 {
+                slot.context_phys
+            } else {
+                alloc_frame().ok_or("OOM mapping AppContext")?
+            };
+            if slot
+                .space
+                .map_4k(
+                    AEP_CONTEXT_VA,
+                    new_ctx_phys,
+                    FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE,
+                )
+                .is_err()
+            {
+                if slot.context_phys == 0 {
+                    free_frame(new_ctx_phys);
                 }
+                return Err("map_4k failed on AppContext");
+            }
+            if slot.context_phys == 0 {
+                slot.context_phys = new_ctx_phys;
+                fresh_ctx_page = true;
             }
         }
+
+        // Ensure core ABI v8.3 capabilities are present and PQC-sealed for this sandbox domain.
+        let net_sock_cap = ensure_aep_slot_cap(
+            slot,
+            sandbox_dom_id,
+            CapabilityKind::NetSocketEndpoint,
+            CapabilityRights(
+                CapabilityRights::READ.0 | CapabilityRights::WRITE.0 | CapabilityRights::NET_SOCKET.0,
+            ),
+            0,
+            0,
+        );
+        let ipc_cap = ensure_aep_slot_cap(
+            slot,
+            sandbox_dom_id,
+            CapabilityKind::IpcEndpoint,
+            CapabilityRights(CapabilityRights::IPC_SEND.0 | CapabilityRights::IPC_RECV.0),
+            0,
+            0,
+        );
+
+        let input_cap = if input_phys != 0 {
+            let input_mapped = if slot.space.translate(AEP_INPUT_RING_VA).is_none() {
+                slot.space
+                    .map_4k(
+                        AEP_INPUT_RING_VA,
+                        input_phys,
+                        FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE | FLAG_BORROWED,
+                    )
+                    .is_ok()
+            } else {
+                true
+            };
+            if input_mapped {
+                ensure_aep_slot_cap(
+                    slot,
+                    sandbox_dom_id,
+                    CapabilityKind::InputEventRing,
+                    CapabilityRights::INPUT_READ,
+                    AEP_INPUT_RING_VA,
+                    PAGE_SIZE_4K as u64,
+                )
+            } else {
+                CapabilityToken::EMPTY
+            }
+        } else {
+            CapabilityToken::EMPTY
+        };
+
+        let audio_cap = if let Some((audio_phys, audio_pages)) = audio_info {
+            let expected_pages = audio_pages.min(AUDIO_RING_PAGES);
+            let mut audio_mapped = true;
+            for p in 0..expected_pages {
+                let va = AUDIO_RING_VA + (p * PAGE_SIZE_4K) as u64;
+                if slot.space.translate(va).is_none()
+                    && slot
+                        .space
+                        .map_4k(
+                            va,
+                            audio_phys + (p * PAGE_SIZE_4K) as u64,
+                            FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
+                        )
+                        .is_err()
+                {
+                    audio_mapped = false;
+                    break;
+                }
+            }
+            if audio_mapped && expected_pages > 0 {
+                ensure_aep_slot_cap(
+                    slot,
+                    sandbox_dom_id,
+                    CapabilityKind::AudioPcmRing,
+                    CapabilityRights(
+                        CapabilityRights::READ.0
+                            | CapabilityRights::WRITE.0
+                            | CapabilityRights::AUDIO_PCM_IO.0,
+                    ),
+                    AUDIO_RING_VA,
+                    (expected_pages * PAGE_SIZE_4K) as u64,
+                )
+            } else {
+                CapabilityToken::EMPTY
+            }
+        } else {
+            CapabilityToken::EMPTY
+        };
+
+        // Rebuild AppContext header only if page was freshly allocated; restore magic if clobbered.
+        let base_ptr = (hhdm + slot.context_phys) as *mut u8;
+        if fresh_ctx_page {
+            core::ptr::write_bytes(base_ptr, 0, PAGE_SIZE_4K);
+            let mut ctx = AppContext::EMPTY;
+            ctx.abi_magic = ABANTO_ABI_MAGIC;
+            ctx.app_id = slot.module_id;
+            ctx.app_rev = slot.driver_rev.max(1);
+            ctx.user_heap_vaddr = AEP_HEAP_VA;
+            ctx.user_heap_bytes = (AEP_HEAP_PAGES * PAGE_SIZE_4K) as u64;
+            let limit = slot.cap_count.min(slot.caps.len());
+            for i in 0..limit {
+                let c = slot.caps[i];
+                if !c.is_valid() {
+                    continue;
+                }
+                match c.kind {
+                    CapabilityKind::ConsolePort => ctx.console_cap = c,
+                    CapabilityKind::GpuCommandRing => ctx.gpu_ring_cap = c,
+                    CapabilityKind::AfsUserFile => ctx.afs_file_cap = c,
+                    _ => {}
+                }
+            }
+            let nl = (slot.name_len as usize).min(32);
+            ctx.app_name[..nl].copy_from_slice(&slot.name[..nl]);
+            ctx.window_title[..nl].copy_from_slice(&slot.name[..nl]);
+            core::ptr::write_volatile(base_ptr as *mut AppContext, ctx);
+        } else if core::ptr::read_volatile(base_ptr as *const u64) != ABANTO_ABI_MAGIC {
+            core::ptr::write_volatile(base_ptr as *mut u64, ABANTO_ABI_MAGIC);
+        }
+
+        // Refresh ABI v8.3 AppContextV2Tail at AEP_CONTEXT_VA + 512 on every .aep launch.
+        let mut tail = AppContextV2Tail::EMPTY;
+        tail.magic = AEP_CONTEXT_V2_TAIL_MAGIC;
+        tail.version = AEP_CONTEXT_V2_TAIL_VERSION;
+        tail.dynamic_service_count = dyn_svc_count;
+        if audio_cap.is_valid() {
+            tail.flags |= 1 << 0;
+        }
+        if dyn_svc_count > 0 {
+            tail.flags |= 1 << 1;
+        }
+        tail.net_sock_cap = net_sock_cap;
+        tail.ipc_cap = ipc_cap;
+        tail.input_cap = input_cap;
+        tail.audio_cap = audio_cap;
+        core::ptr::write_volatile(
+            base_ptr.add(AEP_CONTEXT_V2_TAIL_OFFSET) as *mut AppContextV2Tail,
+            tail,
+        );
+
         let stack_top = AEP_STACK_VA + (ADM_STACK_PAGES * PAGE_SIZE_4K) as u64 - 8;
         let ret_slot = (hhdm + top_stack_phys + PAGE_SIZE_4K as u64 - 8) as *mut u64;
         core::ptr::write_volatile(ret_slot, AEP_RETURN_STUB_VA);
