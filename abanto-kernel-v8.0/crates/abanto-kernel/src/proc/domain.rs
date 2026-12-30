@@ -939,17 +939,17 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
         0
     };
 
-    let num = frame.rax;
-    let arg0 = frame.rdi;
-    let arg1 = frame.rsi;
-    let arg2 = frame.rdx;
-    let arg3 = frame.r10;
+    let num = frame.syscall_num();
+    let arg0 = frame.arg0();
+    let arg1 = frame.arg1();
+    let arg2 = frame.arg2();
+    let arg3 = frame.arg3();
 
     unsafe {
         let cpu = smp::current_cpu();
         let cur_idx_raw = cpu.current_domain_idx.load(Ordering::Acquire);
         if cur_idx_raw == NO_DOMAIN_IDX {
-            frame.rax = SyscallError::PermissionDenied as i64 as u64;
+            frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
             return 0;
         }
         let cur_idx = cur_idx_raw as usize;
@@ -961,14 +961,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
         crate::proc::shield_record_syscall(dom.id);
 
         let Some(syscall) = SyscallNumber::from_u64(num) else {
-            frame.rax = SyscallError::InvalidSyscall as i64 as u64;
+            frame.set_ret_val(SyscallError::InvalidSyscall as i64 as u64);
             return 0;
         };
 
         match syscall {
             SyscallNumber::ConsoleWrite => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::ConsolePort, CapabilityRights::CONSOLE_IO) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut kbuf = [0u8; 512];
@@ -976,19 +976,19 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match read_user_slice(dom, arg1, len, &mut kbuf) {
                     Ok(slice) => {
                         hal::write_console_bytes(slice);
-                        frame.rax = slice.len() as u64;
+                        frame.set_ret_val(slice.len() as u64);
                     }
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
             SyscallNumber::GpuSubmit => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::GpuCommandRing, CapabilityRights::GPU_RING_SUBMIT) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let processed = gpu::drain_command_ring();
-                frame.rax = processed as u64;
+                frame.set_ret_val(processed as u64);
                 0
             }
             SyscallNumber::NvmeReadBlocks => {
@@ -998,17 +998,17 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::NvmeNamespace,
                     CapabilityRights(CapabilityRights::NVME_BLOCK_IO.0 | CapabilityRights::READ.0),
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut kbuf = [0u8; 4096];
                 let sectors = (arg3 as u16).clamp(1, 8);
                 match nvme::read_primary_sectors(arg1, sectors, kbuf.as_mut_ptr(), kbuf.len()) {
                     Ok(read_bytes) => match write_user_bytes(dom, arg2, &kbuf[..read_bytes]) {
-                        Ok(()) => frame.rax = read_bytes as u64,
-                        Err(e) => frame.rax = e as i64 as u64,
+                        Ok(()) => frame.set_ret_val(read_bytes as u64),
+                        Err(e) => frame.set_ret_val(e as i64 as u64),
                     },
-                    Err(_) => frame.rax = SyscallError::HardwareFault as i64 as u64,
+                    Err(_) => frame.set_ret_val(SyscallError::HardwareFault as i64 as u64),
                 }
                 0
             }
@@ -1019,7 +1019,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::NvmeNamespace,
                     CapabilityRights(CapabilityRights::NVME_BLOCK_IO.0 | CapabilityRights::WRITE.0),
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut kbuf = [0u8; 4096];
@@ -1027,33 +1027,33 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 let byte_len = ((sectors as usize) * 512).min(4096);
                 match read_user_slice(dom, arg2, byte_len, &mut kbuf) {
                     Ok(slice) => match nvme::write_primary_sectors(arg1, sectors, slice.as_ptr(), slice.len()) {
-                        Ok(written) => frame.rax = written as u64,
-                        Err(_) => frame.rax = SyscallError::HardwareFault as i64 as u64,
+                        Ok(written) => frame.set_ret_val(written as u64),
+                        Err(_) => frame.set_ret_val(SyscallError::HardwareFault as i64 as u64),
                     },
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
             SyscallNumber::InputPoll => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::InputEventRing, CapabilityRights::INPUT_READ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let count = xhci::poll_all_input_sources();
                 if count > 0 {
                     wake_waiting_domains();
                 }
-                frame.rax = count as u64;
+                frame.set_ret_val(count as u64);
                 0
             }
             SyscallNumber::InjectKeyEvent => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::InputEventRing, CapabilityRights::WRITE) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let ring_phys = xhci::input_ring_phys();
                 if ring_phys == 0 {
-                    frame.rax = SyscallError::QueueEmpty as i64 as u64;
+                    frame.set_ret_val(SyscallError::QueueEmpty as i64 as u64);
                     return 0;
                 }
                 let ascii_raw = (arg2 & 0xFF) as u8;
@@ -1076,24 +1076,24 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 ev.ascii = ascii;
                 ev.modifiers = modifiers;
                 let ring = &*((hhdm_offset() + ring_phys) as *const abanto_abi::input_ring::AsutraInputRing);
-                frame.rax = if ring.push_event(ev).is_ok() {
+                frame.set_ret_val(if ring.push_event(ev).is_ok() {
                     1
                 } else {
                     SyscallError::DeviceBusy as i64 as u64
-                };
+                });
                 0
             }
             SyscallNumber::NetKick => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::NetDeviceRing, CapabilityRights::NET_IO) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
-                frame.rax = nic::kick_and_poll_nic() as u64;
+                frame.set_ret_val(nic::kick_and_poll_nic() as u64);
                 0
             }
             SyscallNumber::IpcSend => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::IpcEndpoint, CapabilityRights::IPC_SEND) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut kbuf = [0u8; IPC_MSG_MAX];
@@ -1105,19 +1105,19 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         ipc_lock_release();
                         if pushed {
                             wake_waiting_domains();
-                            frame.rax = slice.len() as u64;
+                            frame.set_ret_val(slice.len() as u64);
                         } else {
                             crate::proc::shield_record_ring_drop(dom.id);
-                            frame.rax = SyscallError::DeviceBusy as i64 as u64;
+                            frame.set_ret_val(SyscallError::DeviceBusy as i64 as u64);
                         }
                     }
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
             SyscallNumber::IpcRecv => {
                 if let Err(e) = validate_cap(dom, arg0, CapabilityKind::IpcEndpoint, CapabilityRights::IPC_RECV) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut kbuf = [0u8; IPC_MSG_MAX];
@@ -1127,17 +1127,17 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 ipc_lock_release();
                 if let Some(n) = popped {
                     match write_user_bytes(dom, arg1, &kbuf[..n]) {
-                        Ok(()) => frame.rax = n as u64,
-                        Err(e) => frame.rax = e as i64 as u64,
+                        Ok(()) => frame.set_ret_val(n as u64),
+                        Err(e) => frame.set_ret_val(e as i64 as u64),
                     }
                 } else {
-                    frame.rax = SyscallError::QueueEmpty as i64 as u64;
+                    frame.set_ret_val(SyscallError::QueueEmpty as i64 as u64);
                 }
                 0
             }
             SyscallNumber::ModuleInstall => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1146,34 +1146,34 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::ModuleManager,
                     CapabilityRights::MODULE_ADMIN,
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<AdmLifecycleRequest>()];
                 if (arg2 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const AdmLifecycleRequest);
                 let req_path = &req.path[..(req.path_len as usize).min(96)];
                 if !req_path.is_empty() && AbantoUri::parse(req_path).is_err() {
                     crate::kprintln!("[APM] InvalidUriScheme on install (only abanto:// or usb0:// allowed)");
-                    frame.rax = SyscallError::InvalidUriScheme as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidUriScheme as i64 as u64);
                     return 0;
                 }
                 let (buf_phys, buf_len, buf_pages) = match adm_mgr::resolve_and_copy_adm_binary(&dom.space, &req) {
                     Ok(v) => v,
                     Err(msg) => {
                         crate::kprintln!("[ADM] Install resolve failed: {}", msg);
-                        frame.rax = if msg == "InvalidUriScheme" {
+                        frame.set_ret_val(if msg == "InvalidUriScheme" {
                             SyscallError::InvalidUriScheme as i64 as u64
                         } else {
                             SyscallError::NotFound as i64 as u64
-                        };
+                        });
                         return 0;
                     }
                 };
@@ -1184,7 +1184,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match sb_res {
                     Ok(sb) => {
                         if !sb.needs_immediate_exec {
-                            frame.rax = (sb.slot_idx + 1) as u64;
+                            frame.set_ret_val((sb.slot_idx + 1) as u64);
                             0
                         } else {
                             wait_and_claim_adm_sandbox(&mut lock_guard);
@@ -1204,14 +1204,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     }
                     Err(msg) => {
                         crate::kprintln!("[APM] REJECTED install: {}", msg);
-                        frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                        frame.set_ret_val(SyscallError::InvalidBinary as i64 as u64);
                         0
                     }
                 }
             }
             SyscallNumber::ModuleUpdate => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1220,38 +1220,38 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::ModuleManager,
                     CapabilityRights::MODULE_ADMIN,
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<AdmLifecycleRequest>()];
                 if (arg2 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const AdmLifecycleRequest);
                 let req_path = &req.path[..(req.path_len as usize).min(96)];
                 if !req_path.is_empty() && AbantoUri::parse(req_path).is_err() {
                     crate::kprintln!("[APM] InvalidUriScheme on update (only abanto:// or usb0:// allowed)");
-                    frame.rax = SyscallError::InvalidUriScheme as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidUriScheme as i64 as u64);
                     return 0;
                 }
                 let Some(old_slot) = adm_mgr::find_active_slot_by_name_or_path(&req) else {
-                    frame.rax = SyscallError::NotFound as i64 as u64;
+                    frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                     return 0;
                 };
                 let (new_phys, new_len, new_pages) = match adm_mgr::resolve_and_copy_adm_binary(&dom.space, &req) {
                     Ok(v) => v,
                     Err(msg) => {
                         crate::kprintln!("[ADM] Update resolve failed: {}", msg);
-                        frame.rax = if msg == "InvalidUriScheme" {
+                        frame.set_ret_val(if msg == "InvalidUriScheme" {
                             SyscallError::InvalidUriScheme as i64 as u64
                         } else {
                             SyscallError::NotFound as i64 as u64
-                        };
+                        });
                         return 0;
                     }
                 };
@@ -1264,13 +1264,13 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     Ok(_) => {
                         adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
                         crate::kprintln!("[APM] REJECTED update: cannot mix ADM8 driver & AEP8 app types");
-                        frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                        frame.set_ret_val(SyscallError::InvalidBinary as i64 as u64);
                         return 0;
                     }
                     Err(msg) => {
                         adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
                         crate::kprintln!("[APM] REJECTED update binary: {}", msg);
-                        frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                        frame.set_ret_val(SyscallError::InvalidBinary as i64 as u64);
                         return 0;
                     }
                 }
@@ -1302,14 +1302,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
                         crate::kprintln!("[APM] Update unload prep failed: {}", msg);
-                        frame.rax = SyscallError::DeviceBusy as i64 as u64;
+                        frame.set_ret_val(SyscallError::DeviceBusy as i64 as u64);
                         0
                     }
                 }
             }
             SyscallNumber::ModuleRemove => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1318,21 +1318,21 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::ModuleManager,
                     CapabilityRights::MODULE_ADMIN,
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<AdmLifecycleRequest>()];
                 if (arg2 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const AdmLifecycleRequest);
                 let Some(slot_idx) = adm_mgr::find_active_slot_by_name_or_path(&req) else {
-                    frame.rax = SyscallError::NotFound as i64 as u64;
+                    frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                     return 0;
                 };
                 wait_and_claim_adm_sandbox(&mut lock_guard);
@@ -1353,7 +1353,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     }
                     Err(_) => {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                        frame.rax = SyscallError::DeviceBusy as i64 as u64;
+                        frame.set_ret_val(SyscallError::DeviceBusy as i64 as u64);
                         0
                     }
                 }
@@ -1365,41 +1365,41 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::ModuleManager,
                     CapabilityRights::READ,
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 if arg3 == ADM_LIST_CATALOG {
                     let needed = size_of::<AdmCatalogResponse>();
                     if (arg2 as usize) < needed {
-                        frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                        frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                         return 0;
                     }
                     let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_CAT_SCRATCH);
                     adm_mgr::fill_catalog_response(scratch);
                     let raw = core::slice::from_raw_parts(scratch as *const _ as *const u8, needed);
                     match write_user_bytes(dom, arg1, raw) {
-                        Ok(()) => frame.rax = scratch.count as u64,
-                        Err(e) => frame.rax = e as i64 as u64,
+                        Ok(()) => frame.set_ret_val(scratch.count as u64),
+                        Err(e) => frame.set_ret_val(e as i64 as u64),
                     }
                 } else {
                     let needed = size_of::<AdmModuleListResponse>();
                     if (arg2 as usize) < needed {
-                        frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                        frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                         return 0;
                     }
                     let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_LIST_SCRATCH);
                     adm_mgr::fill_active_list_response(scratch);
                     let raw = core::slice::from_raw_parts(scratch as *const _ as *const u8, needed);
                     match write_user_bytes(dom, arg1, raw) {
-                        Ok(()) => frame.rax = scratch.count as u64,
-                        Err(e) => frame.rax = e as i64 as u64,
+                        Ok(()) => frame.set_ret_val(scratch.count as u64),
+                        Err(e) => frame.set_ret_val(e as i64 as u64),
                     }
                 }
                 0
             }
             SyscallNumber::PackageRun => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1408,27 +1408,27 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::ModuleManager,
                     CapabilityRights::MODULE_ADMIN,
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<AdmLifecycleRequest>()];
                 if (arg2 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const AdmLifecycleRequest);
                 let req_path = &req.path[..(req.path_len as usize).min(96)];
                 if !req_path.is_empty() && AbantoUri::parse(req_path).is_err() {
                     crate::kprintln!("[AEP] InvalidUriScheme on run (only abanto:// or usb0:// allowed)");
-                    frame.rax = SyscallError::InvalidUriScheme as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidUriScheme as i64 as u64);
                     return 0;
                 }
                 let Some(slot_idx) = adm_mgr::find_active_slot_by_name_or_path(&req) else {
-                    frame.rax = SyscallError::NotFound as i64 as u64;
+                    frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                     return 0;
                 };
                 wait_and_claim_adm_sandbox(&mut lock_guard);
@@ -1440,7 +1440,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                                 "[AI-SHIELD] Quarantined AEP sandbox slot #{} rejected",
                                 run_sb.slot_idx + 1
                             );
-                            frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                            frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                             return 0;
                         }
                         DOMAINS[cur_idx].frame = *frame;
@@ -1458,14 +1458,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     Err(msg) => {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         crate::kprintln!("[AEP] Launch rejected: {}", msg);
-                        frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                        frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                         0
                     }
                 }
             }
             SyscallNumber::VfsDispatch => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1478,16 +1478,16 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             | CapabilityRights::FS_VFS_OP.0,
                     ),
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<VfsOpRequest>()];
                 if (arg2 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const VfsOpRequest);
@@ -1499,7 +1499,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     && req.uri_scheme != URI_SCHEME_ABANTO
                     && req.uri_scheme != URI_SCHEME_USB0
                 {
-                    frame.rax = SyscallError::InvalidUriScheme as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidUriScheme as i64 as u64);
                     return 0;
                 }
                 wait_and_claim_adm_sandbox(&mut lock_guard);
@@ -1515,7 +1515,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 if in_len > 0 {
                     if let Err(e) = read_user_slice(dom_ref, data_user_va, in_len, &mut scratch[..in_len]) {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                        frame.rax = e as i64 as u64;
+                        frame.set_ret_val(e as i64 as u64);
                         return 0;
                     }
                 }
@@ -1524,7 +1524,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         DOMAINS[cur_idx].frame = *frame;
                         xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&sb);
-                        ADM_EXEC_DCB.frame.rsi = ADM_VFS_REQ_VA;
+                        ADM_EXEC_DCB.frame.set_arg1(ADM_VFS_REQ_VA);
                         ADM_EXEC_PHASE = AdmExecPhase::RunningVfsDispatch {
                             caller_idx: cur_idx,
                             slot_idx: sb.slot_idx,
@@ -1541,14 +1541,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     Err(msg) => {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
                         crate::kprintln!("[VFS] Dispatch unavailable: {}", msg);
-                        frame.rax = SyscallError::NotFound as i64 as u64;
+                        frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                         0
                     }
                 }
             }
             SyscallNumber::PowerControl => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1557,11 +1557,11 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     CapabilityKind::PowerControl,
                     CapabilityRights::POWER_CONTROL,
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 if arg1 < 1 || arg1 > 3 {
-                    frame.rax = SyscallError::InvalidSyscall as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidSyscall as i64 as u64);
                     return 0;
                 }
                 wait_and_claim_adm_sandbox(&mut lock_guard);
@@ -1570,7 +1570,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         DOMAINS[cur_idx].frame = *frame;
                         xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&sb);
-                        ADM_EXEC_DCB.frame.rdi = arg1;
+                        ADM_EXEC_DCB.frame.set_arg0(arg1);
                         ADM_EXEC_PHASE = AdmExecPhase::RunningPowerControl {
                             caller_idx: cur_idx,
                             mode: arg1,
@@ -1587,7 +1587,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             "[POWER] Warning: {} — load abanto://samples/acpi_power.adm first.",
                             msg
                         );
-                        frame.rax = SyscallError::NotFound as i64 as u64;
+                        frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                         0
                     }
                 }
@@ -1600,7 +1600,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             | SyscallNumber::NetPoll
             | SyscallNumber::NetClose => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1613,16 +1613,16 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             | CapabilityRights::NET_SOCKET.0,
                     ),
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<NetSocketRequest>()];
                 if (arg2 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let req = core::ptr::read_unaligned(req_buf.as_ptr() as *const NetSocketRequest);
@@ -1638,7 +1638,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 let in_len = if use_zero_copy {
                     if data_user_va != 0 && !crate::proc::grant_validate_owner(data_user_va, dom_ref.id) {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                        frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                        frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                         return 0;
                     }
                     0
@@ -1651,7 +1651,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     if l > 0 {
                         if let Err(e) = read_user_slice(dom_ref, data_user_va, l, &mut scratch[..l]) {
                             ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                            frame.rax = e as i64 as u64;
+                            frame.set_ret_val(e as i64 as u64);
                             return 0;
                         }
                     }
@@ -1663,7 +1663,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         DOMAINS[cur_idx].frame = *frame;
                         xsave_save(&mut DOMAINS[cur_idx].xsave);
                         setup_adm_sandbox_dcb(&sb);
-                        ADM_EXEC_DCB.frame.rsi = ADM_NET_REQ_VA;
+                        ADM_EXEC_DCB.frame.set_arg1(ADM_NET_REQ_VA);
                         ADM_EXEC_PHASE = AdmExecPhase::RunningNetDispatch {
                             caller_idx: cur_idx,
                             slot_idx: sb.slot_idx,
@@ -1683,14 +1683,14 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             "[NET] Warning: {} - load abanto://samples/netstack.adm first.",
                             msg
                         );
-                        frame.rax = SyscallError::NotFound as i64 as u64;
+                        frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                         0
                     }
                 }
             }
             SyscallNumber::GdiDispatch => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    frame.set_ret_val(SyscallError::PermissionDenied as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = validate_cap(
@@ -1703,12 +1703,12 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             | CapabilityRights::GDI_DISPATCH.0,
                     ),
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req_buf = [0u8; size_of::<GdiRequest>()];
                 if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req = core::ptr::read_unaligned(req_buf.as_ptr() as *const GdiRequest);
@@ -1725,7 +1725,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 if in_len > 0 {
                     if let Err(e) = read_user_slice(dom_ref, data_user_va, in_len, &mut scratch[..in_len]) {
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                        frame.rax = e as i64 as u64;
+                        frame.set_ret_val(e as i64 as u64);
                         return 0;
                     }
                 }
@@ -1737,8 +1737,8 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                                     DOMAINS[cur_idx].frame = *frame;
                                     xsave_save(&mut DOMAINS[cur_idx].xsave);
                                     setup_adm_sandbox_dcb(&sb);
-                                    ADM_EXEC_DCB.frame.rsi = ADM_GDI_REQ_VA;
-                                    ADM_EXEC_DCB.frame.rdx = ADM_GDI_DATA_VA;
+                                    ADM_EXEC_DCB.frame.set_arg1(ADM_GDI_REQ_VA);
+                                    ADM_EXEC_DCB.frame.set_arg2(ADM_GDI_DATA_VA);
                                     ADM_EXEC_PHASE = AdmExecPhase::RunningGdiDispatch {
                                         caller_idx: cur_idx,
                                         slot_idx: sb.slot_idx,
@@ -1775,7 +1775,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         );
                         let _ = write_user_bytes(dom_ref, arg1, raw_req);
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                        frame.rax = ret as u64;
+                        frame.set_ret_val(ret as u64);
                         0
                     }
                     Err(status) => {
@@ -1786,7 +1786,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                         );
                         let _ = write_user_bytes(dom_ref, arg1, raw_req);
                         ADM_SANDBOX_BUSY.store(false, Ordering::Release);
-                        frame.rax = (status as i32) as i64 as u64;
+                        frame.set_ret_val((status as i32) as i64 as u64);
                         0
                     }
                 }
@@ -1794,17 +1794,17 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             SyscallNumber::GrantCreate => {
                 let mut req_buf = [0u8; size_of::<GrantCreateRequest>()];
                 if (arg1 as usize) < req_buf.len() {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 if let Err(e) = read_user_slice(dom, arg0, req_buf.len(), &mut req_buf) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let mut req =
                     core::ptr::read_unaligned(req_buf.as_ptr() as *const GrantCreateRequest);
                 if req.magic != GRANT_MAGIC {
-                    frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidBinary as i64 as u64);
                     return 0;
                 }
                 match crate::proc::grant_create(
@@ -1823,10 +1823,10 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             size_of::<GrantCreateRequest>(),
                         );
                         let _ = write_user_bytes(dom, arg0, raw_req);
-                        frame.rax = gid;
+                        frame.set_ret_val(gid);
                     }
                     Err(e) => {
-                        frame.rax = e as i64 as u64;
+                        frame.set_ret_val(e as i64 as u64);
                     }
                 }
                 0
@@ -1841,22 +1841,22 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     arg1,
                     arg2 as u32,
                 ) {
-                    Ok(mapped_bytes) => frame.rax = mapped_bytes as u64,
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Ok(mapped_bytes) => frame.set_ret_val(mapped_bytes as u64),
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
             SyscallNumber::GrantRevoke => {
                 match crate::proc::grant_revoke(dom.id, arg0) {
-                    Ok(()) => frame.rax = 0,
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Ok(()) => frame.set_ret_val(0),
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
             SyscallNumber::DoorbellRegister => {
                 match crate::proc::doorbell_register(dom.id, arg0, arg1, arg2 as u32) {
-                    Ok(db_id) => frame.rax = db_id,
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Ok(db_id) => frame.set_ret_val(db_id),
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
@@ -1865,9 +1865,9 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 match crate::proc::doorbell_ring(dom.id, is_adm, arg0, arg1) {
                     Ok(seq) => {
                         wake_waiting_domains();
-                        frame.rax = seq;
+                        frame.set_ret_val(seq);
                     }
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
@@ -1875,7 +1875,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 let target_core = arg0 as u32;
                 let online = smp::online_cpu_count();
                 if target_core >= online {
-                    frame.rax = abanto_abi::syscall::SyscallError::InvalidCapability as i64 as u64;
+                    frame.set_ret_val(abanto_abi::syscall::SyscallError::InvalidCapability as i64 as u64);
                 } else {
                     let prev_core = dom.affinity_core;
                     let dom_id = dom.id as u32;
@@ -1883,24 +1883,24 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     if cur_idx < MAX_DOMAINS {
                         migrate_domain_core(cur_idx, dom_id, prev_core, target_core);
                     }
-                    frame.rax = 0;
+                    frame.set_ret_val(0);
                 }
                 0
             }
             SyscallNumber::Mmap => {
-                frame.rax = kernel_sys_mmap(dom, cpu.cpu_id, arg0, arg1, arg2, arg3);
+                frame.set_ret_val(kernel_sys_mmap(dom, cpu.cpu_id, arg0, arg1, arg2, arg3));
                 0
             }
             SyscallNumber::Munmap => {
-                frame.rax = kernel_sys_munmap(dom, arg0, arg1);
+                frame.set_ret_val(kernel_sys_munmap(dom, arg0, arg1));
                 0
             }
             SyscallNumber::Clone => {
-                frame.rax = kernel_sys_clone(dom, arg0, arg1, arg2, arg3);
+                frame.set_ret_val(kernel_sys_clone(dom, arg0, arg1, arg2, arg3));
                 0
             }
             SyscallNumber::Futex => {
-                frame.rax = kernel_sys_futex(dom, arg0 as *const u32, arg1 as u32, arg2 as u32, arg3);
+                frame.set_ret_val(kernel_sys_futex(dom, arg0 as *const u32, arg1 as u32, arg2 as u32, arg3));
                 0
             }
             SyscallNumber::AudioSubmit => {
@@ -1914,15 +1914,15 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             | CapabilityRights::AUDIO_PCM_IO.0,
                     ),
                 ) {
-                    frame.rax = e as i64 as u64;
+                    frame.set_ret_val(e as i64 as u64);
                     return 0;
                 }
                 let Some((ring_phys, ring_pages)) = adm_mgr::audio_ring_phys() else {
-                    frame.rax = SyscallError::DeviceBusy as i64 as u64;
+                    frame.set_ret_val(SyscallError::DeviceBusy as i64 as u64);
                     return 0;
                 };
                 if ring_pages.saturating_mul(PAGE_SIZE_4K) != AUDIO_RING_MAX_BYTES {
-                    frame.rax = SyscallError::HardwareFault as i64 as u64;
+                    frame.set_ret_val(SyscallError::HardwareFault as i64 as u64);
                     return 0;
                 }
                 let last_page_va = AUDIO_RING_VA + (AUDIO_RING_MAX_BYTES - PAGE_SIZE_4K) as u64;
@@ -1930,12 +1930,12 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 if dom.space.translate(AUDIO_RING_VA) != Some(ring_phys)
                     || dom.space.translate(last_page_va) != Some(last_page_phys)
                 {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 let ring = &*((hhdm_offset() + ring_phys) as *const AsutraAudioRing);
                 if !ring.is_valid_header() {
-                    frame.rax = SyscallError::InvalidBinary as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidBinary as i64 as u64);
                     return 0;
                 }
                 let w = ring.write_pos.load(Ordering::Acquire) as usize;
@@ -1945,7 +1945,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     || (w % AUDIO_FRAME_BYTES) != 0
                     || (r % AUDIO_FRAME_BYTES) != 0
                 {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 let avail_frames = ring.available_read_bytes() / AUDIO_FRAME_BYTES;
@@ -1953,25 +1953,25 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 if !is_consumer_ack && (avail_frames > 0 || arg1 > 0) {
                     wake_waiting_domains();
                 }
-                frame.rax = avail_frames as u64;
+                frame.set_ret_val(avail_frames as u64);
                 0
             }
             SyscallNumber::LookupService => {
                 let nlen = arg1 as usize;
                 if nlen == 0 || nlen > 32 {
-                    frame.rax = SyscallError::InvalidPointer as i64 as u64;
+                    frame.set_ret_val(SyscallError::InvalidPointer as i64 as u64);
                     return 0;
                 }
                 let mut kname = [0u8; 32];
                 let slice = match read_user_slice(dom, arg0, nlen, &mut kname) {
                     Ok(s) => s,
                     Err(e) => {
-                        frame.rax = e as i64 as u64;
+                        frame.set_ret_val(e as i64 as u64);
                         return 0;
                     }
                 };
                 let Some(svc) = adm_mgr::lookup_kernel_service(slice) else {
-                    frame.rax = SyscallError::NotFound as i64 as u64;
+                    frame.set_ret_val(SyscallError::NotFound as i64 as u64);
                     return 0;
                 };
                 let mut caller_ipc_cap = CapabilityToken::EMPTY;
@@ -2023,19 +2023,19 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                     size_of::<ServiceLookupResult>(),
                 );
                 match write_user_bytes(dom, arg2, out_bytes) {
-                    Ok(()) => frame.rax = svc.service_id as u64,
-                    Err(e) => frame.rax = e as i64 as u64,
+                    Ok(()) => frame.set_ret_val(svc.service_id as u64),
+                    Err(e) => frame.set_ret_val(e as i64 as u64),
                 }
                 0
             }
 
             SyscallNumber::QueryClock => {
-                frame.rax = KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks());
+                frame.set_ret_val(KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks()));
                 0
             }
             SyscallNumber::Yield => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
-                    frame.rax = polled_inputs as u64;
+                    frame.set_ret_val(polled_inputs as u64);
                     return 0;
                 }
                 let mailbox_empty = ipc_mailbox_is_empty();
@@ -2050,7 +2050,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 {
                     DOMAINS[cur_idx].state = DomainState::WaitingInput;
                 }
-                frame.rax = 0;
+                frame.set_ret_val(0);
                 switch_to_next_domain(&mut lock_guard, frame, false)
             }
             SyscallNumber::ExitDomain => {
@@ -2109,7 +2109,7 @@ unsafe fn restore_caller_from_sandbox(caller_idx: usize, rax_val: u64, frame: &m
         cpu.current_domain_idx
             .store(idx as u32, Ordering::Release);
         DOMAINS[idx].running_on_cpu.store(cpu.cpu_id, Ordering::Release);
-        DOMAINS[idx].frame.rax = rax_val;
+        DOMAINS[idx].frame.set_ret_val(rax_val);
         xsave_restore(&DOMAINS[idx].xsave);
         *frame = DOMAINS[idx].frame;
         ADM_SANDBOX_BUSY.store(false, Ordering::Release);

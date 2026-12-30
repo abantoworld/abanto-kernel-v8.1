@@ -34,6 +34,20 @@ const ABANTO_WX_TRAILER_VERSION: u16 = 1;
 const ABANTO_ARCH_LEGACY_X64: u16 = 0;
 const ABANTO_ARCH_X86_64: u16 = 1;
 const ABANTO_ARCH_AARCH64: u16 = 2;
+const ABANTO_ARCH_UNIVERSAL: u16 = 0xFFFF;
+const MAGIC_AUIR: [u8; 4] = *b"AUIR";
+const ABANTO_UIR_VERSION: u16 = 1;
+const ABANTO_UIR_HEADER_SIZE: usize = 64;
+const UIR_MAX_INSNS: usize = 65_536;
+const UIR_MAX_MEM_BYTES: u64 = 64 * 1024 * 1024;
+const UIR_CAP_SYSCALL: u32 = 1 << 0;
+const UIR_CAP_MMIO: u32 = 1 << 1;
+const UIR_CAP_DMA: u32 = 1 << 2;
+const UIR_CAP_IRQ: u32 = 1 << 3;
+const UIR_CAP_GRANT: u32 = 1 << 4;
+const UIR_CAP_IO_PROXY: u32 = 1 << 5;
+const UIR_OP_MOV_IMM: u8 = 0x01;
+const UIR_OP_RET: u8 = 0x3F;
 const ABANTO_ABI_TAG_V83: u32 = 0x0008_0003;
 const PAGE_SIZE_4K: u64 = 0x1000;
 const AUDIO_RING_VA: u64 = 0x0000_0038_0000_0000;
@@ -43,6 +57,7 @@ const AUDIO_RING_MAX_BYTES: usize = 65_536;
 enum TargetArch {
     X86_64,
     Aarch64,
+    Universal,
 }
 
 impl TargetArch {
@@ -50,6 +65,7 @@ impl TargetArch {
         match raw.trim().to_ascii_lowercase().as_str() {
             "x86_64" | "x64" | "amd64" => Some(Self::X86_64),
             "aarch64" | "arm64" => Some(Self::Aarch64),
+            "universal" | "uir" | "any" => Some(Self::Universal),
             _ => None,
         }
     }
@@ -58,6 +74,7 @@ impl TargetArch {
         match self {
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
+            Self::Universal => "universal",
         }
     }
 
@@ -65,6 +82,7 @@ impl TargetArch {
         match self {
             Self::X86_64 => ABANTO_ARCH_X86_64,
             Self::Aarch64 => ABANTO_ARCH_AARCH64,
+            Self::Universal => ABANTO_ARCH_UNIVERSAL,
         }
     }
 
@@ -72,6 +90,7 @@ impl TargetArch {
         match self {
             Self::X86_64 => "x86_64-unknown-none-elf",
             Self::Aarch64 => "aarch64-unknown-none-elf",
+            Self::Universal => "universal-abanto-uir",
         }
     }
 
@@ -79,6 +98,7 @@ impl TargetArch {
         match self {
             Self::X86_64 => "x86_64-freestanding-none",
             Self::Aarch64 => "aarch64-freestanding-none",
+            Self::Universal => "universal-abanto-uir",
         }
     }
 
@@ -86,6 +106,7 @@ impl TargetArch {
         match self {
             Self::X86_64 => "x86_64-unknown-none",
             Self::Aarch64 => "aarch64-unknown-none",
+            Self::Universal => "universal-abanto-uir",
         }
     }
 }
@@ -95,6 +116,7 @@ fn format_arch_id(arch_id: u16) -> String {
         ABANTO_ARCH_LEGACY_X64 => "legacy-x64(0)".to_string(),
         ABANTO_ARCH_X86_64 => "x86_64(1)".to_string(),
         ABANTO_ARCH_AARCH64 => "aarch64(2)".to_string(),
+        ABANTO_ARCH_UNIVERSAL => "universal(0xFFFF)".to_string(),
         other => format!("unknown({other})"),
     }
 }
@@ -151,8 +173,8 @@ fn parse_optional_abwx(data: &[u8], payload_end: usize, total_pages: u32, label:
             (ABANTO_ARCH_LEGACY_X64, legacy_tag_24)
         } else {
             let ta = read_u16_le(tail, 24);
-            if ta > ABANTO_ARCH_AARCH64 {
-                die(&format!("Unsupported target_arch {ta} in {label} ABWX trailer (expected 0, 1, or 2)"));
+            if ta > ABANTO_ARCH_AARCH64 && ta != ABANTO_ARCH_UNIVERSAL {
+                die(&format!("Unsupported target_arch {ta} in {label} ABWX trailer (expected 0, 1, 2, or 0xFFFF)"));
             }
             (ta, read_u32_le(tail, 28))
         };
@@ -559,6 +581,7 @@ fn main() {
         "build" => cmd_build(&args[1..]),
         "pack-fat-kernel" => cmd_pack_fat_kernel(&args[1..]),
         "pack-fat-module" => cmd_pack_fat_module(&args[1..]),
+        "pack-universal" => cmd_pack_universal(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -575,10 +598,11 @@ fn print_usage() {
          \n\
          Usage:\n\
            abanto-forge new <name> --lang <rust|c|zig> --kind <os|gui|cli|app|drv>\n\
-           abanto-forge build <project_dir> [--arch <x86_64|aarch64>] [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]\n\
+           abanto-forge build <project_dir> [--arch <x86_64|aarch64|universal>] [--universal] [--install-img <path/to/abanto.img>] [--seal|--no-seal] [--id <n>] [--vid <hex>] [--did <hex>] [--out <path>]\n\
            abanto-forge pack-fat-kernel --x86-kernel <path> --arm64-kernel <path> --out <abanto-kernel.akb>\n\
            abanto-forge pack-fat-module --x86-mod <path> --arm64-mod <path> --out <module.aos|.aui|.adm|.aep>\n\
-           abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui>\n\
+           abanto-forge pack-universal --kind <aos|aui|adm|aep> [--in <module.uir>] [--id <n>] [--rev <n>] [--vid <hex>] [--did <hex>] --out <module.aos|.aui|.adm|.aep>\n\
+           abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui|artifact.uir>\n\
          \n\
          Environment:\n\
            ABANTO_SDK_HOME  Optional path to unpacked abanto-sdk-kit directory"
@@ -1968,16 +1992,18 @@ fn cmd_build(args: &[String]) {
             install_img = Some(PathBuf::from(v));
         } else if a == "--arch" {
             i += 1;
-            let v = args.get(i).unwrap_or_else(|| die("Missing value for --arch (expected x86_64 or aarch64)"));
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --arch (expected x86_64, aarch64, or universal)"));
             arch_override = Some(
                 TargetArch::from_str(v)
-                    .unwrap_or_else(|| die(&format!("Unsupported --arch '{v}' (expected x86_64 or aarch64)"))),
+                    .unwrap_or_else(|| die(&format!("Unsupported --arch '{v}' (expected x86_64, aarch64, or universal)"))),
             );
         } else if let Some(v) = a.strip_prefix("--arch=") {
             arch_override = Some(
                 TargetArch::from_str(v)
-                    .unwrap_or_else(|| die(&format!("Unsupported --arch '{v}' (expected x86_64 or aarch64)"))),
+                    .unwrap_or_else(|| die(&format!("Unsupported --arch '{v}' (expected x86_64, aarch64, or universal)"))),
             );
+        } else if a == "--universal" {
+            arch_override = Some(TargetArch::Universal);
         } else if a == "--out" || a == "-o" {
             i += 1;
             let v = args.get(i).unwrap_or_else(|| die("Missing path for --out"));
@@ -2032,6 +2058,48 @@ fn cmd_build(args: &[String]) {
 
     let build_dir = proj.join("build");
     fs::create_dir_all(&build_dir).unwrap_or_else(|e| die(&format!("Failed to create {}: {e}", build_dir.display())));
+
+    if meta.arch == TargetArch::Universal {
+        let out_path = out_override.unwrap_or_else(|| build_dir.join(format!("{}.{}", meta.name, meta.kind.ext())));
+        let uir_candidate = proj.join("src/main.uir");
+        let uir_bytes = if uir_candidate.is_file() {
+            let raw = fs::read(&uir_candidate)
+                .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", uir_candidate.display())));
+            validate_uir_payload(&raw, &uir_candidate.display().to_string());
+            raw
+        } else {
+            let (mod_kind, cap_flags) = default_uir_profile(meta.kind);
+            build_default_uir_stub(mod_kind, cap_flags)
+        };
+        pack_universal_module(
+            &uir_bytes,
+            &out_path,
+            meta.kind,
+            meta.id,
+            meta.rev,
+            meta.pci_vendor,
+            meta.pci_device,
+        );
+        if let Some(img_path) = install_img {
+            let pkg_bytes = fs::read(&out_path)
+                .unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", out_path.display())));
+            let vfs_path = if meta.kind == PkgKind::Os {
+                format!("/system/{}.aos", meta.name)
+            } else if meta.kind == PkgKind::Gui {
+                format!("/system/{}.aui", meta.name)
+            } else if meta.kind.is_driver() {
+                format!("/system/drivers/{}.adm", meta.name)
+            } else {
+                format!("/apps/{}.aep", meta.name)
+            };
+            inject_into_afs24_image(&img_path, &vfs_path, &pkg_bytes);
+            println!(
+                "[abanto-forge] Installed universal module into {} as abanto:/{vfs_path}",
+                img_path.display()
+            );
+        }
+        return;
+    }
 
     let base_linker_script = find_asset(
         &proj,
@@ -3558,6 +3626,285 @@ fn cmd_pack_fat_module(args: &[String]) {
     pack_fat_container(MAGIC_FATM, "module", &x86_file, &arm64_file, &out_file);
 }
 
+fn default_uir_profile(kind: PkgKind) -> (u16, u32) {
+    match kind {
+        PkgKind::Os => (3, UIR_CAP_SYSCALL | UIR_CAP_GRANT),
+        PkgKind::Gui => (4, UIR_CAP_SYSCALL | UIR_CAP_GRANT),
+        PkgKind::Drv => (
+            1,
+            UIR_CAP_SYSCALL | UIR_CAP_MMIO | UIR_CAP_DMA | UIR_CAP_IRQ | UIR_CAP_IO_PROXY,
+        ),
+        PkgKind::Cli | PkgKind::App => (2, UIR_CAP_SYSCALL),
+    }
+}
+
+fn uir_insn_le(op: u8, dst: u8, src1: u8, src2: u8, flags: u16, imm: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0] = op;
+    b[1] = dst;
+    b[2] = src1;
+    b[3] = src2;
+    b[4..6].copy_from_slice(&flags.to_le_bytes());
+    b[8..16].copy_from_slice(&imm.to_le_bytes());
+    b
+}
+
+fn build_uir_payload(
+    module_kind: u16,
+    cap_flags: u32,
+    insns: &[[u8; 16]],
+    data: &[u8],
+    mem_bytes: u64,
+) -> Vec<u8> {
+    if insns.is_empty() || insns.len() > UIR_MAX_INSNS {
+        die(&format!(
+            "Abanto-UIR instruction count {} out of bounds (1..={UIR_MAX_INSNS})",
+            insns.len()
+        ));
+    }
+    if mem_bytes > UIR_MAX_MEM_BYTES {
+        die(&format!(
+            "Abanto-UIR mem_bytes {mem_bytes} exceeds limit {UIR_MAX_MEM_BYTES}"
+        ));
+    }
+    let mut body = Vec::with_capacity(insns.len() * 16 + data.len());
+    for insn in insns {
+        body.extend_from_slice(insn);
+    }
+    body.extend_from_slice(data);
+    let checksum = fnv1a_64(&body);
+
+    let mut hdr = [0u8; ABANTO_UIR_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&MAGIC_AUIR);
+    hdr[4..6].copy_from_slice(&ABANTO_UIR_VERSION.to_le_bytes());
+    hdr[6..8].copy_from_slice(&module_kind.to_le_bytes());
+    hdr[8..12].copy_from_slice(&cap_flags.to_le_bytes());
+    hdr[12..16].copy_from_slice(&(insns.len() as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+    hdr[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    hdr[24..32].copy_from_slice(&mem_bytes.to_le_bytes());
+    hdr[32..40].copy_from_slice(&checksum.to_le_bytes());
+
+    let mut out = Vec::with_capacity(ABANTO_UIR_HEADER_SIZE + body.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn build_default_uir_stub(module_kind: u16, cap_flags: u32) -> Vec<u8> {
+    let insns = [
+        uir_insn_le(UIR_OP_MOV_IMM, 0, 0, 0, 0, 0),
+        uir_insn_le(UIR_OP_RET, 0, 0, 0, 0, 0),
+    ];
+    build_uir_payload(module_kind, cap_flags, &insns, &[], 4096)
+}
+
+fn validate_uir_payload(bytes: &[u8], label: &str) -> (u16, u32, u32, u32, u64) {
+    if bytes.len() < ABANTO_UIR_HEADER_SIZE || &bytes[0..4] != &MAGIC_AUIR {
+        die(&format!("{label} is not a valid AUIR payload"));
+    }
+    let ver = read_u16_le(bytes, 4);
+    if ver != ABANTO_UIR_VERSION {
+        die(&format!(
+            "{label} AUIR version mismatch (got {ver}, expected {ABANTO_UIR_VERSION})"
+        ));
+    }
+    let mod_kind = read_u16_le(bytes, 6);
+    let cap_flags = read_u32_le(bytes, 8);
+    let insn_count = read_u32_le(bytes, 12);
+    let entry_insn = read_u32_le(bytes, 16);
+    let data_size = read_u32_le(bytes, 20);
+    let mem_bytes = read_u64_le(bytes, 24);
+    let stored_sum = read_u64_le(bytes, 32);
+
+    if insn_count == 0 || (insn_count as usize) > UIR_MAX_INSNS {
+        die(&format!("{label} AUIR insn_count {insn_count} out of bounds"));
+    }
+    if entry_insn >= insn_count {
+        die(&format!("{label} AUIR entry_insn {entry_insn} >= insn_count {insn_count}"));
+    }
+    if mem_bytes > UIR_MAX_MEM_BYTES {
+        die(&format!("{label} AUIR mem_bytes {mem_bytes} exceeds limit"));
+    }
+    let insn_bytes = (insn_count as usize)
+        .checked_mul(16)
+        .unwrap_or_else(|| die(&format!("{label} AUIR insn_bytes overflow")));
+    let body_len = insn_bytes
+        .checked_add(data_size as usize)
+        .unwrap_or_else(|| die(&format!("{label} AUIR body_len overflow")));
+    let total_needed = ABANTO_UIR_HEADER_SIZE
+        .checked_add(body_len)
+        .unwrap_or_else(|| die(&format!("{label} AUIR size overflow")));
+    if bytes.len() < total_needed {
+        die(&format!(
+            "{label} AUIR truncated (needed={total_needed}, actual={})",
+            bytes.len()
+        ));
+    }
+    let actual_sum = fnv1a_64(&bytes[ABANTO_UIR_HEADER_SIZE..total_needed]);
+    if actual_sum != stored_sum {
+        die(&format!(
+            "{label} AUIR FNV-1a checksum mismatch (header={stored_sum:#018x}, actual={actual_sum:#018x})"
+        ));
+    }
+    (mod_kind, cap_flags, insn_count, data_size, mem_bytes)
+}
+
+fn pack_universal_module(
+    uir_bytes: &[u8],
+    out_path: &Path,
+    kind: PkgKind,
+    id: u16,
+    rev: u16,
+    pci_vendor: u16,
+    pci_device: u16,
+) {
+    let (mod_kind, cap_flags, insn_count, data_size, mem_bytes) =
+        validate_uir_payload(uir_bytes, "universal-input");
+    let checksum = fnv1a_64(uir_bytes);
+    let total_pages = ((uir_bytes.len().saturating_add(4095)) / 4096).max(1) as u32;
+    let trailer = build_abwx_trailer(total_pages, 0, 0, 0, TargetArch::Universal);
+
+    let mut hdr = [0u8; 32];
+    match kind {
+        PkgKind::Os => {
+            hdr[0..4].copy_from_slice(&MAGIC_AOS8);
+            hdr[4..6].copy_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&MODULE_TYPE_OS.to_le_bytes());
+            hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+            hdr[16..24].copy_from_slice(&(uir_bytes.len() as u64).to_le_bytes());
+            hdr[24..32].copy_from_slice(&checksum.to_le_bytes());
+        }
+        PkgKind::Gui => {
+            hdr[0..4].copy_from_slice(&MAGIC_AUI8);
+            hdr[4..6].copy_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&MODULE_TYPE_GUI.to_le_bytes());
+            hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+            hdr[16..24].copy_from_slice(&(uir_bytes.len() as u64).to_le_bytes());
+            hdr[24..32].copy_from_slice(&checksum.to_le_bytes());
+        }
+        PkgKind::Drv => {
+            hdr[0..4].copy_from_slice(&MAGIC_ADM8);
+            hdr[4..6].copy_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&id.to_le_bytes());
+            hdr[8..10].copy_from_slice(&pci_vendor.to_le_bytes());
+            hdr[10..12].copy_from_slice(&pci_device.to_le_bytes());
+            hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+            hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+            hdr[20..24].copy_from_slice(&(uir_bytes.len() as u32).to_le_bytes());
+            hdr[24..32].copy_from_slice(&checksum.to_le_bytes());
+        }
+        PkgKind::Cli | PkgKind::App => {
+            hdr[0..4].copy_from_slice(&MAGIC_AEP8);
+            hdr[4..6].copy_from_slice(&ABANTO_BIN_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&id.to_le_bytes());
+            hdr[8..10].copy_from_slice(&rev.to_le_bytes());
+            hdr[10..12].copy_from_slice(&1u16.to_le_bytes());
+            hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+            hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+            hdr[20..24].copy_from_slice(&(uir_bytes.len() as u32).to_le_bytes());
+            hdr[24..32].copy_from_slice(&checksum.to_le_bytes());
+        }
+    }
+
+    let mut out = Vec::with_capacity(32 + uir_bytes.len() + 32);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(uir_bytes);
+    out.extend_from_slice(&trailer);
+
+    if out.windows(4).any(|w| w == b"\x7FELF" || w == b"PK\x03\x04") {
+        die("Refusing to emit unstripped container signature inside universal module");
+    }
+
+    fs::write(out_path, &out)
+        .unwrap_or_else(|e| die(&format!("Failed to write {}: {e}", out_path.display())));
+    println!(
+        "[abanto-forge] Packed universal {} (arch=universal(0xFFFF), AUIR v{ABANTO_UIR_VERSION}, kind={mod_kind}, caps={cap_flags:#x}, insns={insn_count}, data={data_size}B, mem={mem_bytes}B, total={}B): {}",
+        kind.ext().to_uppercase(),
+        out.len(),
+        out_path.display()
+    );
+}
+
+fn cmd_pack_universal(args: &[String]) {
+    let mut kind: Option<PkgKind> = None;
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut id: u16 = 0;
+    let mut rev: u16 = 1;
+    let mut vid: u16 = 0x8086;
+    let mut did: u16 = 0x100E;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--kind" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --kind (aos|aui|adm|aep)"));
+            kind = match v.to_ascii_lowercase().as_str() {
+                "aos" | "os" => Some(PkgKind::Os),
+                "aui" | "gui" => Some(PkgKind::Gui),
+                "adm" | "drv" | "driver" => Some(PkgKind::Drv),
+                "aep" | "app" | "cli" => Some(PkgKind::App),
+                _ => die(&format!("Unsupported --kind '{v}' (expected aos, aui, adm, or aep)")),
+            };
+        } else if let Some(v) = a.strip_prefix("--kind=") {
+            kind = match v.to_ascii_lowercase().as_str() {
+                "aos" | "os" => Some(PkgKind::Os),
+                "aui" | "gui" => Some(PkgKind::Gui),
+                "adm" | "drv" | "driver" => Some(PkgKind::Drv),
+                "aep" | "app" | "cli" => Some(PkgKind::App),
+                _ => die(&format!("Unsupported --kind '{v}' (expected aos, aui, adm, or aep)")),
+            };
+        } else if a == "--in" || a == "-i" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --in"));
+            in_path = Some(PathBuf::from(v));
+        } else if a == "--out" || a == "-o" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing path for --out"));
+            out_path = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else if a == "--id" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --id"));
+            id = v.parse::<u16>().unwrap_or_else(|_| die("Invalid --id integer"));
+        } else if a == "--rev" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --rev"));
+            rev = v.parse::<u16>().unwrap_or_else(|_| die("Invalid --rev integer"));
+        } else if a == "--vid" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --vid"));
+            vid = parse_hex_u16(v).unwrap_or_else(|| die("Invalid --vid hex value"));
+        } else if a == "--did" {
+            i += 1;
+            let v = args.get(i).unwrap_or_else(|| die("Missing value for --did"));
+            did = parse_hex_u16(v).unwrap_or_else(|| die("Invalid --did hex value"));
+        } else {
+            die(&format!("Unknown argument for 'pack-universal': {a}"));
+        }
+        i += 1;
+    }
+
+    let pkg_kind = kind.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-universal --kind <aos|aui|adm|aep> [--in <module.uir>] --out <module>")
+    });
+    let out_file = out_path.unwrap_or_else(|| {
+        die("Usage: abanto-forge pack-universal --kind <aos|aui|adm|aep> [--in <module.uir>] --out <module>")
+    });
+    let uir_bytes = if let Some(src) = in_path {
+        let raw = fs::read(&src).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", src.display())));
+        validate_uir_payload(&raw, &src.display().to_string());
+        raw
+    } else {
+        let (mod_kind, cap_flags) = default_uir_profile(pkg_kind);
+        build_default_uir_stub(mod_kind, cap_flags)
+    };
+    pack_universal_module(&uir_bytes, &out_file, pkg_kind, id, rev, vid, did);
+}
+
 fn verify_fat_container(tag: &str, kind_label: &str, path: &Path, data: &[u8]) {
     if data.len() < ABANTO_FAT_HEADER_SIZE {
         die(&format!("{tag} binary smaller than 64-byte polyglot header"));
@@ -3604,12 +3951,12 @@ fn verify_fat_container(tag: &str, kind_label: &str, path: &Path, data: &[u8]) {
 }
 
 // ============================================================================
-// Artifact Verification (`abanto-forge verify <file.akb|file.aep|file.adm|file.aos|file.aui>`)
+// Artifact Verification (`abanto-forge verify <file.akb|file.aep|file.adm|file.aos|file.aui|file.uir>`)
 // ============================================================================
 
 fn cmd_verify(args: &[String]) {
     if args.len() != 1 {
-        die("Usage: abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui>");
+        die("Usage: abanto-forge verify <artifact.akb|artifact.aep|artifact.adm|artifact.aos|artifact.aui|artifact.uir>");
     }
     let path = Path::new(&args[0]);
     let data = fs::read(path).unwrap_or_else(|e| die(&format!("Failed to read {}: {e}", path.display())));
@@ -3624,6 +3971,16 @@ fn cmd_verify(args: &[String]) {
     }
     if magic == MAGIC_FATM {
         verify_fat_container("FATM", "module", path, &data);
+        return;
+    }
+    if magic == MAGIC_AUIR {
+        let (mod_kind, cap_flags, insn_count, data_size, mem_bytes) =
+            validate_uir_payload(&data, "AUIR");
+        println!(
+            "[abanto-forge] OK AUIR universal IR: {} | arch=universal(0xFFFF) kind={mod_kind} caps={cap_flags:#x} insns={insn_count} data={data_size}B mem={mem_bytes}B total={}B",
+            path.display(),
+            data.len()
+        );
         return;
     }
 
@@ -3669,8 +4026,14 @@ fn cmd_verify(args: &[String]) {
         }
         let total_pages = ((payload_len.saturating_add(4095)) / 4096) as u32;
         let (wx_status, abi_status, arch_status) = parse_optional_abwx(&data, payload_end, total_pages, label);
+        let uir_note = if payload.len() >= 4 && &payload[0..4] == &MAGIC_AUIR {
+            let (mk, caps, insns, dsz, mem) = validate_uir_payload(payload, label);
+            format!(" | AUIR(kind={mk},caps={caps:#x},insns={insns},data={dsz}B,mem={mem}B)")
+        } else {
+            String::new()
+        };
         println!(
-            "[abanto-forge] OK {label}: {} | base={base_va:#010x} type={mod_type} arch={arch_status} _start=+{entry_off:#x} payload={payload_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}",
+            "[abanto-forge] OK {label}: {} | base={base_va:#010x} type={mod_type} arch={arch_status} _start=+{entry_off:#x} payload={payload_len}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}{uir_note}",
             path.display(),
             data.len()
         );
@@ -3796,11 +4159,23 @@ fn cmd_verify(args: &[String]) {
             if (entry_off as usize) >= body.len() || (exit_off as usize) >= body.len() {
                 die("Legacy AEP8 entry/close offset out of bounds");
             }
-            println!(
-                "[abanto-forge] OK AEP8 v1 (legacy flat): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} main=+{entry_off:#x} close=+{exit_off:#x} body={}B fnv64={actual_fnv:#018x}",
-                path.display(),
-                body.len()
-            );
+            if body.len() >= 4 && &body[0..4] == &MAGIC_AUIR {
+                let (mk, caps, insns, dsz, mem) = validate_uir_payload(body, "AEP8-AUIR");
+                let total_pages = ((body.len().saturating_add(4095)) / 4096) as u32;
+                let (wx_status, abi_status, arch_status) = parse_optional_abwx(&data, body_end, total_pages, "AEP8");
+                println!(
+                    "[abanto-forge] OK AEP8 universal (AUIR): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} arch={arch_status} kind={mk} caps={caps:#x} insns={insns} data={dsz}B mem={mem}B body={}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}",
+                    path.display(),
+                    body.len(),
+                    data.len()
+                );
+            } else {
+                println!(
+                    "[abanto-forge] OK AEP8 v1 (legacy flat): {} | base={AEP_APP_BASE_VA:#010x} id={app_id} rev={app_rev} main=+{entry_off:#x} close=+{exit_off:#x} body={}B fnv64={actual_fnv:#018x}",
+                    path.display(),
+                    body.len()
+                );
+            }
         }
     } else if magic == MAGIC_ADM8 {
         let mod_id = read_u16_le(&data, 6);
@@ -3895,11 +4270,23 @@ fn cmd_verify(args: &[String]) {
             if (entry_off as usize) >= body.len() || (exit_off as usize) >= body.len() {
                 die("Legacy ADM8 init/unload offset out of bounds");
             }
-            println!(
-                "[abanto-forge] OK ADM8 v1 (legacy unsigned flat): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} body={}B fnv64={actual_fnv:#018x}",
-                path.display(),
-                body.len()
-            );
+            if body.len() >= 4 && &body[0..4] == &MAGIC_AUIR {
+                let (mk, caps, insns, dsz, mem) = validate_uir_payload(body, "ADM8-AUIR");
+                let total_pages = ((body.len().saturating_add(4095)) / 4096) as u32;
+                let (wx_status, abi_status, arch_status) = parse_optional_abwx(&data, body_end, total_pages, "ADM8");
+                println!(
+                    "[abanto-forge] OK ADM8 universal (AUIR): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} arch={arch_status} vid:did={vid:04x}:{did:04x} kind={mk} caps={caps:#x} insns={insns} data={dsz}B mem={mem}B body={}B total={}B fnv64={actual_fnv:#018x} | W^X={wx_status} ABI={abi_status}",
+                    path.display(),
+                    body.len(),
+                    data.len()
+                );
+            } else {
+                println!(
+                    "[abanto-forge] OK ADM8 v1 (legacy unsigned flat): {} | base={ADM_MODULE_BASE_VA:#010x} id={mod_id} vid:did={vid:04x}:{did:04x} init=+{entry_off:#x} unload=+{exit_off:#x} body={}B fnv64={actual_fnv:#018x}",
+                    path.display(),
+                    body.len()
+                );
+            }
         }
     } else {
         die(&format!(

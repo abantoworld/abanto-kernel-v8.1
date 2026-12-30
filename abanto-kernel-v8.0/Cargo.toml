@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/abanto-abi",
+    "crates/abanto-bridge",
     "crates/abanto-kernel",
     "crates/abanto-os",
     "crates/asutra-gui",

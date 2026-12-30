@@ -8,7 +8,6 @@
 //! - Dual-pixel alpha blending & fills use 64-bit SWAR (`u64` two-pixel packing)
 //! - `CPUID` + `XGETBV(0)` feature probing is preserved for informational diagnostics
 
-use core::arch::asm;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SimdCapabilities {
@@ -32,67 +31,10 @@ impl SimdCapabilities {
     }
 }
 
-#[inline]
-unsafe fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    let eax: u32;
-    let ebx: u32;
-    let ecx: u32;
-    let edx: u32;
-    unsafe {
-        asm!(
-            "mov rdi, rbx",
-            "cpuid",
-            "mov esi, ebx",
-            "mov rbx, rdi",
-            inout("eax") leaf => eax,
-            inout("ecx") subleaf => ecx,
-            lateout("esi") ebx,
-            lateout("edx") edx,
-            out("rdi") _,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    (eax, ebx, ecx, edx)
-}
-
-#[inline]
-unsafe fn xgetbv0() -> u64 {
-    let low: u32;
-    let high: u32;
-    unsafe {
-        asm!(
-            "xgetbv",
-            in("ecx") 0u32,
-            out("eax") low,
-            out("edx") high,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    ((high as u64) << 32) | (low as u64)
-}
-
-/// Informational runtime probe of `CPUID` (`leaf 7, subleaf 0, EBX bit 5`) and OS `XCR0` state.
-/// Never emits SSE/AVX register instructions; purely informational under soft-float ABI.
+/// Portable capability probe placeholder: all scanline blitting and blending in this module
+/// uses strictly architecture-independent 64-bit SWAR pure-Rust arithmetic (zero inline `asm!`).
 pub fn probe_simd_capabilities() -> SimdCapabilities {
-    let mut caps = SimdCapabilities::NONE;
-    let (max_leaf, _, _, _) = unsafe { cpuid(0, 0) };
-    if max_leaf < 7 {
-        return caps;
-    }
-    let (_, _, ecx1, _) = unsafe { cpuid(1, 0) };
-    caps.osxsave = (ecx1 & (1 << 27)) != 0;
-    caps.avx = (ecx1 & (1 << 28)) != 0;
-    if !caps.osxsave || !caps.avx {
-        return caps;
-    }
-    let xcr0 = unsafe { xgetbv0() };
-    caps.xcr0_ymm = (xcr0 & 0x6) == 0x6;
-    if !caps.xcr0_ymm {
-        return caps;
-    }
-    let (_, ebx7, _, _) = unsafe { cpuid(7, 0) };
-    caps.avx2 = (ebx7 & (1 << 5)) != 0;
-    caps
+    SimdCapabilities::NONE
 }
 
 /// Copies `byte_len` contiguous bytes from `src` to `dst` using `core::ptr::copy_nonoverlapping`

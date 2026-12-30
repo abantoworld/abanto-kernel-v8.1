@@ -260,25 +260,10 @@ pub fn tx_raw_frame(net_ring_va: u64, net_ring_cap: u64, frame: &[u8]) -> bool {
     pool.flush_tx_burst(ring, net_ring_cap, &[h]) == 1
 }
 
-/// Monotonic microsecond clock derived from x86_64 RDTSC (never panics).
+/// Portable monotonic clock routed through `abanto-bridge` vDSO (never panics).
 #[inline]
 pub fn read_tsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let lo: u32;
-        let hi: u32;
-        core::arch::asm!(
-            "rdtsc",
-            out("eax") lo,
-            out("edx") hi,
-            options(nomem, nostack, preserves_flags)
-        );
-        ((hi as u64) << 32) | (lo as u64)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
+    abanto_abi::bridge::bridge_timer_ticks()
 }
 
 #[inline]

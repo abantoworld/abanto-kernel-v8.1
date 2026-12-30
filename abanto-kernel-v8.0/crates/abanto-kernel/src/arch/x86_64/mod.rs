@@ -199,6 +199,13 @@ impl CpuHal for X86_64Hal {
     ) -> ! {
         unsafe { cpu::enter_ring3_trapframe(root_table_val, cpu_local_ptr, frame) }
     }
+
+    #[inline(always)]
+    fn user_exit_trampoline() -> &'static [u8] {
+        // mov rdi, rax; mov eax, 60 (SYS_EXIT); syscall
+        const STUB: [u8; 10] = [0x48, 0x89, 0xC7, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05];
+        &STUB
+    }
 }
 
 impl InterruptHal for X86_64Hal {

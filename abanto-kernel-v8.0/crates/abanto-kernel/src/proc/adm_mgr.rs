@@ -63,7 +63,7 @@ const ADM_MAX_SLOT_CAPS: usize = 12;
 ///   48 89 C7          mov rdi, rax   (exit_code = fn return value)
 ///   B8 3C 00 00 00    mov eax, 60    (SyscallNumber::ExitDomain)
 ///   0F 05             syscall
-const RING3_EXIT_TRAMPOLINE: [u8; 10] = [0x48, 0x89, 0xC7, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05];
+// Architecture-native Ring-3 / EL0 exit trampoline is sourced from `crate::hal::user_exit_trampoline()`.
 
 #[derive(Copy, Clone)]
 pub struct AdmRegistrySlot {
@@ -1220,6 +1220,34 @@ fn map_wx_payload_pages(
             return Err("Incompatible binary target_arch in ABWX trailer");
         }
     }
+    if crate::proc::abanto_bin::is_universal_payload(raw_slice, payload, hdr_size) {
+        // Universal Abanto-UIR payload is data-only to the kernel: map strictly RO+NX.
+        // The Ring-3/EL0 abanto-bridge stub verifies and AOT-translates it in user-space.
+        let mut copied = 0usize;
+        for p in 0..payload_pages {
+            let va = base_va + (p * PAGE_SIZE_4K) as u64;
+            let frame = alloc_frame().ok_or("OOM mapping universal module page")?;
+            if space
+                .map_4k(va, frame, FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE)
+                .is_err()
+            {
+                free_frame(frame);
+                return Err("map_4k failed on universal module page");
+            }
+            let chunk = payload_len.saturating_sub(copied).min(PAGE_SIZE_4K);
+            if chunk > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        payload.as_ptr().add(copied),
+                        (hhdm + frame) as *mut u8,
+                        chunk,
+                    );
+                }
+                copied += chunk;
+            }
+        }
+        return Ok(());
+    }
     let untrailered_flat = ab64.is_none() && wx.is_none();
 
     let (text_pages, rodata_pages, bss_bytes_u64) = if let Some(d) = ab64 {
@@ -1662,10 +1690,11 @@ fn prepare_adm_driver_sandbox(
         return Err("map_4k failed on return stub");
     }
     unsafe {
+        let stub = crate::hal::user_exit_trampoline();
         core::ptr::copy_nonoverlapping(
-            RING3_EXIT_TRAMPOLINE.as_ptr(),
+            stub.as_ptr(),
             (hhdm + stub_phys) as *mut u8,
-            RING3_EXIT_TRAMPOLINE.len(),
+            stub.len(),
         );
     }
 
@@ -2399,12 +2428,20 @@ fn prepare_adm_driver_sandbox(
     );
     mark_catalog_persisted_package(PKG_KIND_ADM, normalized_name, raw_slice);
 
+    let is_universal =
+        crate::proc::abanto_bin::is_universal_payload(raw_slice, payload, AdmModuleHeader::SIZE);
+    let entry_rip = if is_universal {
+        crate::proc::abanto_bin::map_bridge_entry_stub(&space)?
+    } else {
+        ADM_MODULE_BASE_VA + (hdr.entry_offset as u64)
+    };
+
     Ok(PreparedSandbox {
         slot_idx,
         pkg_kind: PKG_KIND_ADM,
         needs_immediate_exec: true,
         space,
-        entry_rip: ADM_MODULE_BASE_VA + (hdr.entry_offset as u64),
+        entry_rip,
         stack_top,
         context_vaddr: ADM_CONTEXT_VA,
         caps,
@@ -2453,10 +2490,11 @@ fn prepare_aep_app_sandbox(
         return Err("map_4k failed on .aep return stub");
     }
     unsafe {
+        let stub = crate::hal::user_exit_trampoline();
         core::ptr::copy_nonoverlapping(
-            RING3_EXIT_TRAMPOLINE.as_ptr(),
+            stub.as_ptr(),
             (hhdm + stub_phys) as *mut u8,
-            RING3_EXIT_TRAMPOLINE.len(),
+            stub.len(),
         );
     }
 
@@ -2785,12 +2823,20 @@ fn prepare_aep_app_sandbox(
     );
     REGISTRY_GENERATION.fetch_add(1, Ordering::AcqRel);
 
+    let is_universal =
+        crate::proc::abanto_bin::is_universal_payload(raw_slice, payload, AepAppHeader::SIZE);
+    let entry_rip = if is_universal {
+        crate::proc::abanto_bin::map_bridge_entry_stub(&space)?
+    } else {
+        AEP_APP_BASE_VA + (hdr.entry_offset as u64)
+    };
+
     Ok(PreparedSandbox {
         slot_idx,
         pkg_kind: PKG_KIND_AEP,
         needs_immediate_exec: false,
         space,
-        entry_rip: AEP_APP_BASE_VA + (hdr.entry_offset as u64),
+        entry_rip,
         stack_top,
         context_vaddr: AEP_CONTEXT_VA,
         caps,

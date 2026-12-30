@@ -23,6 +23,8 @@ SECTIONS
     . = ALIGN(0x1000);
 
     .text : {
+        . = ALIGN(0x800);
+        KEEP(*(.text.exceptions))
         *(.text .text.*)
     } :text
 

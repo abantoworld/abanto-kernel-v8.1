@@ -946,6 +946,9 @@ pub const ABANTO_ARCH_LEGACY_X64: u16 = 0;
 pub const ABANTO_ARCH_X86_64: u16 = 1;
 /// Explicitly tagged native `aarch64` (ARM64) payload (`target_arch == 2`).
 pub const ABANTO_ARCH_AARCH64: u16 = 2;
+/// Universal architecture-independent `Abanto-UIR` payload (`target_arch == 0xFFFF`),
+/// translated AOT in Ring-3 / EL0 by `abanto-bridge`.
+pub const ABANTO_ARCH_UNIVERSAL: u16 = 0xFFFF;
 
 /// Target CPU architecture encoded inside [`AbantoWxTrailer::target_arch`] (bytes `24..26`).
 #[repr(u16)]
@@ -954,6 +957,7 @@ pub enum TargetArch {
     LegacyX64 = ABANTO_ARCH_LEGACY_X64,
     NativeX86_64 = ABANTO_ARCH_X86_64,
     NativeAarch64 = ABANTO_ARCH_AARCH64,
+    Universal = ABANTO_ARCH_UNIVERSAL,
 }
 
 impl TargetArch {
@@ -963,6 +967,7 @@ impl TargetArch {
             ABANTO_ARCH_LEGACY_X64 => Some(Self::LegacyX64),
             ABANTO_ARCH_X86_64 => Some(Self::NativeX86_64),
             ABANTO_ARCH_AARCH64 => Some(Self::NativeAarch64),
+            ABANTO_ARCH_UNIVERSAL => Some(Self::Universal),
             _ => None,
         }
     }
@@ -1019,9 +1024,11 @@ impl AbantoWxTrailer {
 
     /// Returns `true` when this binary trailer matches the executing kernel/OS architecture.
     /// `ABANTO_ARCH_LEGACY_X64` (`0`) stays backward-compatible with `x86_64` hosts only.
+    /// `ABANTO_ARCH_UNIVERSAL` (`0xFFFF`) is accepted on every CPU architecture via `abanto-bridge`.
     #[inline(always)]
     pub const fn is_compatible_with(&self, host_arch: u16) -> bool {
         match (self.target_arch, host_arch) {
+            (ABANTO_ARCH_UNIVERSAL, _) => true,
             (ABANTO_ARCH_LEGACY_X64, ABANTO_ARCH_LEGACY_X64 | ABANTO_ARCH_X86_64) => true,
             (ABANTO_ARCH_X86_64, ABANTO_ARCH_X86_64) => true,
             (ABANTO_ARCH_AARCH64, ABANTO_ARCH_AARCH64) => true,

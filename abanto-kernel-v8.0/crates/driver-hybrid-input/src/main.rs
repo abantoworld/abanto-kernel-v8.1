@@ -155,34 +155,22 @@ unsafe fn mmio_write32(base: u64, offset: usize, val: u32) {
 
 #[inline]
 unsafe fn inb(port: u16) -> u8 {
-    let val: u8;
-    core::arch::asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack, preserves_flags));
-    val
+    abanto_abi::bridge::bridge_io_read8(port)
 }
 
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
-    core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
+    abanto_abi::bridge::bridge_io_write8(port, value);
 }
 
 #[inline]
 fn pause_hint() {
-    unsafe { core::arch::asm!("pause", options(nomem, nostack, preserves_flags)) };
+    abanto_abi::bridge::bridge_pause();
 }
 
 #[inline]
 fn read_tsc() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        core::arch::asm!(
-            "rdtsc",
-            out("eax") lo,
-            out("edx") hi,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    ((hi as u64) << 32) | (lo as u64)
+    abanto_abi::bridge::bridge_timer_ticks()
 }
 
 unsafe fn kbc_wait_input_clear(limit: u32) -> bool {
@@ -927,6 +915,6 @@ pub extern "C" fn module_unload(ctx_ptr: *mut DriverContext) -> i64 {
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        abanto_abi::bridge::bridge_halt();
     }
 }

@@ -249,9 +249,7 @@ static mut XHCI_STATE: UsbXhciState = UsbXhciState {
 
 #[inline]
 fn pause_hint() {
-    unsafe {
-        core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
-    }
+    abanto_abi::bridge::bridge_pause();
 }
 
 #[inline]

@@ -5,6 +5,7 @@
 
 pub mod asutra_ring;
 pub mod audio_ring;
+pub mod bridge;
 pub mod capability;
 pub mod doorbell;
 pub mod gdi;

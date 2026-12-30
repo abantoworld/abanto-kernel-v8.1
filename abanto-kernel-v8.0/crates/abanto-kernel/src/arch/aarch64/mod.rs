@@ -6,6 +6,7 @@
 
 pub mod cpu;
 pub mod dtb;
+pub mod exceptions;
 pub mod gic;
 pub mod paging;
 pub mod pl011;
@@ -164,6 +165,13 @@ impl CpuHal for Aarch64Hal {
         frame: &Self::Frame,
     ) -> ! {
         unsafe { cpu::enter_el0_trapframe(root_table_val, cpu_local_ptr, frame) }
+    }
+
+    #[inline(always)]
+    fn user_exit_trampoline() -> &'static [u8] {
+        // mov x8, #60 (SYS_EXIT); svc #0
+        const STUB: [u8; 8] = [0x88, 0x07, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4];
+        &STUB
     }
 }
 

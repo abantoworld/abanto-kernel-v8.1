@@ -63,25 +63,17 @@ static mut POWER_STATE: PowerDriverState = PowerDriverState {
 
 #[inline]
 unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
-    }
-    value
+    abanto_abi::bridge::bridge_io_read8(port)
 }
 
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
-    }
+    abanto_abi::bridge::bridge_io_write8(port, value);
 }
 
 #[inline]
 unsafe fn outw(port: u16, value: u16) {
-    unsafe {
-        core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
-    }
+    abanto_abi::bridge::bridge_io_write16(port, value);
 }
 
 #[inline]
@@ -117,11 +109,14 @@ fn push_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
     }
 }
 
+#[inline]
+fn pause_hint() {
+    abanto_abi::bridge::bridge_pause();
+}
+
 fn cpu_pause_spins(spins: u32) {
     for _ in 0..spins {
-        unsafe {
-            core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
-        }
+        pause_hint();
     }
 }
 
@@ -229,7 +224,7 @@ pub extern "C" fn power_control(mode: u64) -> i64 {
                     if (inb(PORT_KBC_CMD_STATUS) & 0x02) == 0 {
                         break;
                     }
-                    core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+                    pause_hint();
                 }
                 outb(PORT_KBC_CMD_STATUS, 0xFE);
             }
@@ -297,9 +292,7 @@ pub extern "C" fn power_control(mode: u64) -> i64 {
                     break;
                 }
                 iter = iter.wrapping_add(1);
-                unsafe {
-                    core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
-                }
+                pause_hint();
             }
 
             log(st.console_cap, b"[ACPI-PWR] System resumed from Sleep.\n");

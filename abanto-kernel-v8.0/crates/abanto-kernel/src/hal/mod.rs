@@ -131,6 +131,9 @@ pub trait CpuHal {
         cpu_local_ptr: u64,
         frame: &Self::Frame,
     ) -> !;
+    /// Returns the architecture-native unprivileged exit trampoline bytes mapped at
+    /// `ADM_RETURN_STUB_VA` / `AEP_RETURN_STUB_VA`.
+    fn user_exit_trampoline() -> &'static [u8];
 }
 
 /// Interrupt controller, preemption timer, IPI, and cross-core TLB shootdown abstraction.
@@ -538,5 +541,18 @@ pub unsafe fn enter_user_trapframe(
 ) -> ! {
     unsafe {
         <ActiveHal as CpuHal>::enter_user_trapframe(root_table_val, cpu_local_ptr, frame)
+    }
+}
+
+/// Returns the architecture-native Ring-3 / EL0 exit trampoline machine code.
+#[inline(always)]
+pub fn user_exit_trampoline() -> &'static [u8] {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        <ActiveHal as CpuHal>::user_exit_trampoline()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        &[]
     }
 }

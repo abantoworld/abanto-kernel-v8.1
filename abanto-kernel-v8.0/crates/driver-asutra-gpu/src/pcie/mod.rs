@@ -4,7 +4,6 @@
 //! (including VirtIO Vendor-Specific PCI Capabilities `0x09`) before enabling any
 //! vendor-specific register layout.
 
-use core::arch::asm;
 
 const PCI_CFG_ADDR: u16 = 0xCF8;
 const PCI_CFG_DATA: u16 = 0xCFC;
@@ -78,18 +77,12 @@ impl PciProbeSummary {
 
 #[inline]
 unsafe fn outl(port: u16, val: u32) {
-    unsafe {
-        asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags));
-    }
+    abanto_abi::bridge::bridge_io_write32(port, val);
 }
 
 #[inline]
 unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe {
-        asm!("in eax, dx", out("eax") val, in("dx") port, options(nomem, nostack, preserves_flags));
-    }
-    val
+    abanto_abi::bridge::bridge_io_read32(port)
 }
 
 pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {

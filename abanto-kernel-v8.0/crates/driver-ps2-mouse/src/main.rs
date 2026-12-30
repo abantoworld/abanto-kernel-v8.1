@@ -80,35 +80,17 @@ static mut MOUSE_STATE: Ps2MouseState = Ps2MouseState {
 
 #[inline]
 unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
+    abanto_abi::bridge::bridge_io_read8(port)
 }
 
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
+    abanto_abi::bridge::bridge_io_write8(port, value);
 }
 
 #[inline]
 fn pause_hint() {
-    unsafe {
-        core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
-    }
+    abanto_abi::bridge::bridge_pause();
 }
 
 #[inline]

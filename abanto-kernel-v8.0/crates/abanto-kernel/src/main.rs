@@ -128,11 +128,14 @@ pub extern "C" fn _start(handoff_ptr: *const AbantoHandoff) -> ! {
         plat.gic_version
     );
 
+    // Install 2048-byte aligned VBAR_EL1 exception vectors before enabling GIC/timer IRQs.
+    arch::aarch64::exceptions::install_vectors();
+
     let _root_ttbr = <arch::aarch64::Aarch64Hal as MmuHal>::read_root_table();
     let bsp_hw_id = <arch::aarch64::Aarch64Hal as InterruptHal>::init_bsp_controller();
     <arch::aarch64::Aarch64Hal as InterruptHal>::enable_on_core();
     kprintln!(
-        "[GIC] Controller={} Timer={} BSP_CPU={}",
+        "[GIC] VectorTable=VBAR_EL1 Controller={} Timer={} BSP_CPU={}",
         <arch::aarch64::Aarch64Hal as InterruptHal>::controller_mode_name(),
         <arch::aarch64::Aarch64Hal as InterruptHal>::timer_mode_name(),
         bsp_hw_id

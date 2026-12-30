@@ -11,38 +11,125 @@ pub const QEMU_VIRT_GICR_PHYS: u64 = 0x080A_0000;
 pub const GIC_PPI_VIRTUAL_TIMER: u32 = 27;
 
 static GIC_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static GIC_IS_V3: AtomicBool = AtomicBool::new(false);
 static GICD_BASE: AtomicU64 = AtomicU64::new(0);
 static GICR_BASE: AtomicU64 = AtomicU64::new(0);
 static GICC_BASE: AtomicU64 = AtomicU64::new(0);
 static GENERIC_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+const GICD_CTLR: u64 = 0x000;
+const GICD_ISENABLER0: u64 = 0x100;
+const GICD_SGIR: u64 = 0xF00;
+
+const GICR_WAKER: u64 = 0x0014;
+const GICR_SGI_BASE_OFFSET: u64 = 0x10000;
+const GICR_ISENABLER0: u64 = 0x0100;
+const GICR_IGROUPR0: u64 = 0x0080;
+
+const GICC_CTLR: u64 = 0x00;
+const GICC_PMR: u64 = 0x04;
+const GICC_IAR: u64 = 0x0C;
+const GICC_EOIR: u64 = 0x10;
+
 pub fn configure_mmio_bases(gicd_virt: u64, gicc_virt: u64) {
     GICD_BASE.store(gicd_virt, Ordering::Release);
     GICC_BASE.store(gicc_virt, Ordering::Release);
+    GIC_IS_V3.store(false, Ordering::Release);
 }
 
 pub fn configure_mmio_bases_v3(gicd_virt: u64, gicr_virt: u64, gicc_virt: u64) {
     GICD_BASE.store(gicd_virt, Ordering::Release);
     GICR_BASE.store(gicr_virt, Ordering::Release);
     GICC_BASE.store(gicc_virt, Ordering::Release);
+    GIC_IS_V3.store(gicr_virt != 0, Ordering::Release);
 }
 
 pub fn gicr_mmio_base() -> u64 {
     GICR_BASE.load(Ordering::Acquire)
 }
 
-/// Initializes the BSP GIC distributor and CPU interface.
+#[inline(always)]
+pub fn is_gicv3() -> bool {
+    GIC_IS_V3.load(Ordering::Acquire)
+}
+
+/// Computes this core's GICv3 redistributor frame base (128 KiB stride per core).
+#[inline(always)]
+fn local_gicr_frame() -> u64 {
+    let base = GICR_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+    let core_idx = super::smp::current_cpu_id() as u64;
+    base + core_idx * 0x20000
+}
+
+fn enable_gicv3_sysregs() {
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
+    unsafe {
+        // ICC_SRE_EL1 (S3_0_C12_C12_5): enable system register interface (bit 0).
+        let mut sre: u64;
+        core::arch::asm!("mrs {}, S3_0_C12_C12_5", out(reg) sre, options(nomem, nostack));
+        sre |= 1;
+        core::arch::asm!("msr S3_0_C12_C12_5, {}", in(reg) sre, options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+        // ICC_PMR_EL1 (S3_0_C4_C6_0): allow all interrupt priorities.
+        core::arch::asm!("msr S3_0_C4_C6_0, {}", in(reg) 0xFFu64, options(nomem, nostack));
+        // ICC_IGRPEN1_EL1 (S3_0_C12_C12_7): enable Group 1 non-secure interrupts.
+        core::arch::asm!("msr S3_0_C12_C12_7, {}", in(reg) 1u64, options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+}
+
+fn wake_and_enable_gicr_local() {
+    let gicr = local_gicr_frame();
+    if gicr == 0 {
+        return;
+    }
+    unsafe {
+        // Clear ProcessorSleep (bit 1) in GICR_WAKER and wait for ChildrenAsleep (bit 2) to clear.
+        let mut waker = core::ptr::read_volatile((gicr + GICR_WAKER) as *const u32);
+        waker &= !(1 << 1);
+        core::ptr::write_volatile((gicr + GICR_WAKER) as *mut u32, waker);
+        let mut spins = 0u32;
+        while (core::ptr::read_volatile((gicr + GICR_WAKER) as *const u32) & (1 << 2)) != 0
+            && spins < 100_000
+        {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        // Mark SGIs (0..15) and PPIs (16..31) as Group 1 non-secure.
+        let sgi_base = gicr + GICR_SGI_BASE_OFFSET;
+        core::ptr::write_volatile((sgi_base + GICR_IGROUPR0) as *mut u32, 0xFFFF_FFFF);
+        // Enable SGIs 0..15 and virtual timer PPI 27.
+        let enable_mask = 0x0000_FFFFu32 | (1u32 << GIC_PPI_VIRTUAL_TIMER);
+        core::ptr::write_volatile((sgi_base + GICR_ISENABLER0) as *mut u32, enable_mask);
+    }
+}
+
+/// Initializes the BSP GIC distributor and CPU interface (GICv2 or GICv3).
 pub fn init_bsp_gic() -> u32 {
     let gicd = GICD_BASE.load(Ordering::Acquire);
     let gicc = GICC_BASE.load(Ordering::Acquire);
-    if gicd != 0 && gicc != 0 {
+    if is_gicv3() && gicd != 0 {
         unsafe {
-            // GICD_CTLR: enable Group 0/1 forwarding
-            core::ptr::write_volatile(gicd as *mut u32, 1);
-            // GICC_PMR: unmask all priority levels
-            core::ptr::write_volatile((gicc + 0x04) as *mut u32, 0xFF);
-            // GICC_CTLR: enable CPU interface
-            core::ptr::write_volatile(gicc as *mut u32, 1);
+            // Enable affinity routing (ARE_NS = bit 4) and Group 1 NS (bit 1).
+            core::ptr::write_volatile((gicd + GICD_CTLR) as *mut u32, (1 << 4) | (1 << 1) | 1);
+        }
+        wake_and_enable_gicr_local();
+        enable_gicv3_sysregs();
+        GIC_INITIALIZED.store(true, Ordering::Release);
+    } else if gicd != 0 && gicc != 0 {
+        unsafe {
+            // GICD_CTLR: enable Group 0/1 forwarding.
+            core::ptr::write_volatile((gicd + GICD_CTLR) as *mut u32, 1);
+            // Enable SGIs 0..15 and CNTV virtual timer PPI 27.
+            let enable_mask = 0x0000_FFFFu32 | (1u32 << GIC_PPI_VIRTUAL_TIMER);
+            core::ptr::write_volatile((gicd + GICD_ISENABLER0) as *mut u32, enable_mask);
+            // GICC_PMR: unmask all priority levels.
+            core::ptr::write_volatile((gicc + GICC_PMR) as *mut u32, 0xFF);
+            // GICC_CTLR: enable CPU interface.
+            core::ptr::write_volatile((gicc + GICC_CTLR) as *mut u32, 1);
         }
         GIC_INITIALIZED.store(true, Ordering::Release);
     }
@@ -51,11 +138,16 @@ pub fn init_bsp_gic() -> u32 {
 }
 
 pub fn enable_cpu_interface() {
+    if is_gicv3() {
+        wake_and_enable_gicr_local();
+        enable_gicv3_sysregs();
+        return;
+    }
     let gicc = GICC_BASE.load(Ordering::Acquire);
     if gicc != 0 {
         unsafe {
-            core::ptr::write_volatile((gicc + 0x04) as *mut u32, 0xFF);
-            core::ptr::write_volatile(gicc as *mut u32, 1);
+            core::ptr::write_volatile((gicc + GICC_PMR) as *mut u32, 0xFF);
+            core::ptr::write_volatile((gicc + GICC_CTLR) as *mut u32, 1);
         }
     }
 }
@@ -68,23 +160,72 @@ pub fn is_in_service(_irq_id: u32) -> bool {
     false
 }
 
+/// Acknowledges the highest-priority pending IRQ (`ICC_IAR1_EL1` on GICv3, `GICC_IAR` on GICv2).
+pub fn acknowledge_irq() -> u32 {
+    if is_gicv3() {
+        #[cfg(all(target_arch = "aarch64", not(kani)))]
+        unsafe {
+            let iar: u64;
+            core::arch::asm!("mrs {}, S3_0_C12_C12_0", out(reg) iar, options(nomem, nostack));
+            return (iar & 0x00FF_FFFF) as u32;
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(kani))))]
+        {
+            return 1023;
+        }
+    }
+    let gicc = GICC_BASE.load(Ordering::Acquire);
+    if gicc != 0 {
+        unsafe { core::ptr::read_volatile((gicc + GICC_IAR) as *const u32) & 0x3FF }
+    } else {
+        1023
+    }
+}
+
 pub fn eoi(irq_id: u32) {
+    if is_gicv3() {
+        #[cfg(all(target_arch = "aarch64", not(kani)))]
+        unsafe {
+            core::arch::asm!(
+                "msr S3_0_C12_C12_1, {}",
+                in(reg) (irq_id as u64),
+                options(nomem, nostack)
+            );
+            core::arch::asm!("isb", options(nomem, nostack));
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(kani))))]
+        let _ = irq_id;
+        return;
+    }
     let gicc = GICC_BASE.load(Ordering::Acquire);
     if gicc != 0 {
         unsafe {
-            core::ptr::write_volatile((gicc + 0x10) as *mut u32, irq_id);
+            core::ptr::write_volatile((gicc + GICC_EOIR) as *mut u32, irq_id);
         }
     }
 }
 
-/// Sends a Software Generated Interrupt (`SGI`) to a target core via `GICD_SGIR`.
+/// Sends a Software Generated Interrupt (`SGI`) to a target core.
 pub fn send_sgi(dest_cpu_hw_id: u32, sgi_id: u8) {
+    if is_gicv3() {
+        #[cfg(all(target_arch = "aarch64", not(kani)))]
+        unsafe {
+            let target_list = 1u64 << (dest_cpu_hw_id & 0x0F);
+            let sgi_val = ((sgi_id as u64 & 0x0F) << 24) | target_list;
+            // ICC_SGI1R_EL1 = S3_0_C12_C11_5
+            core::arch::asm!("msr S3_0_C12_C11_5, {}", in(reg) sgi_val, options(nomem, nostack));
+            core::arch::asm!("isb", options(nomem, nostack));
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(kani))))]
+        let _ = (dest_cpu_hw_id, sgi_id);
+        return;
+    }
     let gicd = GICD_BASE.load(Ordering::Acquire);
     if gicd != 0 {
         let target_list = 1u32 << (dest_cpu_hw_id & 0x7);
         let sgir = (target_list << 16) | ((sgi_id as u32) & 0x0F);
         unsafe {
-            core::ptr::write_volatile((gicd + 0xF00) as *mut u32, sgir);
+            core::ptr::write_volatile((gicd + GICD_SGIR) as *mut u32, sgir);
         }
     }
 }
@@ -141,10 +282,12 @@ pub fn disarm_generic_timer() {
 }
 
 pub fn controller_mode_name() -> &'static str {
-    if GIC_INITIALIZED.load(Ordering::Acquire) {
-        "GICv2/v3"
-    } else {
+    if !GIC_INITIALIZED.load(Ordering::Acquire) {
         "GIC-uninitialized"
+    } else if is_gicv3() {
+        "GICv3"
+    } else {
+        "GICv2"
     }
 }
 

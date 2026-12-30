@@ -88,22 +88,57 @@ jobs:
           cd abanto-kernel-v8.0
           cargo xtask build --release
 
-      - name: Compile ARM64 (AArch64) Kernel & UEFI Bootloader + Pack FATK
+      - name: Compile ARM64 (AArch64) Kernel, OS, GUI & UEFI Bootloader + Pack FATK/FATM
         run: |
           cd abanto-kernel-v8.0
-          cargo build --package abanto-kernel --target aarch64-unknown-none --release
-          cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release
-          
+          ROOT_DIR="$(pwd)"
+          cargo build --package abanto-kernel --target aarch64-unknown-none --release \
+            -Z build-std=core,compiler_builtins \
+            -Z build-std-features=compiler-builtins-mem \
+            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-kernel/kernel-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
+          cargo build --package abanto-os --target aarch64-unknown-none --release \
+            -Z build-std=core,compiler_builtins \
+            -Z build-std-features=compiler-builtins-mem \
+            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/abanto-os/user-os-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
+          cargo build --package asutra-gui --target aarch64-unknown-none --release \
+            -Z build-std=core,compiler_builtins \
+            -Z build-std-features=compiler-builtins-mem \
+            --config "target.aarch64-unknown-none.rustflags=[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/asutra-gui/user-gui-aarch64.ld\", \"-C\", \"relocation-model=static\"]"
+          cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release \
+            -Z build-std=core,compiler_builtins \
+            -Z build-std-features=compiler-builtins-mem
+
           # Pack Single Polyglot FATK Kernel if both binaries exist
-          X64_BIN=$(find target/x86_64-unknown-none/release -maxdepth 1 -type f -executable | head -n 1)
-          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -type f -executable | head -n 1)
-          if [ -n "$X64_BIN" ] && [ -n "$ARM_BIN" ]; then
+          X64_KERN="target/x86_64-unknown-none/release/abanto-kernel"
+          ARM_KERN="target/aarch64-unknown-none/release/abanto-kernel"
+          if [ -f "$X64_KERN" ] && [ -f "$ARM_KERN" ]; then
+            cargo xtask pack "$X64_KERN" build/abanto-kernel-x86_64.akb kernel
+            cargo xtask pack "$ARM_KERN" build/abanto-kernel-aarch64.akb kernel
             cargo run --package abanto-forge -- pack-fat-kernel \
-              --x86-kernel "$X64_BIN" \
-              --arm64-kernel "$ARM_BIN" \
+              --x86-kernel build/abanto-kernel-x86_64.akb \
+              --arm64-kernel build/abanto-kernel-aarch64.akb \
               --out build/abanto-kernel-universal.akb
             cargo run --package abanto-forge -- verify build/abanto-kernel-universal.akb
           fi
+
+          # Pack Single Polyglot FATM OS & GUI modules if both arch binaries exist
+          for PAIR in "abanto-os:abanto-os.aos:os" "asutra-gui:asutra-gui.aui:gui"; do
+            PKG="${PAIR%%:*}"
+            REST="${PAIR#*:}"
+            OUT_NAME="${REST%%:*}"
+            KIND="${REST#*:}"
+            X64_MOD="target/x86_64-unknown-none/release/${PKG}"
+            ARM_MOD="target/aarch64-unknown-none/release/${PKG}"
+            if [ -f "$X64_MOD" ] && [ -f "$ARM_MOD" ]; then
+              cargo xtask pack "$X64_MOD" "build/${PKG}-x86_64.${OUT_NAME##*.}" "$KIND"
+              cargo xtask pack "$ARM_MOD" "build/${PKG}-aarch64.${OUT_NAME##*.}" "$KIND"
+              cargo run --package abanto-forge -- pack-fat-module \
+                --x86-mod "build/${PKG}-x86_64.${OUT_NAME##*.}" \
+                --arm64-mod "build/${PKG}-aarch64.${OUT_NAME##*.}" \
+                --out "build/${OUT_NAME%.*}-universal.${OUT_NAME##*.}"
+              cargo run --package abanto-forge -- verify "build/${OUT_NAME%.*}-universal.${OUT_NAME##*.}"
+            fi
+          done
 
       - name: Export & End-to-End Test Standalone SDK Kit
         run: |
@@ -157,7 +192,8 @@ jobs:
       - name: Run Headless ARM64 (AArch64) QEMU Smoke Boot
         run: |
           cd abanto-kernel-v8.0
-          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -type f -executable | head -n 1)
+          ARM_BIN="target/aarch64-unknown-none/release/abanto-kernel"
+          test -f "$ARM_BIN"
           timeout 15s qemu-system-aarch64 \
             -machine virt \
             -cpu cortex-a72 \
@@ -176,6 +212,8 @@ jobs:
           path: |
             abanto-kernel-v8.0/build/abanto.img
             abanto-kernel-v8.0/build/abanto-kernel-universal.akb
+            abanto-kernel-v8.0/build/abanto-os-universal.aos
+            abanto-kernel-v8.0/build/asutra-gui-universal.aui
             abanto-kernel-v8.0/serial.log
             abanto-kernel-v8.0/serial-arm64.log
 
