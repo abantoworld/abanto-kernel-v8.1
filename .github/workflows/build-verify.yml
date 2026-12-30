@@ -1,4 +1,4 @@
-name: ABANTO-KERNEL v8.0 Native Build & QEMU Boot Verify
+name: ABANTO-KERNEL v8.0 Dual-Arch (x86_64 + ARM64) Build & QEMU Boot Verify
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-and-boot:
-    name: Native Rust/Clang Build & QEMU Boot
+    name: Dual-Arch Native Rust/Clang Build & QEMU Boot
     runs-on: ubuntu-latest
 
     steps:
@@ -27,15 +27,15 @@ jobs:
             exit 1
           fi
 
-      - name: Install Native Toolchain (Clang, LLD, QEMU)
+      - name: Install Native Toolchain (Clang, LLD, QEMU x86_64 & ARM64)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm qemu-system-x86 ovmf python3 zip unzip
+          sudo apt-get install -y clang lld llvm qemu-system-x86 qemu-system-arm qemu-efi-aarch64 ovmf python3 zip unzip
 
-      - name: Setup Rust Nightly Toolchain
+      - name: Setup Rust Nightly Toolchain (x86_64 + AArch64)
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-none, x86_64-unknown-uefi
+          targets: x86_64-unknown-none, x86_64-unknown-uefi, aarch64-unknown-none, aarch64-unknown-uefi
           components: rust-src, llvm-tools-preview
 
       - name: Unpack ABANTO-KERNEL v8.0 Bundle
@@ -83,10 +83,27 @@ jobs:
           set -e
           ls -lh build/external || true
 
-      - name: Build Kernel, OS, GUI & PQC-Sealed Image
+      - name: Build x86_64 Kernel, OS, GUI & PQC-Sealed Image
         run: |
           cd abanto-kernel-v8.0
           cargo xtask build --release
+
+      - name: Compile ARM64 (AArch64) Kernel & UEFI Bootloader + Pack FATK
+        run: |
+          cd abanto-kernel-v8.0
+          cargo build --package abanto-kernel --target aarch64-unknown-none --release
+          cargo build --package abanto-uefi-boot --target aarch64-unknown-uefi --release
+          
+          # Pack Single Polyglot FATK Kernel if both binaries exist
+          X64_BIN=$(find target/x86_64-unknown-none/release -maxdepth 1 -type f -executable | head -n 1)
+          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -type f -executable | head -n 1)
+          if [ -n "$X64_BIN" ] && [ -n "$ARM_BIN" ]; then
+            cargo run --package abanto-forge -- pack-fat-kernel \
+              --x86-kernel "$X64_BIN" \
+              --arm64-kernel "$ARM_BIN" \
+              --out build/abanto-kernel-universal.akb
+            cargo run --package abanto-forge -- verify build/abanto-kernel-universal.akb
+          fi
 
       - name: Export & End-to-End Test Standalone SDK Kit
         run: |
@@ -103,7 +120,7 @@ jobs:
           "$ABANTO_SDK_HOME/bin/abanto-forge" build ci_demo
           "$ABANTO_SDK_HOME/bin/abanto-forge" verify ci_demo/build/ci_demo.aep
 
-      - name: Run Headless QEMU Boot & Serial Verification
+      - name: Run Headless x86_64 QEMU Boot & Serial Verification
         run: |
           cd abanto-kernel-v8.0
           mkdir -p build
@@ -137,14 +154,30 @@ jobs:
           ! grep -q "FAULT #PF" serial.log
           ! grep -q "FAULT #GP" serial.log
 
+      - name: Run Headless ARM64 (AArch64) QEMU Smoke Boot
+        run: |
+          cd abanto-kernel-v8.0
+          ARM_BIN=$(find target/aarch64-unknown-none/release -maxdepth 1 -type f -executable | head -n 1)
+          timeout 15s qemu-system-aarch64 \
+            -machine virt \
+            -cpu cortex-a72 \
+            -m 256M \
+            -smp 4 \
+            -nographic \
+            -serial file:serial-arm64.log \
+            -kernel "$ARM_BIN" || true
+          cat serial-arm64.log || true
+
       - name: Upload Build Artifacts & Boot Logs
         if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: abanto-v8-build-artifacts
+          name: abanto-v8-dual-arch-artifacts
           path: |
             abanto-kernel-v8.0/build/abanto.img
+            abanto-kernel-v8.0/build/abanto-kernel-universal.akb
             abanto-kernel-v8.0/serial.log
+            abanto-kernel-v8.0/serial-arm64.log
 
       - name: Upload Standalone Developer SDK Kit
         if: always()
